@@ -14,6 +14,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod config_api;
+
 const UI_HTML: &str = include_str!("ui.html");
 
 #[derive(Clone)]
@@ -24,7 +26,7 @@ struct Admin {
 
 /// Admin router. The optional bearer token comes from the env var named by `server.admin_token_env`.
 pub fn router(st: AppState) -> Router {
-    let token = st.cfg.server.admin_token_env.as_deref().and_then(|n| std::env::var(n).ok());
+    let token = st.cfg.current().server.admin_token_env.as_deref().and_then(|n| std::env::var(n).ok());
     router_with_token(st, token)
 }
 
@@ -41,6 +43,12 @@ pub fn router_with_token(st: AppState, token: Option<String>) -> Router {
         .route("/admin/api/route-test", post(route_test))
         .route("/admin/api/traffic", get(traffic))
         .route("/metrics", get(metrics))
+        .route("/admin/api/config", get(config_api::get_config))
+        .route("/admin/api/config/reload", post(config_api::reload))
+        .route("/admin/api/config/validate", post(config_api::validate))
+        .route("/admin/api/config/apply", post(config_api::apply))
+        .route("/admin/api/config/history", get(config_api::history))
+        .route("/admin/api/config/rollback/{backup}", post(config_api::rollback))
         .route_layer(middleware::from_fn_with_state(a.clone(), auth));
     Router::new().route("/ui", get(ui)).merge(api).with_state(a)
 }
@@ -104,7 +112,8 @@ async fn status(State(a): State<Admin>) -> Json<Value> {
 
 fn model_info(a: &Admin) -> Value {
     let mut m = serde_json::Map::new();
-    for (n, c) in &a.st.cfg.models {
+    let cfg = a.st.cfg.current();
+    for (n, c) in &cfg.models {
         m.insert(
             n.clone(),
             json!({
@@ -123,6 +132,7 @@ fn model_info(a: &Admin) -> Value {
                 "profiles": c.profiles.keys().collect::<Vec<_>>(),
                 "cpu_fallback": c.cpu_fallback,
                 "suppressed": a.st.sched.is_suppressed(n),
+                "config_stale": a.st.sched.backend(n).is_some_and(|b| b.config_stale()),
             }),
         );
     }
@@ -155,7 +165,7 @@ fn alias_json(name: &str, al: &Alias) -> Value {
 }
 
 async fn api_aliases(State(a): State<Admin>) -> Json<Value> {
-    let list: Vec<Value> = a.st.cfg.aliases.iter().map(|(n, al)| alias_json(n, al)).collect();
+    let list: Vec<Value> = a.st.cfg.current().aliases.iter().map(|(n, al)| alias_json(n, al)).collect();
     Json(json!({ "aliases": list }))
 }
 
@@ -185,7 +195,7 @@ async fn stop(State(a): State<Admin>, Path(name): Path<String>) -> Response {
     let Some(b) = a.st.sched.backend(&name) else {
         return jerr(StatusCode::NOT_FOUND, format!("unknown model {name}"));
     };
-    if b.cfg.tier == crate::config::Tier::Remote {
+    if b.cfg().tier == crate::config::Tier::Remote {
         return jerr(StatusCode::BAD_REQUEST, format!("{name} is remote and cannot be stopped"));
     }
     match a.st.sched.stop_model(&name).await {
@@ -216,7 +226,11 @@ async fn route_test(State(a): State<Admin>, Json(req): Json<RouteTest>) -> Respo
         v.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
         v
     };
-    let r = match a.st.resolver.resolve(&req.alias, &RouteCtx { est_tokens: req.est_tokens }, &*a.st.sched) {
+    let r = match crate::resolver::Resolver::new(a.st.cfg.current()).resolve(
+        &req.alias,
+        &RouteCtx { est_tokens: req.est_tokens },
+        &*a.st.sched,
+    ) {
         Ok(r) => r,
         Err(e) => {
             let status = match e {
@@ -237,10 +251,10 @@ async fn route_test(State(a): State<Admin>, Json(req): Json<RouteTest>) -> Respo
     if let (Some(p), Some(b)) = (&plan, b) {
         if p.state == BackendState::Hot {
             reasons.push(format!("{} is already Hot", r.backend));
-            if r.ride && !sched.backends[&r.backend].cfg.rideable {
+            if r.ride && !b.cfg().rideable {
                 reasons.push("backend is not rideable".into());
             }
-            if r.ride && b.in_flight() >= b.cfg.max_concurrency as usize {
+            if r.ride && b.in_flight() >= b.cfg().max_concurrency as usize {
                 reasons.push("ride request would wait for a free slot (no swap)".into());
             }
         } else if p.suppressed {

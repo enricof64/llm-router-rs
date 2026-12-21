@@ -28,10 +28,10 @@ enum Op {
 impl Backend {
     async fn driver_op(&self, op: Op) -> Result<(), DriverError> {
         match op {
-            Op::Unload => self.driver.unload().await,
-            Op::Load => self.driver.load().await,
-            Op::Checkpoint => self.driver.checkpoint().await,
-            Op::Restore => self.driver.restore().await,
+            Op::Unload => self.driver().unload().await,
+            Op::Load => self.driver().load().await,
+            Op::Checkpoint => self.driver().checkpoint().await,
+            Op::Restore => self.driver().restore().await,
         }
     }
 
@@ -44,14 +44,14 @@ impl Backend {
 impl Scheduler {
     /// Which strategy an eviction of `v` will actually try (never fails: `Stop` is the floor).
     fn park_plan(&self, v: &Backend) -> Park {
-        let requested = v.cfg.park.unwrap_or(self.cfg.scheduler.default_park);
-        if requested == Park::Stop || v.cfg.tier != Tier::GpuExclusive {
+        let requested = v.cfg().park.unwrap_or(self.cfg.current().scheduler.default_park);
+        if requested == Park::Stop || v.cfg().tier != Tier::GpuExclusive {
             return Park::Stop;
         }
-        let why = if !v.cfg.park_verified {
+        let why = if !v.cfg().park_verified {
             Some("park_verified = false (no measured spike)")
         } else {
-            let caps = v.driver.capabilities();
+            let caps = v.driver().capabilities();
             let supported = match requested {
                 Park::Unload => caps.unload,
                 Park::Checkpoint => caps.checkpoint,
@@ -70,7 +70,7 @@ impl Scheduler {
             None => requested,
             Some(why) => {
                 // A configured strategy that cannot be used deserves a warning; the global default only a note.
-                if v.cfg.park.is_some() {
+                if v.cfg().park.is_some() {
                     tracing::warn!(model = %v.name, park = ?requested, "park falls back to stop: {why}");
                 } else {
                     tracing::debug!(model = %v.name, park = ?requested, "default park falls back to stop: {why}");
@@ -82,13 +82,13 @@ impl Scheduler {
 
     /// I6: parking requires `budget >= retained_size_estimate + ram_safety_margin`.
     fn ram_guard_ok(&self, v: &Backend) -> bool {
-        let need = v.cfg.host_ram_mib + self.cfg.hardware.ram_safety_margin_mib;
+        let need = v.cfg().host_ram_mib + self.cfg.current().hardware.ram_safety_margin_mib;
         self.hw.mem_budget_mib().map(|b| b >= need).unwrap_or(false)
     }
 
     /// Run a park op, retrying while the engine answers "busy" (a request is still running), bounded by `park_timeout_s`.
     async fn timed_op(&self, v: &Backend, op: Op) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(v.cfg.park_timeout_s.max(1));
+        let deadline = Instant::now() + Duration::from_secs(v.cfg().park_timeout_s.max(1));
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match tokio::time::timeout(left, v.driver_op(op)).await {
@@ -111,7 +111,7 @@ impl Scheduler {
             Park::Checkpoint => self.try_park(v, Op::Checkpoint, BackendState::Checkpointed).await,
             Park::Sleep => {
                 // The engine sleeps by itself; the router can only observe it.
-                if v.driver.health().await == Health::Sleeping {
+                if v.driver().health().await == Health::Sleeping {
                     Some(BackendState::Sleeping)
                 } else {
                     tracing::warn!(model = %v.name, "park = sleep but the engine is not asleep, stopping instead");
@@ -138,12 +138,19 @@ impl Scheduler {
     async fn stop_backend(&self, v: &Backend) {
         v.bump_epoch();
         v.set_state(BackendState::Stopping);
-        let _ = v.driver.stop().await;
+        let _ = v.driver().stop().await;
         v.set_state(BackendState::Stopped);
     }
 
     /// Bring a non-Hot target to Hot: wake a parked one without restarting its process, start a stopped one.
     pub(super) async fn activate_backend(self: &Arc<Self>, b: &Arc<Backend>) -> TxnResult {
+        // A parked process still runs with the launch config it started with. If a reload staged a new one, never wake
+        // or restore it: stop it and cold-start with the new config (`start_backend` applies the pending config).
+        if b.state().is_parked() && b.reload.stale() {
+            tracing::info!(model = %b.name, "parked backend has a staged config: cold start instead of restore");
+            self.stop_backend(b).await;
+            return self.start_backend(b).await;
+        }
         let (op, back) = match b.state() {
             // The engine wakes itself on the request that is about to be admitted.
             BackendState::Sleeping => {
@@ -155,7 +162,7 @@ impl Scheduler {
             _ => return self.start_backend(b).await,
         };
         b.set_state(BackendState::Starting);
-        let to = Duration::from_secs(b.cfg.ready_timeout_s.max(1) + 5);
+        let to = Duration::from_secs(b.cfg().ready_timeout_s.max(1) + 5);
         let r = tokio::time::timeout(to, b.driver_op(op)).await;
         match r {
             Ok(Ok(())) => {
@@ -173,7 +180,7 @@ impl Scheduler {
                 let e = other.map_or_else(|_| "timeout".to_string(), |r| r.map_or_else(|e| e.to_string(), |_| String::new()));
                 tracing::warn!(model = %b.name, "unpark failed ({e}), restarting the process");
                 b.bump_epoch();
-                let _ = b.driver.stop().await;
+                let _ = b.driver().stop().await;
                 self.start_backend(b).await
             }
         }
@@ -182,21 +189,21 @@ impl Scheduler {
     /// I6 on the start side: a model whose `host_ram_mib` exceeds `ram_evict_threshold_mib` first stops retained
     /// (parked) backends, oldest first, until the RAM budget fits. Whatever still does not fit is reported by `check_resources`.
     pub(super) async fn make_ram_room(&self, target: &Arc<Backend>) {
-        let need = target.cfg.host_ram_mib;
-        if need == 0 || need <= self.cfg.hardware.ram_evict_threshold_mib || target.state().is_parked() {
+        let need = target.cfg().host_ram_mib;
+        if need == 0 || need <= self.cfg.current().hardware.ram_evict_threshold_mib || target.state().is_parked() {
             return;
         }
-        let fits = || self.hw.mem_budget_mib().map(|b| b >= need + self.cfg.hardware.ram_safety_margin_mib).unwrap_or(true);
+        let fits = || self.hw.mem_budget_mib().map(|b| b >= need + self.cfg.current().hardware.ram_safety_margin_mib).unwrap_or(true);
         while !fits() {
             let oldest = self
-                .backends
-                .values()
+                .all_backends()
+                .into_iter()
                 .filter(|b| b.name != target.name && b.state().is_parked())
                 .min_by_key(|b| b.parked_at.lock().unwrap().unwrap_or_else(Instant::now));
             let Some(old) = oldest else { return };
             tracing::info!(model = %old.name, "stopping retained backend to make host RAM room for {}", target.name);
-            self.stop_backend(old).await;
-            let deadline = Instant::now() + Duration::from_secs(self.cfg.scheduler.vram_wait_s);
+            self.stop_backend(&old).await;
+            let deadline = Instant::now() + Duration::from_secs(self.cfg.current().scheduler.vram_wait_s);
             while !fits() && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -206,13 +213,13 @@ impl Scheduler {
     /// Housekeeping: reflect engine-managed sleep. An idle Hot backend whose health reports Sleeping becomes `Sleeping`
     /// (its host RAM stays accounted by I6); a Sleeping one that is awake again (hit directly) becomes Hot.
     pub(super) async fn sync_sleeping(&self) {
-        for b in self.backends.values() {
-            if b.cfg.sleeping_json.is_none() || b.cfg.tier == Tier::Remote {
+        for b in self.all_backends().into_iter() {
+            if b.cfg().sleeping_json.is_none() || b.cfg().tier == Tier::Remote {
                 continue;
             }
             match b.state() {
                 BackendState::Hot if b.in_flight() == 0 => {
-                    if b.driver.health().await == Health::Sleeping {
+                    if b.driver().health().await == Health::Sleeping {
                         let mut st = b.state.lock().unwrap();
                         if *st == BackendState::Hot && b.in_flight.load(Ordering::SeqCst) == 0 {
                             *st = BackendState::Sleeping;
@@ -220,7 +227,7 @@ impl Scheduler {
                         }
                     }
                 }
-                BackendState::Sleeping if b.driver.health().await == Health::Ready => {
+                BackendState::Sleeping if b.driver().health().await == Health::Ready => {
                     let mut st = b.state.lock().unwrap();
                     if *st == BackendState::Sleeping {
                         *st = BackendState::Hot;

@@ -38,9 +38,10 @@ pub fn reset_peak() {
 type BodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
 
 pub(crate) async fn transcriptions(State(st): State<AppState>, headers: HeaderMap, req: Request) -> Response {
-    let threshold = st.cfg.server.max_retryable_body_bytes;
+    let cfg = st.cfg.current();
+    let threshold = cfg.server.max_retryable_body_bytes;
     let cl = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    if cl.is_some_and(|n| n > st.cfg.server.max_upload_bytes) {
+    if cl.is_some_and(|n| n > cfg.server.max_upload_bytes) {
         return err(StatusCode::PAYLOAD_TOO_LARGE, "upload_too_large", "upload exceeds server.max_upload_bytes");
     }
     let (parts, body) = req.into_parts();
@@ -244,12 +245,13 @@ async fn stream_upload(
         return err(StatusCode::BAD_REQUEST, "bad_multipart", "`model` is not valid UTF-8");
     };
     let model = model.trim().to_string();
-    if let Some(r) = authorize(&st.cfg, &headers, &model) {
+    let cfg = st.cfg.current();
+    if let Some(r) = authorize(&cfg, &headers, &model) {
         return r;
     }
     let prio = priority(&headers);
-    let tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&st.cfg, &model), prio.label());
-    let resolved = match st.resolver.resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
+    let tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
+    let resolved = match crate::resolver::Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
         Ok(r) => r,
         Err(e) => return resolve_err(e),
     };
@@ -258,7 +260,7 @@ async fn stream_upload(
     let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
     let mut chosen: Option<Attempt> = None;
     for cand in cands {
-        match prepare(&st, &cand, prio, false, req_id(&headers)).await {
+        match prepare(&st, &cfg, &cand, prio, false, req_id(&headers)).await {
             Ok(a) => {
                 chosen = Some(a);
                 break;
@@ -274,8 +276,7 @@ async fn stream_upload(
     new_head.extend_from_slice(att.upstream_model.as_bytes());
     new_head.extend_from_slice(&head[ve..]);
     drop(head);
-    let mut counted =
-        Counted { inner: incoming, held: 0, sent: 0, cap: st.cfg.server.max_upload_bytes, first: Some(Bytes::from(new_head)) };
+    let mut counted = Counted { inner: incoming, held: 0, sent: 0, cap: cfg.server.max_upload_bytes, first: Some(Bytes::from(new_head)) };
     // The head is accounted as soon as it exists, not when first polled.
     if let Some(h) = &counted.first {
         let n = h.len();

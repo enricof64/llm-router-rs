@@ -81,19 +81,21 @@ pub mod mock;
 pub mod process;
 pub mod remote;
 
+/// How the scheduler builds the driver of a model added or changed by a config reload (gets the config it belongs to).
+pub type DriverFactoryFn = dyn Fn(&Config, &str, &crate::config::Model) -> Arc<dyn RuntimeDriver> + Send + Sync;
+
+/// Build the real driver of one model. `reserve` is the shared `{vram_reserve_mib}` value the scheduler keeps current.
+pub fn build_one(cfg: &Config, n: &str, m: &crate::config::Model, reserve: Arc<AtomicU64>) -> Arc<dyn RuntimeDriver> {
+    match (m.tier, m.driver) {
+        (Tier::Remote, _) | (_, DriverKind::RemoteHttp) => Arc::new(remote::RemoteHttpDriver::new(n, m)),
+        (_, DriverKind::Container) => Arc::new(container::ContainerDriver::from_config(cfg, n, m)),
+        (_, DriverKind::CapyFlash) => Arc::new(capy_flash::CapyFlashDriver::new(n, m, reserve)),
+        (_, DriverKind::CudaCheckpoint) => Arc::new(cuda_checkpoint::CudaCheckpointDriver::new(n, m, reserve)),
+        _ => Arc::new(process::ProcessDriver::new(n, m, reserve)),
+    }
+}
+
 /// Build the real drivers from config. `reserve` is the shared `{vram_reserve_mib}` value the scheduler keeps current.
 pub fn build(cfg: &Config, reserve: Arc<AtomicU64>) -> HashMap<String, Arc<dyn RuntimeDriver>> {
-    cfg.models
-        .iter()
-        .map(|(n, m)| {
-            let d: Arc<dyn RuntimeDriver> = match (m.tier, m.driver) {
-                (Tier::Remote, _) | (_, DriverKind::RemoteHttp) => Arc::new(remote::RemoteHttpDriver::new(n, m)),
-                (_, DriverKind::Container) => Arc::new(container::ContainerDriver::from_config(cfg, n, m)),
-                (_, DriverKind::CapyFlash) => Arc::new(capy_flash::CapyFlashDriver::new(n, m, reserve.clone())),
-                (_, DriverKind::CudaCheckpoint) => Arc::new(cuda_checkpoint::CudaCheckpointDriver::new(n, m, reserve.clone())),
-                _ => Arc::new(process::ProcessDriver::new(n, m, reserve.clone())),
-            };
-            (n.clone(), d)
-        })
-        .collect()
+    cfg.models.iter().map(|(n, m)| (n.clone(), build_one(cfg, n, m, reserve.clone()))).collect()
 }

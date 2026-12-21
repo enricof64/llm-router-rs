@@ -14,6 +14,7 @@ struct Cli {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let cfg = Arc::new(Config::load(&cli.config)?);
+    let source_text = std::fs::read_to_string(&cli.config)?;
     tracing_subscriber::fmt().with_env_filter(cfg.server.log_level.as_str()).init();
     let reserve = Arc::new(AtomicU64::new(0));
     let hw: Arc<dyn hardware::HardwareMonitor> = match cfg.hardware.backend {
@@ -21,7 +22,19 @@ async fn main() -> anyhow::Result<()> {
         vram_router::config::MonitorKind::Nvml => Arc::new(hardware::SystemMonitor),
     };
     let sched = Scheduler::new(cfg.clone(), hw, drivers::build(&cfg, reserve.clone()), reserve);
+    sched.cfg.set_source(cli.config.clone(), source_text);
     let st = gateway::AppState::new(cfg.clone(), sched.clone());
+    // SIGHUP = reload the config file. A rejected config is logged and the previous one stays active.
+    let hup_sched = sched.clone();
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            match hup_sched.reload_from_file().await {
+                Ok(r) => tracing::info!(stale = ?r.config_stale, restart_required = ?r.restart_required, "SIGHUP: config reloaded"),
+                Err(e) => tracing::error!("SIGHUP: reload rejected, keeping the previous config: {e}"),
+            }
+        }
+    });
 
     let main_l = tokio::net::TcpListener::bind(&cfg.server.listen).await?;
     let admin_l = tokio::net::TcpListener::bind(&cfg.server.admin_listen).await?;

@@ -16,6 +16,7 @@ admin_token_env = "ROUTER_ADMIN_TOKEN"   # optional: when this env var is set an
 shutdown_drain_s = 60
 traffic_buffer = 500                     # finished-request summaries kept in memory for /admin/api/traffic (never any prompt/response content)
 metrics_public = false                   # true also serves /metrics on the main listener; by default it is admin-only
+config_backups_keep = 20   # timestamped <file>.bak-<ms> copies kept by POST /admin/api/config/apply|rollback (SIGHUP and /admin/api/config/reload re-read the file)
 # Static bearer keys. Empty = open (bind to loopback/LAN only). Real budgets are out of scope v1.
 [[server.api_keys]]
 name = "default"

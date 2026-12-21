@@ -60,11 +60,12 @@ async fn ws_route(
     let Some(model) = q.get("model").cloned() else {
         return err(StatusCode::BAD_REQUEST, "missing_model", "WebSocket request needs a `model` query parameter");
     };
-    if let Some(r) = authorize(&st.cfg, &headers, &model) {
+    let cfg = st.cfg.current();
+    if let Some(r) = authorize(&cfg, &headers, &model) {
         return r;
     }
     let prio = priority(&headers);
-    let resolved = match st.resolver.resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
+    let resolved = match crate::resolver::Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
         Ok(r) => r,
         Err(e) => return resolve_err(e),
     };
@@ -72,7 +73,7 @@ async fn ws_route(
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
     for cand in cands {
-        let att = match prepare(&st, &cand, prio, false, req_id(&headers)).await {
+        let att = match prepare(&st, &cfg, &cand, prio, false, req_id(&headers)).await {
             Ok(a) => a,
             Err(Prep::Fail(r)) => {
                 last = r;
@@ -83,7 +84,7 @@ async fn ws_route(
         match connect_upstream(&att, path).await {
             Ok(up) => {
                 let Attempt { backend, swap_ms, guard, .. } = att;
-                let idle = Duration::from_secs(st.cfg.server.ws_idle_timeout_s.max(1));
+                let idle = Duration::from_secs(cfg.server.ws_idle_timeout_s.max(1));
                 let mut resp = ws.on_upgrade(move |sock| relay(sock, up, guard, act, idle));
                 let h = resp.headers_mut();
                 if let Ok(v) = HeaderValue::from_str(&backend) {

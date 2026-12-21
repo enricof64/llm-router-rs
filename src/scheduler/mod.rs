@@ -6,12 +6,13 @@ use crate::hardware::HardwareMonitor;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 
 mod housekeeping;
 mod park;
+pub mod reload;
 
 pub use crate::config::Priority;
 
@@ -52,8 +53,9 @@ pub enum SchedError {
 
 pub struct Backend {
     pub name: String,
-    pub cfg: crate::config::Model,
-    pub driver: Arc<dyn RuntimeDriver>,
+    /// Active model config (what is running, or will start next). Swapped by `reload`; read through `cfg()`.
+    model: RwLock<Arc<crate::config::Model>>,
+    driver: RwLock<Arc<dyn RuntimeDriver>>,
     state: Mutex<BackendState>,
     in_flight: AtomicUsize,
     notify: Notify,
@@ -68,6 +70,8 @@ pub struct Backend {
     last_activity: Mutex<Instant>,
     /// When the backend entered a parked state (oldest retained is reclaimed first, I6).
     parked_at: Mutex<Option<Instant>>,
+    /// Hot-reload bookkeeping (see `reload.rs`).
+    reload: reload::BackendReload,
 }
 
 pub enum Admit {
@@ -93,8 +97,8 @@ impl Backend {
         let initial = if cfg.tier == Tier::Remote { BackendState::Hot } else { BackendState::Stopped };
         Arc::new(Self {
             name: name.into(),
-            cfg,
-            driver,
+            model: RwLock::new(Arc::new(cfg)),
+            driver: RwLock::new(driver),
             state: Mutex::new(initial),
             in_flight: AtomicUsize::new(0),
             notify: Notify::new(),
@@ -105,7 +109,16 @@ impl Backend {
             last_error: Mutex::new(None),
             last_activity: Mutex::new(Instant::now()),
             parked_at: Mutex::new(None),
+            reload: Default::default(),
         })
+    }
+
+    /// Active model config. A snapshot: it does not change under the caller; a reload swaps it for later callers.
+    pub fn cfg(&self) -> Arc<crate::config::Model> {
+        self.model.read().unwrap().clone()
+    }
+    pub fn driver(&self) -> Arc<dyn RuntimeDriver> {
+        self.driver.read().unwrap().clone()
     }
 
     fn touch(&self) {
@@ -148,7 +161,7 @@ impl Backend {
         if *st != BackendState::Hot {
             return Admit::NotHot;
         }
-        if enforce_slots && self.in_flight.load(Ordering::SeqCst) >= self.cfg.max_concurrency as usize {
+        if enforce_slots && self.in_flight.load(Ordering::SeqCst) >= self.cfg().max_concurrency as usize {
             return Admit::SlotsFull;
         }
         self.in_flight.fetch_add(1, Ordering::SeqCst);
@@ -201,8 +214,11 @@ impl Backend {
 type TxnResult = Result<(), SchedError>;
 
 pub struct Scheduler {
-    pub cfg: Arc<Config>,
-    pub backends: HashMap<String, Arc<Backend>>,
+    /// Shared handle to the active config; `cfg.current()` is the snapshot for one decision/request.
+    pub cfg: crate::config::ConfigHandle,
+    backends: RwLock<HashMap<String, Arc<Backend>>>,
+    /// Builds the driver of a model added or changed by a reload (default: the real drivers).
+    driver_factory: Mutex<Option<reload::DriverFactory>>,
     hw: Arc<dyn HardwareMonitor>,
     pool: tokio::sync::Mutex<()>,
     txns: Mutex<HashMap<String, watch::Receiver<Option<TxnResult>>>>,
@@ -242,6 +258,10 @@ pub struct BackendStatus {
     pub in_flight: usize,
     pub suppressed: bool,
     pub last_error: Option<String>,
+    /// Running with an older launch config than the active one; picks the new one up at its next start (ARCHITECTURE §18).
+    pub config_stale: bool,
+    /// No longer in the config; stopped once idle.
+    pub removed: bool,
 }
 
 /// What starting a backend would do right now (see `Scheduler::plan_preview`).
@@ -263,14 +283,15 @@ impl Scheduler {
         reserve: Arc<AtomicU64>,
     ) -> Arc<Self> {
         let cfg_traffic = cfg.server.traffic_buffer;
-        let backends = cfg
+        let backends: HashMap<String, Arc<Backend>> = cfg
             .models
             .iter()
             .map(|(n, m)| (n.clone(), Backend::new(n, m.clone(), drivers.get(n).expect("driver for every model").clone())))
             .collect();
         Arc::new(Self {
-            cfg,
-            backends,
+            cfg: crate::config::ConfigHandle::new(cfg),
+            backends: RwLock::new(backends),
+            driver_factory: Mutex::new(None),
             hw,
             pool: tokio::sync::Mutex::new(()),
             txns: Mutex::new(HashMap::new()),
@@ -294,11 +315,21 @@ impl Scheduler {
     }
 
     pub fn is_suppressed(&self, n: &str) -> bool {
-        self.backends.get(n).map(|b| b.suppressed.load(Ordering::SeqCst)).unwrap_or(false)
+        self.backend(n).map(|b| b.suppressed.load(Ordering::SeqCst)).unwrap_or(false)
     }
 
-    pub fn backend(&self, n: &str) -> Option<&Arc<Backend>> {
-        self.backends.get(n)
+    pub fn backend(&self, n: &str) -> Option<Arc<Backend>> {
+        self.backends.read().unwrap().get(n).cloned()
+    }
+
+    /// Every backend (a snapshot of the pool membership; new models appear after a reload).
+    pub fn all_backends(&self) -> Vec<Arc<Backend>> {
+        self.backends.read().unwrap().values().cloned().collect()
+    }
+
+    /// Backend that must exist (callers validated the name against the config/pool).
+    fn bk(&self, n: &str) -> Arc<Backend> {
+        self.backend(n).unwrap_or_else(|| panic!("backend {n} not in the pool"))
     }
 
     /// Tracks a request for priority gating; hold it for the whole request (incl. streamed body).
@@ -312,14 +343,14 @@ impl Scheduler {
 
     /// Start every `autostart` backend (restore_order first), then remote ones are already Hot.
     pub async fn boot(self: &Arc<Self>) {
-        let mut order: Vec<String> = self.cfg.scheduler.restore_order.clone();
-        for (n, m) in &self.cfg.models {
+        let mut order: Vec<String> = self.cfg.current().scheduler.restore_order.clone();
+        for (n, m) in &self.cfg.current().models {
             if m.autostart && !order.contains(n) {
                 order.push(n.clone());
             }
         }
         for n in order {
-            if self.cfg.models.get(&n).map(|m| m.autostart).unwrap_or(false) {
+            if self.cfg.current().models.get(&n).map(|m| m.autostart).unwrap_or(false) {
                 if let Err(e) = self.ensure_hot(&n, Priority::Interactive).await {
                     tracing::error!(model = %n, "boot start failed: {e}");
                 }
@@ -335,7 +366,7 @@ impl Scheduler {
     /// `home` marks a housekeeping home restore: it is gated by the caller (no interactive traffic when it starts),
     /// re-checks right before it takes the pool, never waits for claims, and aborts if the router is shutting down.
     async fn ensure_hot_opts(self: &Arc<Self>, name: &str, prio: Priority, home: bool) -> Result<u64, SchedError> {
-        let b = self.backends.get(name).ok_or_else(|| SchedError::Unknown(name.into()))?.clone();
+        let b = self.backend(name).ok_or_else(|| SchedError::Unknown(name.into()))?;
         let t0 = Instant::now();
         b.touch();
         for _round in 0..8 {
@@ -344,6 +375,9 @@ impl Scheduler {
             }
             if b.suppressed.load(Ordering::SeqCst) {
                 return Err(SchedError::ResidentEvicted(name.into()));
+            }
+            if b.reload.removed() {
+                return Err(SchedError::Unknown(format!("{name} was removed from the config")));
             }
             if prio == Priority::Background && !home {
                 self.wait_no_interactive().await?;
@@ -390,7 +424,7 @@ impl Scheduler {
                         let ok = r.is_ok();
                         let _ = tx.send(Some(r));
                         if ok && !home {
-                            let b = s.backends[&n].clone();
+                            let b = s.bk(&n);
                             let deadline = Instant::now() + Duration::from_millis(1500);
                             while b.claims.load(Ordering::SeqCst) < waiters && Instant::now() < deadline {
                                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -439,7 +473,7 @@ impl Scheduler {
         slot_wait: Duration,
         req: &str,
     ) -> Result<(InFlightGuard, u64), SchedError> {
-        let b = self.backends.get(name).ok_or_else(|| SchedError::Unknown(name.into()))?.clone();
+        let b = self.backend(name).ok_or_else(|| SchedError::Unknown(name.into()))?;
         let _queued = self.metrics.queue_guard(prio == Priority::Interactive);
         let mut total = 0;
         for _ in 0..8 {
@@ -473,7 +507,7 @@ impl Scheduler {
     }
 
     async fn wait_no_interactive(&self) -> Result<(), SchedError> {
-        let deadline = Instant::now() + Duration::from_secs(self.cfg.scheduler.background_max_wait_s);
+        let deadline = Instant::now() + Duration::from_secs(self.cfg.current().scheduler.background_max_wait_s);
         while self.interactive_active.load(Ordering::SeqCst) > 0 || self.interactive_pending.load(Ordering::SeqCst) > 0 {
             if Instant::now() > deadline {
                 return Err(SchedError::BackgroundBusy);
@@ -487,7 +521,7 @@ impl Scheduler {
     async fn run_txn(self: &Arc<Self>, name: &str) -> TxnResult {
         let txn_id = self.metrics.next_txn_id();
         let t0 = Instant::now();
-        let target = self.backends[name].clone();
+        let target = self.bk(name);
         target.claims.store(0, Ordering::SeqCst);
         let mut from: Vec<String> = self.select_victims(&target).iter().map(|v| v.name.clone()).collect();
         from.sort();
@@ -514,12 +548,12 @@ impl Scheduler {
 
     async fn run_txn_phases(self: &Arc<Self>, name: &str, txn_id: &str) -> TxnResult {
         let t0 = Instant::now();
-        let target = self.backends[name].clone();
+        let target = self.bk(name);
         target.claims.store(0, Ordering::SeqCst);
         if target.state() == BackendState::Hot {
             return Ok(());
         }
-        let drain_to = Duration::from_secs(self.cfg.scheduler.drain_timeout_s);
+        let drain_to = Duration::from_secs(self.cfg.current().scheduler.drain_timeout_s);
 
         // ---- plan: who must leave
         let victims = self.select_victims(&target);
@@ -540,16 +574,16 @@ impl Scheduler {
         let mut left_evict_all = false;
         for v in &victims {
             self.park_victim(v).await;
-            if v.cfg.tier == Tier::GpuResident {
+            if v.cfg().tier == Tier::GpuResident {
                 v.suppressed.store(true, Ordering::SeqCst);
                 self.evicted.lock().unwrap().push(v.name.clone());
             }
-            if v.cfg.evict_all {
+            if v.cfg().evict_all {
                 left_evict_all = true;
             }
         }
         // ---- everything after parking: any error must bring evicted residents back (no stranded suppression)
-        let must_restore = !target.cfg.evict_all && (left_evict_all || !self.evicted.lock().unwrap().is_empty());
+        let must_restore = !target.cfg().evict_all && (left_evict_all || !self.evicted.lock().unwrap().is_empty());
         tracing::debug!(%txn_id, phase = "start_backend", model = name, "transaction");
         let res: TxnResult = async {
             if must_restore {
@@ -557,10 +591,10 @@ impl Scheduler {
             }
             self.recompute_reserve();
             self.make_ram_room(&target).await;
-            for d in &target.cfg.depends_on {
-                let db = &self.backends[d];
+            for d in &target.cfg().depends_on {
+                let db = self.bk(d);
                 if db.state() != BackendState::Hot && !db.suppressed.load(Ordering::SeqCst) {
-                    self.start_backend(db).await?;
+                    self.start_backend(&db).await?;
                 }
             }
             self.wait_resources(&target, !victims.is_empty()).await?;
@@ -582,19 +616,19 @@ impl Scheduler {
     /// Victim selection shared by `run_txn` and `plan_preview`: which running backends must leave for `target` to start.
     fn select_victims(&self, target: &Arc<Backend>) -> Vec<Arc<Backend>> {
         let mut victims: Vec<Arc<Backend>> = Vec::new();
-        if target.cfg.tier == Tier::GpuExclusive {
-            for b in self.backends.values() {
+        if target.cfg().tier == Tier::GpuExclusive {
+            for b in self.all_backends() {
                 if b.name != target.name
-                    && b.cfg.tier == Tier::GpuExclusive
+                    && b.cfg().tier == Tier::GpuExclusive
                     && !matches!(b.state(), BackendState::Stopped | BackendState::Failed)
                     && !b.state().is_parked()
                 {
                     victims.push(b.clone());
                 }
             }
-            if target.cfg.evict_all && target.cfg.allow_evict_resident {
-                for b in self.backends.values() {
-                    if b.cfg.tier == Tier::GpuResident
+            if target.cfg().evict_all && target.cfg().allow_evict_resident {
+                for b in self.all_backends() {
+                    if b.cfg().tier == Tier::GpuResident
                         && b.name != target.name
                         && !matches!(b.state(), BackendState::Stopped | BackendState::Failed)
                     {
@@ -608,7 +642,7 @@ impl Scheduler {
 
     /// Pure dry-run of what `ensure_hot(name)` would do right now. No side effects, never starts or stops anything.
     pub fn plan_preview(&self, name: &str) -> Option<PlanPreview> {
-        let target = self.backends.get(name)?;
+        let target = self.backend(name)?;
         let state = target.state();
         let suppressed = target.suppressed.load(Ordering::SeqCst);
         if state == BackendState::Hot {
@@ -621,29 +655,29 @@ impl Scheduler {
                 restores: vec![],
             });
         }
-        let victims = self.select_victims(target);
+        let victims = self.select_victims(&target);
         let mut victim_names: Vec<String> = victims.iter().map(|v| v.name.clone()).collect();
         victim_names.sort();
         // Mirrors run_txn: dependencies are started when not Hot (victims are about to stop) and not suppressed
         // (a resident evicted by this very transaction is suppressed afterwards).
         let evicted_now = |d: &str| {
-            let b = &self.backends[d];
-            victims.iter().any(|v| v.name == d) && b.cfg.tier == Tier::GpuResident
+            let b = self.bk(d);
+            victims.iter().any(|v| v.name == d) && b.cfg().tier == Tier::GpuResident
         };
-        let dependencies_to_start: Vec<String> = target
-            .cfg
+        let target_cfg = target.cfg();
+        let dependencies_to_start: Vec<String> = target_cfg
             .depends_on
             .iter()
             .filter(|d| {
-                let b = &self.backends[*d];
+                let b = self.bk(d);
                 let will_be_hot = b.state() == BackendState::Hot && !victims.iter().any(|v| &v.name == *d);
                 !will_be_hot && !b.suppressed.load(Ordering::SeqCst) && !evicted_now(d)
             })
             .cloned()
             .collect();
         let evicted = self.evicted.lock().unwrap().clone();
-        let left_evict_all = victims.iter().any(|v| v.cfg.evict_all);
-        let restores = if !target.cfg.evict_all && (left_evict_all || !evicted.is_empty()) { evicted } else { Vec::new() };
+        let left_evict_all = victims.iter().any(|v| v.cfg().evict_all);
+        let restores = if !target.cfg().evict_all && (left_evict_all || !evicted.is_empty()) { evicted } else { Vec::new() };
         Some(PlanPreview { state, suppressed, needs_start: true, victims: victim_names, dependencies_to_start, restores })
     }
 
@@ -653,7 +687,7 @@ impl Scheduler {
 
     /// Engines release VRAM ~2 s after exit: poll real free memory (as the old wrapper scripts did) before giving up.
     async fn wait_resources(&self, t: &Backend, poll: bool) -> TxnResult {
-        let deadline = Instant::now() + Duration::from_secs(if poll { self.cfg.scheduler.vram_wait_s } else { 0 });
+        let deadline = Instant::now() + Duration::from_secs(if poll { self.cfg.current().scheduler.vram_wait_s } else { 0 });
         loop {
             match self.check_resources(t) {
                 Ok(()) => return Ok(()),
@@ -665,16 +699,21 @@ impl Scheduler {
 
     async fn restore_residents(self: &Arc<Self>) {
         let evicted: Vec<String> = self.evicted.lock().unwrap().clone();
-        let mut order: Vec<String> = self.cfg.scheduler.restore_order.iter().filter(|n| evicted.contains(n)).cloned().collect();
+        let mut order: Vec<String> = self.cfg.current().scheduler.restore_order.iter().filter(|n| evicted.contains(n)).cloned().collect();
         for e in &evicted {
             if !order.contains(e) {
                 order.push(e.clone());
             }
         }
         for n in order {
-            let b = &self.backends[&n];
+            let b = self.bk(&n);
             b.suppressed.store(false, Ordering::SeqCst);
-            if let Err(e) = self.start_backend(b).await {
+            if b.reload.removed() {
+                // removed from the config while evicted: it must not come back
+                self.evicted.lock().unwrap().retain(|x| x != &n);
+                continue;
+            }
+            if let Err(e) = self.start_backend(&b).await {
                 tracing::error!(model = %n, "resident restore failed: {e}");
                 // stays Failed; will be retried on next ensure_hot
             }
@@ -685,12 +724,13 @@ impl Scheduler {
     async fn start_backend(self: &Arc<Self>, b: &Arc<Backend>) -> TxnResult {
         b.bump_epoch();
         b.set_state(BackendState::Starting);
-        let to = Duration::from_secs(b.cfg.ready_timeout_s.max(1) + 5);
-        match tokio::time::timeout(to, b.driver.start()).await {
+        self.apply_pending(b); // a config reload staged launch changes for this backend: they apply now
+        let to = Duration::from_secs(b.cfg().ready_timeout_s.max(1) + 5);
+        match tokio::time::timeout(to, b.driver().start()).await {
             Ok(Ok(())) => {
                 *b.last_error.lock().unwrap() = None;
                 b.set_state(BackendState::Hot);
-                if b.cfg.tier != Tier::Remote {
+                if b.cfg().tier != Tier::Remote {
                     self.supervise(b.clone());
                 }
                 Ok(())
@@ -701,7 +741,7 @@ impl Scheduler {
                     _ => "start timeout".into(),
                 };
                 b.bump_epoch();
-                let _ = b.driver.stop().await;
+                let _ = b.driver().stop().await;
                 *b.last_error.lock().unwrap() = Some(msg.clone());
                 b.set_state(BackendState::Failed);
                 Err(SchedError::StartFailed(b.name.clone(), msg))
@@ -710,10 +750,10 @@ impl Scheduler {
     }
 
     fn check_resources(&self, t: &Backend) -> TxnResult {
-        if !t.cfg.min_free_mib.is_empty() {
+        if !t.cfg().min_free_mib.is_empty() {
             if let Ok(gpus) = self.hw.gpus() {
-                for (gid, min) in &t.cfg.min_free_mib {
-                    let uuid = self.cfg.hardware.gpus.iter().find(|g| &g.id == gid).map(|g| g.uuid.clone());
+                for (gid, min) in &t.cfg().min_free_mib {
+                    let uuid = self.cfg.current().hardware.gpus.iter().find(|g| &g.id == gid).map(|g| g.uuid.clone());
                     if let Some(g) = uuid.and_then(|u| gpus.iter().find(|x| x.uuid == u)) {
                         if g.free_mib < *min {
                             return Err(SchedError::Insufficient(format!("{gid}: free {} MiB < required {min} MiB", g.free_mib)));
@@ -722,10 +762,10 @@ impl Scheduler {
                 }
             }
         }
-        if t.cfg.host_ram_mib > 0 {
+        if t.cfg().host_ram_mib > 0 {
             if let Ok(b) = self.hw.mem_budget_mib() {
-                if b < t.cfg.host_ram_mib + self.cfg.hardware.ram_safety_margin_mib {
-                    return Err(SchedError::Insufficient(format!("host RAM budget {b} MiB < {} + margin", t.cfg.host_ram_mib)));
+                if b < t.cfg().host_ram_mib + self.cfg.current().hardware.ram_safety_margin_mib {
+                    return Err(SchedError::Insufficient(format!("host RAM budget {b} MiB < {} + margin", t.cfg().host_ram_mib)));
                 }
             }
         }
@@ -735,29 +775,31 @@ impl Scheduler {
     /// `{vram_reserve_mib}` = what running, non-evicted residents hold on the busiest GPU + safety margin.
     fn recompute_reserve(&self) {
         let mut per_gpu: HashMap<&str, u64> = HashMap::new();
-        for b in self.backends.values() {
-            if b.cfg.tier == Tier::GpuResident && !b.suppressed.load(Ordering::SeqCst) {
-                for (g, v) in &b.cfg.reserved_vram_mib {
+        let all = self.all_backends();
+        let cfgs: Vec<_> = all.iter().map(|b| (b.cfg(), b.suppressed.load(Ordering::SeqCst))).collect();
+        for (c, suppressed) in &cfgs {
+            if c.tier == Tier::GpuResident && !suppressed {
+                for (g, v) in &c.reserved_vram_mib {
                     *per_gpu.entry(g.as_str()).or_default() += v;
                 }
             }
         }
         let max = per_gpu.values().copied().max().unwrap_or(0);
-        self.reserve.store(max + self.cfg.hardware.safety_margin_mib, Ordering::Relaxed);
+        self.reserve.store(max + self.cfg.current().hardware.safety_margin_mib, Ordering::Relaxed);
     }
 
     /// Operator action: drain, then stop one backend. Takes the pool lock; refuses remote backends.
     /// Aborts (backend stays Hot) if in-flight work does not finish within `drain_timeout_s`.
     pub async fn stop_model(self: &Arc<Self>, name: &str) -> Result<(), SchedError> {
-        let b = self.backends.get(name).ok_or_else(|| SchedError::Unknown(name.into()))?.clone();
-        if b.cfg.tier == Tier::Remote {
+        let b = self.backend(name).ok_or_else(|| SchedError::Unknown(name.into()))?;
+        if b.cfg().tier == Tier::Remote {
             return Err(SchedError::Unknown(format!("{name} is remote and cannot be stopped")));
         }
         let _pool = self.pool.lock().await;
         if matches!(b.state(), BackendState::Stopped) {
             return Ok(());
         }
-        if !b.drain(Duration::from_secs(self.cfg.scheduler.drain_timeout_s)).await {
+        if !b.drain(Duration::from_secs(self.cfg.current().scheduler.drain_timeout_s)).await {
             if b.state() == BackendState::Draining {
                 b.set_state(BackendState::Hot);
             }
@@ -765,7 +807,7 @@ impl Scheduler {
         }
         b.bump_epoch();
         b.set_state(BackendState::Stopping);
-        let _ = b.driver.stop().await;
+        let _ = b.driver().stop().await;
         b.set_state(BackendState::Stopped);
         Ok(())
     }
@@ -781,6 +823,7 @@ impl Scheduler {
         let s = self.clone();
         tokio::spawn(async move {
             loop {
+                let driver = b.driver();
                 let wake = b.epoch_notify.notified();
                 tokio::pin!(wake);
                 wake.as_mut().enable();
@@ -788,7 +831,7 @@ impl Scheduler {
                     return;
                 }
                 tokio::select! {
-                    reason = b.driver.exited() => {
+                    reason = driver.exited() => {
                         if b.epoch.load(Ordering::SeqCst) == epoch {
                             s.on_crash(&b, reason).await;
                         }
@@ -806,11 +849,11 @@ impl Scheduler {
         b.bump_epoch();
         *b.last_error.lock().unwrap() = Some(reason);
         b.set_state(BackendState::Failed);
-        let _ = b.driver.stop().await; // reap whatever is left of the process group
+        let _ = b.driver().stop().await; // reap whatever is left of the process group
         // Residents and CPU helpers come back by themselves; exclusive models restart on the next request.
-        if matches!(b.cfg.tier, Tier::GpuResident | Tier::AlwaysOnCpu) {
+        if matches!(b.cfg().tier, Tier::GpuResident | Tier::AlwaysOnCpu) && !b.reload.removed() {
             for attempt in 0..5u32 {
-                tokio::time::sleep(Duration::from_millis(self.cfg.scheduler.restart_backoff_ms << attempt.min(5))).await;
+                tokio::time::sleep(Duration::from_millis(self.cfg.current().scheduler.restart_backoff_ms << attempt.min(5))).await;
                 if b.suppressed.load(Ordering::SeqCst) || b.state() != BackendState::Failed {
                     return;
                 }
@@ -827,9 +870,9 @@ impl Scheduler {
 
     pub fn hot_exclusive(&self) -> Vec<String> {
         let mut v: Vec<String> = self
-            .backends
-            .values()
-            .filter(|b| b.cfg.tier == Tier::GpuExclusive && b.state() == BackendState::Hot)
+            .all_backends()
+            .into_iter()
+            .filter(|b| b.cfg().tier == Tier::GpuExclusive && b.state() == BackendState::Hot)
             .map(|b| b.name.clone())
             .collect();
         v.sort();
@@ -845,20 +888,20 @@ impl Scheduler {
         if let Some(h) = hk {
             let _ = h.await;
         }
-        let deadline = Instant::now() + Duration::from_secs(self.cfg.server.shutdown_drain_s);
+        let deadline = Instant::now() + Duration::from_secs(self.cfg.current().server.shutdown_drain_s);
         while self.home_busy.load(Ordering::SeqCst) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let to = Duration::from_secs(self.cfg.server.shutdown_drain_s);
-        for b in self.backends.values() {
-            if b.cfg.tier != Tier::Remote {
+        let to = Duration::from_secs(self.cfg.current().server.shutdown_drain_s);
+        for b in self.all_backends() {
+            if b.cfg().tier != Tier::Remote {
                 let _ = b.drain(to).await;
             }
         }
-        for b in self.backends.values() {
-            if b.cfg.tier != Tier::Remote {
+        for b in self.all_backends() {
+            if b.cfg().tier != Tier::Remote {
                 b.bump_epoch();
-                let _ = b.driver.stop().await;
+                let _ = b.driver().stop().await;
                 b.set_state(BackendState::Stopped);
             }
         }
@@ -866,15 +909,17 @@ impl Scheduler {
 
     pub fn status(&self) -> serde_json::Value {
         let mut bs: Vec<BackendStatus> = self
-            .backends
-            .values()
+            .all_backends()
+            .iter()
             .map(|b| BackendStatus {
                 name: b.name.clone(),
-                tier: b.cfg.tier,
+                tier: b.cfg().tier,
                 state: b.state(),
                 in_flight: b.in_flight(),
                 suppressed: b.suppressed.load(Ordering::SeqCst),
                 last_error: b.last_error.lock().unwrap().clone(),
+                config_stale: b.config_stale(),
+                removed: b.reload.removed(),
             })
             .collect();
         bs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -886,6 +931,7 @@ impl Scheduler {
             "vram_reserve_mib": self.reserve.load(Ordering::Relaxed),
             "last_swap_ms": self.last_swap_ms.load(Ordering::Relaxed),
             "swap_count": self.swap_count.load(Ordering::Relaxed),
+            "config": { "restart_required": self.cfg.meta.restart_required.lock().unwrap().clone() },
         })
     }
 }
@@ -909,13 +955,14 @@ impl SchedError {
 
 impl crate::resolver::PoolView for Scheduler {
     fn state(&self, m: &str) -> BackendState {
-        self.backends.get(m).map(|b| b.state()).unwrap_or(BackendState::Stopped)
+        self.backend(m).map(|b| b.state()).unwrap_or(BackendState::Stopped)
     }
     fn free_slot(&self, m: &str) -> bool {
-        self.backends.get(m).map(|b| b.in_flight() < b.cfg.max_concurrency as usize).unwrap_or(false)
+        self.backend(m).map(|b| b.in_flight() < b.cfg().max_concurrency as usize).unwrap_or(false)
     }
     fn hot_exclusive(&self) -> Vec<String> {
-        Scheduler::hot_exclusive(self)
+        // A model removed by a reload keeps running until drained but takes no new traffic.
+        Scheduler::hot_exclusive(self).into_iter().filter(|n| self.backend(n).is_some_and(|b| !b.reload.removed())).collect()
     }
 }
 
@@ -994,6 +1041,6 @@ allow_evict_resident = true
         assert!(s.plan_preview("nope").is_none());
         // previews never touch the pool
         assert_eq!(log.lock().unwrap().len(), after_start);
-        assert_eq!(s.backends["a"].state(), BackendState::Hot);
+        assert_eq!(s.bk("a").state(), BackendState::Hot);
     }
 }

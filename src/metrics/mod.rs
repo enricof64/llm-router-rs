@@ -380,11 +380,11 @@ impl Metrics {
         let _ = writeln!(o, "{pre}queue_depth{{lane=\"interactive\"}} {}", i.queue_interactive.load(Ordering::Relaxed).max(0));
         let _ = writeln!(o, "{pre}queue_depth{{lane=\"background\"}} {}", i.queue_background.load(Ordering::Relaxed).max(0));
 
-        let mut names: Vec<&String> = sched.backends.keys().collect();
-        names.sort();
+        let mut bs = sched.all_backends();
+        bs.sort_by(|a, b| a.name.cmp(&b.name));
         header(&mut o, &format!("{pre}in_flight"), "Requests in flight per backend.", "gauge");
-        for n in &names {
-            let _ = writeln!(o, "{pre}in_flight{{backend=\"{}\"}} {}", esc(n), sched.backends[*n].in_flight());
+        for b in &bs {
+            let _ = writeln!(o, "{pre}in_flight{{backend=\"{}\"}} {}", esc(&b.name), b.in_flight());
         }
         header(&mut o, &format!("{pre}backend_state"), "One-hot backend state.", "gauge");
         const STATES: [BackendState; 9] = [
@@ -398,8 +398,8 @@ impl Metrics {
             BackendState::Stopping,
             BackendState::Failed,
         ];
-        for n in &names {
-            let cur = sched.backends[*n].state();
+        for b in &bs {
+            let (n, cur) = (&b.name, b.state());
             for s in STATES {
                 let _ = writeln!(
                     o,
@@ -413,8 +413,9 @@ impl Metrics {
         let mib = 1024.0 * 1024.0;
         header(&mut o, &format!("{pre}gpu_memory_free_bytes"), "Free VRAM per GPU.", "gauge");
         let gpus = sched.hw().gpus().unwrap_or_default();
+        let cfg = sched.cfg.current();
         let gname = |uuid: &str, idx: u32| {
-            sched.cfg.hardware.gpus.iter().find(|g| g.uuid == uuid).map(|g| g.id.clone()).unwrap_or_else(|| idx.to_string())
+            cfg.hardware.gpus.iter().find(|g| g.uuid == uuid).map(|g| g.id.clone()).unwrap_or_else(|| idx.to_string())
         };
         for g in &gpus {
             let _ = writeln!(o, "{pre}gpu_memory_free_bytes{{gpu=\"{}\"}} {}", esc(&gname(&g.uuid, g.index)), g.free_mib as f64 * mib);

@@ -1,0 +1,220 @@
+//! Structured diff between two configs (ARCHITECTURE §18): what a reload would add/remove/change, and which changes only
+//! take effect after a restart of the router itself.
+use super::{Config, Model};
+use serde::Serialize;
+
+/// One changed model: which fields differ and whether any of them is a launch-time field (a running backend then
+/// becomes `config_stale` instead of being touched).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModelChange {
+    pub name: String,
+    pub fields: Vec<String>,
+    pub launch: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ConfigDiff {
+    pub models_added: Vec<String>,
+    pub models_removed: Vec<String>,
+    pub models_changed: Vec<ModelChange>,
+    pub aliases_added: Vec<String>,
+    pub aliases_removed: Vec<String>,
+    pub aliases_changed: Vec<String>,
+    /// Changed `scheduler.*` keys (all applied immediately except those listed in `restart_required`).
+    pub scheduler_changed: Vec<String>,
+    /// Changed `server.*` keys.
+    pub server_changed: Vec<String>,
+    pub hardware_changed: Vec<String>,
+}
+
+impl ConfigDiff {
+    pub fn is_empty(&self) -> bool {
+        *self == ConfigDiff::default()
+    }
+}
+
+/// Fields that define how a backend process is launched or what it holds while running. Changing one of them never
+/// touches a running backend: it is marked `config_stale` and picks the change up at its next start.
+pub const LAUNCH_FIELDS: &[&str] = &[
+    "tier",
+    "driver",
+    "upstream_model",
+    "command",
+    "args",
+    "env",
+    "port",
+    "gpus",
+    "reserved_vram_mib",
+    "min_free_mib",
+    "host_ram_mib",
+    "health_path",
+    "ready_json",
+    "base_url",
+    "api_key_env",
+    // park/container driver inputs: read by the driver, so a running backend keeps its own copy
+    "unloaded_json",
+    "sleeping_json",
+    "sleep_idle_s",
+    "checkpoint_bin",
+    "container",
+    "helper_socket",
+];
+
+macro_rules! changed_fields {
+    ($a:expr, $b:expr, [$($f:ident),* $(,)?]) => {{
+        let mut v: Vec<String> = Vec::new();
+        $( if $a.$f != $b.$f { v.push(stringify!($f).to_string()); } )*
+        v
+    }};
+}
+
+/// Names of the `Model` fields that differ. Falls back to `other` if a field this list does not know about differs.
+pub fn model_fields_changed(a: &Model, b: &Model) -> Vec<String> {
+    let mut v = changed_fields!(
+        a,
+        b,
+        [
+            tier,
+            driver,
+            capabilities,
+            upstream_model,
+            command,
+            args,
+            env,
+            port,
+            depends_on,
+            health_path,
+            gpus,
+            reserved_vram_mib,
+            min_free_mib,
+            host_ram_mib,
+            autostart,
+            ready_timeout_s,
+            park,
+            ready_json,
+            cpu_fallback,
+            max_concurrency,
+            rideable,
+            profiles,
+            ttl_idle_s,
+            evict_all,
+            allow_evict_resident,
+            base_url,
+            api_key_env,
+            unloaded_json,
+            sleeping_json,
+            sleep_idle_s,
+            park_verified,
+            checkpoint_bin,
+            park_timeout_s,
+            container,
+            helper_socket
+        ]
+    );
+    if v.is_empty() && a != b {
+        v.push("other".into());
+    }
+    v
+}
+
+/// True when a launch-time field differs (or an unknown field differs: be conservative).
+pub fn launch_changed(a: &Model, b: &Model) -> bool {
+    let f = model_fields_changed(a, b);
+    f.iter().any(|x| LAUNCH_FIELDS.contains(&x.as_str()) || x == "other")
+}
+
+pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
+    let mut d = ConfigDiff::default();
+    for (n, m) in &new.models {
+        match old.models.get(n) {
+            None => d.models_added.push(n.clone()),
+            Some(o) if o != m => {
+                let fields = model_fields_changed(o, m);
+                let launch = launch_changed(o, m);
+                d.models_changed.push(ModelChange { name: n.clone(), fields, launch });
+            }
+            _ => {}
+        }
+    }
+    d.models_removed = old.models.keys().filter(|n| !new.models.contains_key(*n)).cloned().collect();
+    for (n, a) in &new.aliases {
+        match old.aliases.get(n) {
+            None => d.aliases_added.push(n.clone()),
+            Some(o) if o != a => d.aliases_changed.push(n.clone()),
+            _ => {}
+        }
+    }
+    d.aliases_removed = old.aliases.keys().filter(|n| !new.aliases.contains_key(*n)).cloned().collect();
+    d.scheduler_changed = changed_fields!(
+        old.scheduler,
+        new.scheduler,
+        [
+            swap_ready_timeout_s,
+            drain_timeout_s,
+            background_max_wait_s,
+            vram_wait_s,
+            restart_backoff_ms,
+            housekeeping_ms,
+            idle_window_s,
+            default_park,
+            home_model,
+            restore_order
+        ]
+    );
+    d.server_changed = changed_fields!(
+        old.server,
+        new.server,
+        [
+            listen,
+            admin_listen,
+            compat_listen,
+            compat_auth,
+            max_retryable_body_bytes,
+            keepalive_interval_ms,
+            stream_idle_timeout_s,
+            log_level,
+            shutdown_drain_s,
+            api_keys,
+            admin_token_env,
+            config_backups_keep,
+            ws_idle_timeout_s,
+            max_upload_bytes,
+            traffic_buffer,
+            metrics_public,
+            helper_socket,
+            helper_token_env
+        ]
+    );
+    d.hardware_changed =
+        changed_fields!(old.hardware, new.hardware, [backend, safety_margin_mib, ram_safety_margin_mib, ram_evict_threshold_mib, gpus]);
+    d
+}
+
+/// Settings that are read once when the listeners/tasks are built: a reload cannot apply them to the running process.
+/// Computed against the config the process *started* with, so reverting a change clears the entry.
+pub fn restart_required(boot: &Config, new: &Config) -> Vec<String> {
+    let d = diff(boot, new);
+    let mut v = Vec::new();
+    let server_restart = [
+        "listen",
+        "admin_listen",
+        "compat_listen",
+        "max_retryable_body_bytes",
+        "log_level",
+        "admin_token_env",
+        "traffic_buffer",
+        "metrics_public",
+    ];
+    for f in &d.server_changed {
+        if server_restart.contains(&f.as_str()) {
+            v.push(format!("server.{f}"));
+        }
+    }
+    if d.scheduler_changed.iter().any(|f| f == "housekeeping_ms") {
+        v.push("scheduler.housekeeping_ms".into());
+    }
+    if d.hardware_changed.iter().any(|f| f == "backend") {
+        v.push("hardware.backend".into());
+    }
+    v
+}
