@@ -37,8 +37,10 @@ async fn transcribe(State(e): State<Eng>, mut mp: Multipart) -> axum::response::
             _ => {}
         }
     }
-    axum::Json(serde_json::json!({"backend": e.name, "model": model, "file_bytes": file_bytes, "sum": sum, "language": lang}))
-        .into_response()
+    axum::Json(
+        serde_json::json!({"backend": e.name, "model": model, "model_seen": model, "file_bytes": file_bytes, "sum": sum, "language": lang}),
+    )
+    .into_response()
 }
 
 struct World {
@@ -110,7 +112,7 @@ async fn hundred_mib_upload_streams_with_bounded_memory_and_model_rewritten() {
     assert_eq!(r.status(), 200);
     let v: serde_json::Value = r.json().await.unwrap();
     assert_eq!(v["backend"], "whisper");
-    assert_eq!(v["model"], "whisper-up", "model rewritten to the upstream id");
+    assert_eq!(v["model_seen"], "whisper-up", "model rewritten to the upstream id");
     assert_eq!(v["language"], "it", "fields before model pass through");
     assert_eq!(v["file_bytes"], 100 * MIB);
     assert_eq!(v["sum"], sum, "file bytes pass through unchanged");
@@ -126,7 +128,7 @@ async fn chunked_upload_above_threshold_streams() {
     reset_peak();
     let (f, sum) = form("whisper-1", 5 * MIB, false, false);
     let v: serde_json::Value = post_form(&w, f).await.json().await.unwrap();
-    assert_eq!(v["model"], "whisper-up");
+    assert_eq!(v["model_seen"], "whisper-up");
     assert_eq!(v["file_bytes"], 5 * MIB);
     assert_eq!(v["sum"], sum);
     assert!(peak_buffered_bytes() > 0 && peak_buffered_bytes() < 4 * MIB);
@@ -186,8 +188,18 @@ async fn small_upload_stays_buffered_and_falls_back() {
         assert_eq!(r.status(), 200, "buffered path replays on the fallback (known_len={known})");
         let v: serde_json::Value = r.json().await.unwrap();
         assert_eq!(v["backend"], "stt-fallback");
-        assert_eq!(v["model"], "stt-fallback-up");
+        assert_eq!(v["model_seen"], "stt-fallback-up");
         assert_eq!(v["sum"], sum);
     }
     assert_eq!(peak_buffered_bytes(), 0, "streaming path not used for small bodies");
+}
+
+#[tokio::test]
+async fn transcription_response_model_is_the_requested_alias() {
+    let _g = SERIAL.lock().await;
+    let w = world(rigx::CFG).await;
+    let (f, _sum) = form("whisper-1", MIB, false, false);
+    let v: serde_json::Value = post_form(&w, f).await.json().await.unwrap();
+    assert_eq!(v["model"], "whisper-1", "response `model` reports the alias the client asked for");
+    assert_eq!(v["model_seen"], "whisper-up", "the engine still received the upstream id");
 }

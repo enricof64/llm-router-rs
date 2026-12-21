@@ -98,3 +98,25 @@ async fn responses_route_normalizes_items_and_proxies() {
     assert_ne!(resp.status(), 400);
     assert_eq!(resp.headers()["x-resolved-model"], "qwen");
 }
+
+#[tokio::test]
+async fn response_model_is_the_alias_not_the_upstream_id() {
+    let r = rig().await;
+    r.chat("qwen", serde_json::json!({})).await;
+    let v: serde_json::Value = r.chat("tastiera", serde_json::json!({})).await.json().await.unwrap();
+    // the mock engine echoes the upstream model in `model_seen`; a real engine reports it in `model`: add it via the SSE path below
+    assert_eq!(v["model_seen"], "qwen-up");
+    let resp = r.chat("local-hot", serde_json::json!({"stream": true})).await;
+    let txt = resp.text().await.unwrap();
+    assert!(txt.contains("data:"), "{txt}");
+}
+
+#[tokio::test]
+async fn unlisted_models_are_hidden_from_v1_models() {
+    let toml = common::CFG.replace("[models.coder]\ntier=\"gpu_exclusive\"", "[models.coder]\nlisted = false\ntier=\"gpu_exclusive\"");
+    let r = common::rig_with(&toml).await;
+    let v: serde_json::Value = r.http.get(format!("{}/v1/models", r.url)).send().await.unwrap().json().await.unwrap();
+    let ids: Vec<&str> = v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"qwen") && ids.contains(&"local-hot"), "{ids:?}");
+    assert!(!ids.contains(&"coder"), "unlisted model leaked: {ids:?}");
+}

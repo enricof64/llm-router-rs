@@ -530,6 +530,8 @@ background transaction that yields to interactive traffic, exponential backoff `
 
 Park strategies (`unload` via capy-flash endpoints, engine-managed `sleep`, `cuda-checkpoint`) are implemented in `scheduler/park.rs` but **unmeasured**: no real engine spike has been run, so every model stays on `stop` until `park_verified = true` is set by hand after one.
 
+**Drop-in parity (done):** responses report the alias the client asked for in `model` (JSON bodies and SSE frames; binary/audio untouched; `gateway/rewrite.rs`), and `Model.listed = false` hides internal models from `/v1/models` (the LiteLLM importer marks the models it generates unlisted).
+
 **Not yet:** wss:// upstreams, config hot-reload; host helper and `driver = "container"` are done (§16.1; tested against a fake `docker` script, not a real Docker daemon); metrics gaps: no per-key/tenant labels, tokens/s only for streams, queue depth counts requests inside `acquire` (there is no separate waiting queue yet), requests rejected before the model is known (bad JSON, missing model) are not traced.
 
 **Park strategies** (`src/scheduler/park.rs`, `src/drivers/{capy_flash,cuda_checkpoint}.rs`): done and tested against mock engines / a fake `cuda-checkpoint` script.
