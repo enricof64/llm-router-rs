@@ -14,9 +14,14 @@ on the admin listener (`/ui`: dashboard, model start/stop, route dry run; one em
 for the design and what is still missing, and [config.example.toml](config.example.toml) for the configuration shape. Everything in this repository
 is generic; deployment-specific configuration (aliases, hosts, keys) belongs outside version control.
 
+Residents that live in **other containers** are controlled through `vram-router-helper`, a small host-side binary with a Unix-socket allow-list
+(`start`/`stop`/`status` of named containers only; the Docker socket is never mounted into the router) and `driver = "container"` — see
+ARCHITECTURE §16.1.
+
 ```sh
 cargo test                       # unit + integration tests (no GPU needed)
 cargo run -- --config config.toml
+cargo run --bin vram-router-helper -- --config helper.toml --socket /run/vram-router/helper.sock
 cargo run --bin litellm-import -- litellm/config.yaml > aliases.toml   # migration helper
 ```
 

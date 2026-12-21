@@ -52,6 +52,21 @@ home_model = "qwen4-35b"                 # restored when the pool is empty (buil
 restore_order = ["embedder", "reranker", "whisper-cpp", "chatterbox", "qwen4-35b"]
 
 # --------------------------------------------------------------------------
+# A resident living in ANOTHER container, driven through the host helper (ARCHITECTURE §16.1).
+# Uncomment and set server.helper_socket (+ optional helper_token_env) (or helper_socket here) to use it.
+# --------------------------------------------------------------------------
+# [models.speech-container]
+# tier = "gpu_resident"
+# driver = "container"
+# container = "speech"                    # alias in the helper's allow-list
+# base_url = "http://speech-engine:8000/v1"
+# health_path = "/health"
+# upstream_model = "speech"
+# reserved_vram_mib = { gpu1 = 2048 }
+# autostart = true
+# ready_timeout_s = 120
+
+# --------------------------------------------------------------------------
 # gpu_resident: never downgraded to CPU, never evicted by the scheduler.
 # --------------------------------------------------------------------------
 [models.whisper-cpp]

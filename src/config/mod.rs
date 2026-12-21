@@ -55,6 +55,10 @@ pub struct Server {
     /// Also serve `/metrics` on the main listener (default: admin listener only).
     #[serde(default)]
     pub metrics_public: bool,
+    /// Unix socket of `vram-router-helper`, default for `driver = "container"` models (ARCHITECTURE §16).
+    pub helper_socket: Option<String>,
+    /// Env var holding the helper's shared secret (sent as `x-helper-token`).
+    pub helper_token_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
@@ -197,6 +201,8 @@ pub enum DriverKind {
     CapyFlash,
     CudaCheckpoint,
     RemoteHttp,
+    /// Backend living in another container, started/stopped through the host helper.
+    Container,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -252,6 +258,11 @@ pub struct Model {
     // remote
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    // container driver
+    /// Alias in the helper's allow-list (`[containers.<alias>]`).
+    pub container: Option<String>,
+    /// Overrides `server.helper_socket` for this model.
+    pub helper_socket: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -12,6 +12,17 @@ impl Config {
                         e.push(format!("model {n}: remote needs base_url"));
                     }
                 }
+                _ if m.driver == DriverKind::Container => {
+                    if m.base_url.is_none() {
+                        e.push(format!("model {n}: container driver needs base_url (the engine's /v1 URL)"));
+                    }
+                    if m.container.is_none() {
+                        e.push(format!("model {n}: container driver needs `container` (helper alias)"));
+                    }
+                    if m.helper_socket.is_none() && self.server.helper_socket.is_none() {
+                        e.push(format!("model {n}: container driver needs helper_socket (model or server)"));
+                    }
+                }
                 _ => {
                     if m.command.is_none() {
                         e.push(format!("model {n}: local model needs command"));

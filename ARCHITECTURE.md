@@ -192,6 +192,7 @@ pub trait RuntimeDriver: Send + Sync {
 | `ProcessDriver` | whisper.cpp, chatterbox, basalt, llama-server, embedder, reranker | process group, env incl. `CUDA_VISIBLE_DEVICES`, log forwarding to `tracing`, readiness poll, restart-on-crash only for `always_on_cpu`/`gpu_resident` |
 | `CapyFlashDriver` | capy-flash | wraps a `ProcessDriver`. `unload` → `POST /unload` (409 while a request runs → treated as drain not finished, retry), `load` → `POST /load` (503 = not enough VRAM → surfaces as a planning error). Same model file → `unload/load`; different model file → `stop/start`. Reserves a `switch()` hook for a future `POST /switch`. Uses `/health` state to distinguish `Unloaded` from `Down`. |
 | `CudaCheckpointDriver` | wrapper over any `ProcessDriver` | shells out to `cuda-checkpoint --toggle --pid`. `checkpoint`/`restore` only. **The binary may be missing** — driver reports `capabilities().checkpoint = false` when it is missing, and the config validator rejects `park = "checkpoint"` then. Engines with multi-process/NCCL (tp2) may not be checkpointable at all: per-model opt-in, default off. |
+| `ContainerDriver` | residents in other containers | talks to `vram-router-helper` over a Unix socket (§16.1); readiness/health via the engine's own HTTP health |
 | `RemoteHttpDriver` | OpenRouter, any OpenAI-compatible | `Hot` always; key from env var (`api_key_env`), never from the file; circuit breaker so `spillover` can skip a dead remote. |
 
 ---
@@ -382,6 +383,60 @@ routes on `compat_listen`. Only OpenAI-compatible backends are supported. Key im
 - Residents that live in separate containers need a start/stop path: a restricted host-side helper on a Unix socket (`start|stop|status` for named
   containers). The Docker socket is not mounted into the router.
 
+### 16.1 Host helper (`vram-router-helper`) and `driver = "container"`
+
+The helper is a second, tiny binary that runs on the **host** (it needs the docker CLI) and listens on a Unix socket (mode 0660, optional group).
+It reads an allow-list (`helper.toml`):
+
+```toml
+socket = "/run/vram-router/helper.sock"   # or --socket
+socket_group = "vram-router"              # optional; the router container's user must be able to write the socket
+token_env = "VRAM_HELPER_TOKEN"           # optional shared secret, sent as `x-helper-token` (in addition to socket permissions)
+default_stop_timeout_s = 30
+max_stop_timeout_s = 60                   # `?timeout=` is capped here
+
+[containers.speech]                       # alias used by the router
+name = "speech-engine"                    # docker container name, validated as [A-Za-z0-9][A-Za-z0-9_.-]*
+verbs = ["status", "start", "stop"]       # default: all three
+```
+
+Protocol (HTTP/1.1 over the socket): `GET /v1/containers/{alias}` -> `{"alias","status","health"}` (`status` is one of
+running/exited/restarting/created/paused/removing/dead/unknown, `health` is healthy/unhealthy/starting or null when the container defines no
+healthcheck); `POST /v1/containers/{alias}/start`; `POST /v1/containers/{alias}/stop[?timeout=N]`. Start and stop are idempotent and answer
+with the new status. Unknown alias, unknown path or a verb not allowed for that alias is a plain 404. There is no way to pass docker arguments:
+the helper only runs `docker start <name>`, `docker stop -t N <name>`, `docker inspect --format ... <name>` through `std::process::Command` with fixed
+argument arrays (no shell), and every action is logged.
+
+Router side: a model with `driver = "container"` needs `container` (the alias), `base_url` (engine `/v1` URL as seen from the router), and a helper
+socket (`helper_socket` on the model or `server.helper_socket`; `server.helper_token_env` names the env var with the secret). `start` = `POST start`
+then wait until the engine's own `health_path`/`ready_json` says Ready (failing early if the container dies); `stop` = `POST stop`; `health` =
+container status + HTTP probe; crash supervision polls the container status, so a resident in another container is restarted/evicted/restored
+exactly like a local process.
+
+Deployment: run the helper as a service and mount only the socket into the router container.
+
+```ini
+# /etc/systemd/system/vram-router-helper.service
+[Unit]
+Description=vram-router host helper
+After=docker.service
+[Service]
+Environment=VRAM_HELPER_TOKEN=change-me
+ExecStart=/usr/local/bin/vram-router-helper --config /etc/vram-router/helper.toml
+User=root
+Restart=on-failure
+RuntimeDirectory=vram-router
+[Install]
+WantedBy=multi-user.target
+```
+
+The helper creates the socket in a private 0700 staging directory beside it and renames it into place, so it is never reachable with a wider mode than 0660; it shuts down gracefully on SIGTERM/Ctrl-C and removes the socket file.
+
+Without systemd: `VRAM_HELPER_TOKEN=change-me nohup vram-router-helper -c /etc/vram-router/helper.toml -s /run/vram-router/helper.sock &`.
+Mount `-v /run/vram-router/helper.sock:/run/vram-router/helper.sock` (the single socket file, not the directory with the Docker socket) into the router
+container. Whoever can write the socket can start/stop the allow-listed containers and nothing else; the helper itself runs with docker access, so
+keep the allow-list minimal.
+
 ## 17. Rationale (review outcomes already reflected in the body)
 
 - 17.1 Scheduler-owned transactions (never owned by an HTTP handler); subscribers get a terminal `(generation, Result)`; dependencies are resolved inside the
@@ -474,5 +529,5 @@ background transaction that yields to interactive traffic, exponential backoff `
 **WebSocket proxy** (`gateway/ws.rs`: `GET /v1/realtime`, `/v1/audio/stream`, `?model=`; resolve/acquire/fallback and upstream connect happen before the upgrade is answered; one in-flight + activity guard per session so swaps drain behind it; close frames and errors relayed both ways, `server.ws_idle_timeout_s` idle close on data frames with ping keep-alive; plain `ws://` upstreams only, no TLS connector). **Pure-streaming multipart** (`gateway/upload.rs`): above `max_retryable_body_bytes` (Content-Length, or a chunked body that outgrows it) only the leading fields up to `model` are read (`model` before `file`, else 400), the backend is acquired, and the body streams through with only the `model` value rewritten; bounded memory (`peak_buffered_bytes` test hook), capped by `server.max_upload_bytes` (2 GiB), no retry/fallback once the upload started.
 
 **Not yet:** wss:// upstreams, CapyFlash /
-CudaCheckpoint / sleep park strategies, config hot-reload, host helper for external containers; metrics gaps: no per-key/tenant labels, tokens/s only for streams, queue depth counts requests inside `acquire` (there is no separate waiting queue yet), requests rejected before the model is known (bad JSON, missing model) are not traced.
+CudaCheckpoint / sleep park strategies, config hot-reload; host helper and `driver = "container"` are done (§16.1; tested against a fake `docker` script, not a real Docker daemon); metrics gaps: no per-key/tenant labels, tokens/s only for streams, queue depth counts requests inside `acquire` (there is no separate waiting queue yet), requests rejected before the model is known (bad JSON, missing model) are not traced.
 
