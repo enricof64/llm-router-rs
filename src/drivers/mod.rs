@@ -70,6 +70,7 @@ pub trait RuntimeDriver: Send + Sync {
 }
 
 pub mod capy_flash; // Phase 3
+pub mod container;
 pub mod cuda_checkpoint; // Phase 3
 pub mod mock;
 pub mod process;
@@ -82,6 +83,7 @@ pub fn build(cfg: &Config, reserve: Arc<AtomicU64>) -> HashMap<String, Arc<dyn R
         .map(|(n, m)| {
             let d: Arc<dyn RuntimeDriver> = match (m.tier, m.driver) {
                 (Tier::Remote, _) | (_, DriverKind::RemoteHttp) => Arc::new(remote::RemoteHttpDriver::new(n, m)),
+                (_, DriverKind::Container) => Arc::new(container::ContainerDriver::from_config(cfg, n, m)),
                 // CapyFlash/CudaCheckpoint drivers wrap ProcessDriver in Phase 3; until then they behave as plain processes.
                 _ => Arc::new(process::ProcessDriver::new(n, m, reserve.clone())),
             };

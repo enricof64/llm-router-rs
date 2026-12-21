@@ -1,0 +1,132 @@
+mod fake_docker;
+use fake_docker::*;
+use std::time::Duration;
+use vram_router::helper::client::request;
+
+const T: Duration = Duration::from_secs(10);
+
+async fn setup(extra: &str, token: Option<&str>) -> (Fake, std::path::PathBuf) {
+    let f = Fake::new();
+    let toml = f.helper_toml(&[("speech", "speech-engine")], extra);
+    let s = spawn_helper(&f, &toml, token);
+    (f, s)
+}
+
+#[tokio::test]
+async fn status_mapping_and_health() {
+    let (f, s) = setup("", None).await;
+    for st in ["running", "exited", "restarting"] {
+        f.set_state("speech-engine", &format!("{st}|"));
+        let r = request(&s, "GET", "/v1/containers/speech", None, T).await.unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.json()["status"], st);
+        assert!(r.json()["health"].is_null());
+    }
+    f.set_state("speech-engine", "running|healthy");
+    let r = request(&s, "GET", "/v1/containers/speech", None, T).await.unwrap();
+    assert_eq!(r.json()["health"], "healthy");
+    f.set_state("speech-engine", "weird|");
+    let r = request(&s, "GET", "/v1/containers/speech", None, T).await.unwrap();
+    assert_eq!(r.json()["status"], "unknown");
+    // absent container -> 502, not a crash
+    std::fs::remove_file(f.dir.join("state/speech-engine")).unwrap();
+    let r = request(&s, "GET", "/v1/containers/speech", None, T).await.unwrap();
+    assert_eq!(r.status, 502);
+}
+
+#[tokio::test]
+async fn start_stop_use_fixed_argv_and_are_idempotent() {
+    let (f, s) = setup("", None).await;
+    f.set_state("speech-engine", "exited|");
+    let r = request(&s, "POST", "/v1/containers/speech/start", None, T).await.unwrap();
+    assert_eq!((r.status, r.json()["status"].as_str().unwrap().to_string()), (200, "running".into()));
+    let r = request(&s, "POST", "/v1/containers/speech/start", None, T).await.unwrap();
+    assert_eq!(r.status, 200, "start on a running container is ok");
+    let r = request(&s, "POST", "/v1/containers/speech/stop", None, T).await.unwrap();
+    assert_eq!(r.json()["status"], "exited");
+    let r = request(&s, "POST", "/v1/containers/speech/stop", None, T).await.unwrap();
+    assert_eq!(r.status, 200, "stop on a stopped container is ok");
+    let argv = f.argv();
+    assert!(argv.contains(&"start speech-engine".to_string()));
+    assert!(argv.contains(&"stop -t 30 speech-engine".to_string()));
+    assert!(argv.iter().any(|a| a.starts_with("inspect --format ") && a.ends_with(" speech-engine")));
+}
+
+#[tokio::test]
+async fn allow_list_and_injection_attempts_never_reach_docker() {
+    let (f, s) = setup("", None).await;
+    for p in [
+        "/v1/containers/nope",
+        "/v1/containers/speech;id",
+        "/v1/containers/speech%3Bid/start",
+        "/v1/containers/..%2F..%2Fetc/start",
+        "/v1/containers/%2e%2e/stop",
+        "/v1/containers/speech%20x/start",
+        "/v1/containers/speech-engine", // container name is not the alias
+        "/v1/containers/-rf/start",
+        "/v1/images",
+        "/v1/containers/speech/remove",
+    ] {
+        for m in ["GET", "POST"] {
+            let r = request(&s, m, p, None, T).await.unwrap();
+            assert!(r.status == 404 || r.status == 405, "{m} {p} -> {}", r.status);
+        }
+    }
+    assert!(f.argv().is_empty(), "docker must not be invoked: {:?}", f.argv());
+}
+
+#[tokio::test]
+async fn verbs_are_restricted_per_container() {
+    let f = Fake::new();
+    let toml = format!("docker_bin = \"{}\"\n[containers.ro]\nname = \"c1\"\nverbs = [\"status\"]\n", f.bin.display());
+    let s = spawn_helper(&f, &toml, None);
+    f.set_state("c1", "running|");
+    assert_eq!(request(&s, "GET", "/v1/containers/ro", None, T).await.unwrap().status, 200);
+    assert_eq!(request(&s, "POST", "/v1/containers/ro/start", None, T).await.unwrap().status, 404);
+    assert_eq!(request(&s, "POST", "/v1/containers/ro/stop", None, T).await.unwrap().status, 404);
+    assert!(f.argv().iter().all(|a| a.starts_with("inspect")));
+}
+
+#[tokio::test]
+async fn stop_timeout_is_capped_and_validated() {
+    let (f, s) = setup("max_stop_timeout_s = 20\ndefault_stop_timeout_s = 5", None).await;
+    f.set_state("speech-engine", "running|");
+    request(&s, "POST", "/v1/containers/speech/stop?timeout=9999", None, T).await.unwrap();
+    request(&s, "POST", "/v1/containers/speech/stop?timeout=3", None, T).await.unwrap();
+    request(&s, "POST", "/v1/containers/speech/stop", None, T).await.unwrap();
+    let r = request(&s, "POST", "/v1/containers/speech/stop?timeout=1;rm", None, T).await.unwrap();
+    assert_eq!(r.status, 400);
+    let stops: Vec<String> = f.argv().into_iter().filter(|a| a.starts_with("stop")).collect();
+    assert_eq!(stops, ["stop -t 20 speech-engine", "stop -t 3 speech-engine", "stop -t 5 speech-engine"]);
+}
+
+#[tokio::test]
+async fn token_is_enforced_when_configured() {
+    let (f, s) = setup("", Some("s3cret")).await;
+    f.set_state("speech-engine", "running|");
+    assert_eq!(request(&s, "GET", "/v1/containers/speech", None, T).await.unwrap().status, 401);
+    assert_eq!(request(&s, "GET", "/v1/containers/speech", Some("wrong!"), T).await.unwrap().status, 401);
+    assert_eq!(request(&s, "POST", "/v1/containers/speech/stop", None, T).await.unwrap().status, 401);
+    assert!(f.argv().is_empty());
+    assert_eq!(request(&s, "GET", "/v1/containers/speech", Some("s3cret"), T).await.unwrap().status, 200);
+}
+
+#[tokio::test]
+async fn socket_mode_is_0660() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_f, s) = setup("", None).await;
+    let mode = std::fs::metadata(&s).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o660);
+}
+
+#[test]
+fn config_rejects_unsafe_names() {
+    use vram_router::helper::HelperConfig;
+    for bad in ["-rf", "a b", "a;b", "../x", "", "a$(id)"] {
+        let t = format!("[containers.x]\nname = {bad:?}\n");
+        assert!(HelperConfig::parse(&t).is_err(), "{bad:?} accepted");
+    }
+    assert!(HelperConfig::parse("[containers.\"a;b\"]\nname = \"ok\"\n").is_err());
+    assert!(HelperConfig::parse("[containers.speech]\nname = \"speech_1.v2-x\"\n").is_ok());
+    assert!(HelperConfig::parse("default_stop_timeout_s = 90\n").is_err());
+}
