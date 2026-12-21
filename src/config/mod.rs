@@ -238,6 +238,23 @@ pub struct Model {
     pub park: Option<Park>,
     /// Ready only when the health body contains these JSON fields (basalt: {loaded: true}).
     pub ready_json: Option<BTreeMap<String, serde_json::Value>>,
+    /// Health body fields meaning "process alive, weights unloaded from VRAM" (capy-flash after `POST /unload`).
+    pub unloaded_json: Option<BTreeMap<String, serde_json::Value>>,
+    /// Health body fields meaning "engine put itself to sleep" (VRAM freed, host RAM kept; it wakes on the next request).
+    pub sleeping_json: Option<BTreeMap<String, serde_json::Value>>,
+    /// Idle seconds after which an engine-managed sleep starts; substituted for `{sleep_idle_s}` in `args`/`env`.
+    #[serde(default)]
+    pub sleep_idle_s: u64,
+    /// Park strategies other than `stop` are used for this model only when this is true. Set it after a measured spike
+    /// (ARCHITECTURE §17.3): until then every eviction stops the model, with a warning if a park strategy was configured.
+    #[serde(default)]
+    pub park_verified: bool,
+    /// `cuda-checkpoint` binary for `driver = "cuda_checkpoint"` (name looked up in `PATH`, or a path). Default `cuda-checkpoint`.
+    pub checkpoint_bin: Option<String>,
+    /// Timeout of every park/unpark driver call (unload, checkpoint, restore, `cuda-checkpoint` invocations) and the
+    /// time a busy engine (HTTP 409) is retried before the router falls back to `stop`.
+    #[serde(default = "d_park_timeout")]
+    pub park_timeout_s: u64,
     /// Later feature: on-demand CPU copy used when this resident's GPU is taken.
     pub cpu_fallback: Option<String>,
     /// Parallel request slots; a `ride` alias needs a free one.
@@ -309,6 +326,9 @@ impl Config {
         if !errs.is_empty() {
             anyhow::bail!("invalid config:\n  {}", errs.join("\n  "));
         }
+        for w in cfg.warnings() {
+            tracing::warn!("config: {w}");
+        }
         Ok(cfg)
     }
 
@@ -364,6 +384,9 @@ fn d_stream_idle() -> u64 {
 }
 fn d_retry_body() -> u64 {
     25 * 1024 * 1024
+}
+fn d_park_timeout() -> u64 {
+    30
 }
 fn d_model_ready() -> u64 {
     120

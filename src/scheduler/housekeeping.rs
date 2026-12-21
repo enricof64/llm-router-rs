@@ -16,15 +16,6 @@ impl Scheduler {
     /// Spawn the housekeeping task. `shutdown()` stops it and waits for it to finish. Calling it twice replaces the handle
     /// of the first task, which keeps running until shutdown, so call it once.
     pub fn start_housekeeping(self: &Arc<Self>) {
-        for b in self.backends.values() {
-            if b.cfg.tier == Tier::GpuExclusive && b.cfg.ttl_idle_s > 0 {
-                if let Some(p) = b.cfg.park {
-                    if p != crate::config::Park::Stop {
-                        tracing::warn!(model = %b.name, park = ?p, "idle TTL parks by `stop` only in this phase; park strategy ignored");
-                    }
-                }
-            }
-        }
         let s = self.clone();
         let mut stop = self.hk_stop.subscribe();
         let period = Duration::from_millis(self.cfg.scheduler.housekeeping_ms.max(1));
@@ -46,6 +37,7 @@ impl Scheduler {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
+        self.sync_sleeping().await;
         self.park_idle_models().await;
         self.restore_pool().await;
     }
@@ -80,11 +72,8 @@ impl Scheduler {
             if !b.try_begin_park(ttl) {
                 continue;
             }
-            tracing::info!(model = %b.name, idle_s = b.cfg.ttl_idle_s, "idle TTL reached, parking (stop)");
-            b.bump_epoch();
-            b.set_state(BackendState::Stopping);
-            let _ = b.driver.stop().await;
-            b.set_state(BackendState::Stopped);
+            tracing::info!(model = %b.name, idle_s = b.cfg.ttl_idle_s, "idle TTL reached, parking");
+            self.park_victim(b).await;
         }
     }
 

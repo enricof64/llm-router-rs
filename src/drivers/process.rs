@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 /// Managed child process in its own process group. `stop` kills the whole group (no orphan GPU processes).
 pub struct ProcessDriver {
     name: String,
-    cfg: Model,
+    pub(crate) cfg: Model,
     reserve: Arc<AtomicU64>,
     child: Mutex<Option<Child>>,
     http: reqwest::Client,
@@ -27,13 +27,14 @@ impl ProcessDriver {
         }
     }
 
-    fn port(&self) -> u16 {
+    pub(crate) fn port(&self) -> u16 {
         self.cfg.port.unwrap_or(0)
     }
 
     fn render(&self, a: &str) -> String {
         a.replace("{port}", &self.port().to_string())
             .replace("{model_id}", &self.cfg.upstream_model)
+            .replace("{sleep_idle_s}", &self.cfg.sleep_idle_s.to_string())
             .replace("{vram_reserve_mib}", &self.reserve.load(Ordering::Relaxed).to_string())
     }
 
@@ -42,15 +43,36 @@ impl ProcessDriver {
         let url = format!("http://127.0.0.1:{}{}", self.port(), path);
         match self.http.get(&url).send().await {
             Ok(r) if r.status().is_success() => {
-                let Some(want) = &self.cfg.ready_json else { return Health::Ready };
-                match r.json::<serde_json::Value>().await {
-                    Ok(v) if want.iter().all(|(k, w)| v.get(k) == Some(w)) => Health::Ready,
-                    _ => Health::Loading,
+                let c = &self.cfg;
+                if c.ready_json.is_none() && c.unloaded_json.is_none() && c.sleeping_json.is_none() {
+                    return Health::Ready;
+                }
+                let body = r.json::<serde_json::Value>().await.ok();
+                let matches = |want: &Option<std::collections::BTreeMap<String, serde_json::Value>>| match (want, &body) {
+                    (Some(w), Some(v)) => w.iter().all(|(k, x)| v.get(k) == Some(x)),
+                    _ => false,
+                };
+                if matches(&c.ready_json) {
+                    Health::Ready
+                } else if matches(&c.unloaded_json) {
+                    Health::Unloaded
+                } else if matches(&c.sleeping_json) {
+                    Health::Sleeping
+                } else if c.ready_json.is_none() {
+                    // no readiness spec: any 2xx that is neither unloaded nor sleeping counts as ready
+                    Health::Ready
+                } else {
+                    Health::Loading
                 }
             }
             Ok(r) => Health::Down(format!("http {}", r.status())),
             Err(e) => Health::Down(e.to_string()),
         }
+    }
+
+    /// Child pid while it runs (what `cuda-checkpoint --pid` needs).
+    pub(crate) async fn pid(&self) -> Option<u32> {
+        self.child.lock().await.as_ref().and_then(|c| c.id())
     }
 
     async fn alive(&self) -> bool {
@@ -137,6 +159,10 @@ impl RuntimeDriver for ProcessDriver {
 
     fn endpoint(&self) -> Endpoint {
         Endpoint { base_url: format!("http://127.0.0.1:{}/v1", self.port()), auth_header: None }
+    }
+
+    fn capabilities(&self) -> DriverCaps {
+        DriverCaps { sleep: self.cfg.sleeping_json.is_some(), ..Default::default() }
     }
 }
 

@@ -1,5 +1,5 @@
 //! Pool scheduler (ARCHITECTURE §2, §3, §17.1): scheduler-owned transactions, singleflight, admission with slot
-//! reservation, drain, resident eviction/restore, priority gating. Phase 2 parks by `stop` only.
+//! reservation, drain, resident eviction/restore, priority gating. Parking beyond `stop`: see `park.rs`.
 use crate::config::{Config, Tier};
 use crate::drivers::RuntimeDriver;
 use crate::hardware::HardwareMonitor;
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 
 mod housekeeping;
+mod park;
 
 pub use crate::config::Priority;
 
@@ -65,6 +66,8 @@ pub struct Backend {
     last_error: Mutex<Option<String>>,
     /// Last admission or completion of a request; drives the idle TTL (ARCHITECTURE §6, §12).
     last_activity: Mutex<Instant>,
+    /// When the backend entered a parked state (oldest retained is reclaimed first, I6).
+    parked_at: Mutex<Option<Instant>>,
 }
 
 pub enum Admit {
@@ -101,6 +104,7 @@ impl Backend {
             epoch_notify: Notify::new(),
             last_error: Mutex::new(None),
             last_activity: Mutex::new(Instant::now()),
+            parked_at: Mutex::new(None),
         })
     }
 
@@ -532,13 +536,10 @@ impl Scheduler {
             }
         }
         tracing::debug!(%txn_id, phase = "park", "transaction");
-        // ---- park (Phase 2: stop)
+        // ---- park (the model's strategy when verified and possible, else stop; scheduler/park.rs)
         let mut left_evict_all = false;
         for v in &victims {
-            v.bump_epoch();
-            v.set_state(BackendState::Stopping);
-            let _ = v.driver.stop().await;
-            v.set_state(BackendState::Stopped);
+            self.park_victim(v).await;
             if v.cfg.tier == Tier::GpuResident {
                 v.suppressed.store(true, Ordering::SeqCst);
                 self.evicted.lock().unwrap().push(v.name.clone());
@@ -555,6 +556,7 @@ impl Scheduler {
                 self.restore_residents().await;
             }
             self.recompute_reserve();
+            self.make_ram_room(&target).await;
             for d in &target.cfg.depends_on {
                 let db = &self.backends[d];
                 if db.state() != BackendState::Hot && !db.suppressed.load(Ordering::SeqCst) {
@@ -562,7 +564,7 @@ impl Scheduler {
                 }
             }
             self.wait_resources(&target, !victims.is_empty()).await?;
-            self.start_backend(&target).await
+            self.activate_backend(&target).await
         }
         .await;
         if res.is_err() && !self.evicted.lock().unwrap().is_empty() {
@@ -585,6 +587,7 @@ impl Scheduler {
                 if b.name != target.name
                     && b.cfg.tier == Tier::GpuExclusive
                     && !matches!(b.state(), BackendState::Stopped | BackendState::Failed)
+                    && !b.state().is_parked()
                 {
                     victims.push(b.clone());
                 }
