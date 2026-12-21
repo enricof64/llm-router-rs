@@ -9,7 +9,7 @@
 //! Idle policy: a session with no text/binary frame in either direction for `server.ws_idle_timeout_s` is closed (1001);
 //! pings go to both peers every half of that, so intermediaries keep the connection open but pongs do not count as traffic.
 //! Upstream `wss://` needs a TLS connector this build does not include: use `ws://` (plain, local) engines.
-use super::{AppState, Attempt, Prep, authorize, err, prepare, priority, resolve_err};
+use super::{AppState, Attempt, Prep, authorize, err, prepare, priority, req_id, resolve_err};
 use crate::resolver::RouteCtx;
 use crate::scheduler::{ActivityGuard, InFlightGuard};
 use axum::Router;
@@ -72,7 +72,7 @@ async fn ws_route(
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
     for cand in cands {
-        let att = match prepare(&st, &cand, prio, false).await {
+        let att = match prepare(&st, &cand, prio, false, req_id(&headers)).await {
             Ok(a) => a,
             Err(Prep::Fail(r)) => {
                 last = r;

@@ -7,7 +7,9 @@
 //!   id; every other byte passes through untouched. Memory stays bounded to a few chunks (see `peak_buffered_bytes`).
 //!   **No retry or fallback once the upload started**: a stream cannot be replayed. Fallback candidates are only tried while
 //!   acquiring the backend, before the first body byte is sent. Total size is capped by `server.max_upload_bytes`.
-use super::{AppState, Attempt, Prep, authorize, err, finish, prepare, priority, resolve_err, transcriptions_buffered};
+use super::{
+    AppState, Attempt, Prep, alias_label, authorize, err, finish, prepare, priority, req_id, resolve_err, transcriptions_buffered,
+};
 use crate::resolver::RouteCtx;
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Multipart, Request, State};
@@ -246,6 +248,7 @@ async fn stream_upload(
         return r;
     }
     let prio = priority(&headers);
+    let tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&st.cfg, &model), prio.label());
     let resolved = match st.resolver.resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
         Ok(r) => r,
         Err(e) => return resolve_err(e),
@@ -255,7 +258,7 @@ async fn stream_upload(
     let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
     let mut chosen: Option<Attempt> = None;
     for cand in cands {
-        match prepare(&st, &cand, prio, false).await {
+        match prepare(&st, &cand, prio, false, req_id(&headers)).await {
             Ok(a) => {
                 chosen = Some(a);
                 break;
@@ -293,7 +296,7 @@ async fn stream_upload(
     }
     // No fallback past this point: the upload cannot be replayed.
     match rb.send().await {
-        Ok(up) => finish(up, att, &resolved.alias, act),
+        Ok(up) => finish(up, att, &resolved.alias, act, tr),
         Err(e) => err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}: {e}", att.backend)),
     }
 }
