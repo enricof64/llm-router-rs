@@ -24,6 +24,12 @@ pub struct Resolved {
     pub defaults: Map<String, Value>,
     /// Never swap for this request; wait for a slot instead.
     pub ride: bool,
+    /// Alias `overrides`: forced request values (outer alias wins over the alias it points at).
+    pub overrides: Map<String, Value>,
+    /// Alias `appends`: strings concatenated after the client's value.
+    pub appends: std::collections::BTreeMap<String, String>,
+    /// Alias `response_headers`.
+    pub response_headers: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -59,12 +65,21 @@ impl Resolver {
             if let Some(m) = self.cfg.models.get(name) {
                 // a resident's CPU copy answers while the resident is evicted/failed
                 let fallbacks = m.cpu_fallback.iter().cloned().collect();
-                return Ok(Resolved { alias: name.into(), backend: name.into(), fallbacks, defaults: Map::new(), ride: false });
+                return Ok(Resolved {
+                    alias: name.into(),
+                    backend: name.into(),
+                    fallbacks,
+                    defaults: Map::new(),
+                    ride: false,
+                    overrides: Map::new(),
+                    appends: Default::default(),
+                    response_headers: Default::default(),
+                });
             }
             return Err(ResolveError::Unknown(name.into()));
         };
         let mut r = match al {
-            Alias::Pinned { target, fallbacks, defaults } => {
+            Alias::Pinned { target, fallbacks, defaults, .. } => {
                 let mut r = self.go(target, ctx, view, depth + 1)?;
                 for f in fallbacks {
                     r.fallbacks.push(self.go(f, ctx, view, depth + 1)?.backend);
@@ -72,7 +87,7 @@ impl Resolver {
                 merge_low(&mut r.defaults, defaults);
                 r
             }
-            Alias::Active { fallback, mode, defaults_profile, defaults } => {
+            Alias::Active { fallback, mode, defaults_profile, defaults, .. } => {
                 let hot = view.hot_exclusive();
                 let chosen = match mode {
                     ActiveMode::Hot => hot.first().cloned().unwrap_or_else(|| fallback.clone()),
@@ -101,9 +116,18 @@ impl Resolver {
                 merge_low(&mut d, defaults);
                 // ride = "never swap": only when it rides an already-hot model; booting the fallback is a normal start
                 let ride = *mode == ActiveMode::Ride && !hot.is_empty();
-                Resolved { alias: name.into(), backend: chosen, fallbacks: vec![], defaults: d, ride }
+                Resolved {
+                    alias: name.into(),
+                    backend: chosen,
+                    fallbacks: vec![],
+                    defaults: d,
+                    ride,
+                    overrides: Map::new(),
+                    appends: Default::default(),
+                    response_headers: Default::default(),
+                }
             }
-            Alias::Affinity { candidates, preferred, defaults } => {
+            Alias::Affinity { candidates, preferred, defaults, .. } => {
                 let pick = candidates
                     .iter()
                     .find(|c| view.state(c) == BackendState::Hot)
@@ -127,6 +151,12 @@ impl Resolver {
             }
         };
         r.alias = name.into();
+        let io = match al {
+            Alias::Active { io, .. } | Alias::Affinity { io, .. } | Alias::Pinned { io, .. } | Alias::Spillover { io, .. } => io,
+        };
+        r.overrides.extend(io.overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+        r.appends.extend(io.appends.iter().map(|(k, v)| (k.clone(), v.clone())));
+        r.response_headers.extend(io.response_headers.iter().map(|(k, v)| (k.clone(), v.clone())));
         let _ = Tier::Remote;
         Ok(r)
     }

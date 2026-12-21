@@ -273,7 +273,8 @@ returned). `/v1/responses` must support SSE streaming as well as non-streaming.
 Optional `ttl_idle_s` per `gpu_exclusive` model: after N idle seconds, park
 (per `park`) to free VRAM, so a later whisper/TTS burst has headroom. `0` =
 never. Idle = no admission and no completed request for `ttl_idle_s`; the housekeeping task (`scheduler.housekeeping_ms`, default 1000) checks it.
-The home model is never parked by TTL. Only `stop` is implemented so far.
+The home model is never parked by TTL. Only `stop` is implemented so far. The TTL also applies to non-exclusive, non-`autostart`, non-remote models
+(on-demand helpers such as a CPU fallback engine; see "Audio pipeline").
 
 ---
 
@@ -515,6 +516,36 @@ Rules (each has a test in Phase 2 against a mock engine that emits slow chunks):
 
 ---
 
+## Audio pipeline (§19.1)
+
+Goal: the gateway can replace a separate speech proxy that sits in front of STT/TTS engines. Everything is generic and config-driven;
+engine names below (`stt-main`, `stt-fallback`, `tts-main`, `tts-fallback`) are placeholders. Code: `src/gateway/audio/`. The candidate loop
+(`run_candidates`) serves `/v1/audio/speech` (JSON) and buffered `/v1/audio/transcriptions`; the streaming-upload path (`upload.rs`) shares
+the field edits, timeouts and headers. Rule §17.2/§19.6 is unchanged: fallback only before the first byte reached the client.
+
+**Paths are resolved against the engine origin** — the endpoint `base_url` without its trailing `/v1`. This applies to `form_tts.path`
+and `warmup.path` (so a warm-up of `/v1/audio/speech` and a form engine at `/tts` both work).
+
+| Feature | Config | Behaviour |
+|---|---|---|
+| First-byte budget | model `first_byte_timeout_ms` | the budget covers response headers **and** the first body chunk, so it works for streaming audio and JSON alike. On expiry the upstream request is dropped (the engine sees a disconnect) and the next candidate is tried; the client has not received a byte. 5xx before the first byte also falls to the next candidate |
+| Sticky engine | `sticky_s`, `sticky_first_byte_ms`, `retry_503_once_when_sticky` | the last 2xx answer per `(alias, engine)` is tracked (`AudioState`). While an engine answered within `sticky_s`, its budget becomes `sticky_first_byte_ms` and one 503 is retried on the same engine, so the next piece of a reply keeps the voice. If it still fails, the request falls back (a failed request is better than none) |
+| Forced / appended fields | alias `overrides`, `appends` | order: client -> `defaults` (missing keys only) -> `overrides` (replace) -> `appends` (concatenate to a string value; a single space joins two non-empty strings; a missing value becomes the append text; non-string values are left alone). Applies to JSON bodies and multipart form fields (buffered and streaming-upload paths). `model` cannot be overridden (validated) |
+| STT field edits, streaming path | same | for uploads above `max_retryable_body_bytes` the router reads the plain fields up to the first file part (still bounded by 64 KiB), rewrites/inserts them and fixes `Content-Length`. Fields sent **after** the file part pass through untouched |
+| Normalization | model `audio_normalize = "wav16k_mono"`, `audio_normalize_optional`; `server.ffmpeg_bin`, `ffmpeg_timeout_s`, `ffmpeg_max_output_bytes` | buffered STT only: `ffmpeg -nostdin -i pipe:0 -ac 1 -ar 16000 -f wav pipe:1`, stdin/stdout written and read concurrently, hard timeout, output cap, killed on drop; the WAV header sizes are made truthful. One run serves every candidate that asks for it. Missing binary -> `500 normalize_unavailable` (candidate fails, the next one may answer) unless `audio_normalize_optional` (original audio passes through); failed conversion -> `400 normalize_failed`. **Not applied** to streamed uploads (the file is never held) |
+| Duration | model `request_timeout_base_s`, `request_timeout_per_audio_s`, `fallback_max_audio_s` | seconds = normalized WAV data / 32 000 B/s; otherwise the exact value from a WAV header; otherwise `bytes / 16 000` (a 128 kbit/s heuristic, for streamed uploads the Content-Length). Wait for the answer = `base + per_audio * seconds` (headers + first chunk; the smaller of it and `first_byte_timeout_ms` when both are set). A **fallback** candidate (index > 0) with `fallback_max_audio_s` is skipped, without being started, for longer audio; if the main engine then fails the client gets `503 audio_too_long_for_fallback` naming the limit |
+| On-demand helpers | model `ttl_idle_s` on a non-exclusive model that is not `autostart` (not remote) | `ensure_hot` starts it on first use; housekeeping stops it after `ttl_idle_s` idle seconds. "Idle" is `last_activity` (touched on `ensure_hot` entry, admission and completion); never stopped while a request holds an in-flight slot or a transaction is pending (`try_begin_park` re-checks under the state lock). The home model and `autostart` models are exempt. Works for `process` and `container` drivers |
+| Form-TTS adapter | model `api = "form_tts"`, `[models.x.form_tts]` | `/v1/audio/speech` JSON (`input`, `voice`, `speed`) becomes a form POST (`urlencoded` or `multipart`) with `text_field`, `voice_field` (and optional `speed_field`, constant `extra_fields`). `voices` maps a voice name to a file served by the assets route (`<server.public_base_url>/assets/<file>`) or to an absolute URL; unmapped names use `default_voice`, else are sent as given. The engine's audio streams back unbuffered; `content_type` is advertised when the engine sends none or `application/octet-stream` |
+| Assets route | `server.assets_dir`, `server.public_base_url` | `GET /assets/{file}` on the public listener, read-only, flat directory. The name must be a single plain segment (no `/`, `\`, NUL, control chars, leading dot) and the canonical path must stay inside the canonical directory (symlinks out are refused). 404 when `assets_dir` is unset. No authentication: it serves only what the operator placed there |
+| Warm-up | model `warmup = { path, method, body, timeout_s }` | fired (best effort, bounded by `timeout_s`, failures only logged) each time a start or unpark makes the backend Hot, holding an in-flight slot so a swap or idle stop waits for it. `POST /admin/api/models/{name}/warmup` runs it on demand and returns the engine status. Remote backends are Hot from the start and are not warmed |
+| Response headers | model and alias `response_headers` | added to the proxied response (alias first, then the answering model); never replace content headers (`content-*`), hop-by-hop headers, upstream headers or the router's own `x-resolved-model`/`x-swap-duration-ms`/`x-alias`/`x-request-id`. Names and values are validated at load |
+
+Config reload: the new model fields are not launch fields; changing them never marks a running backend `config_stale` and applies to the next request.
+
+Known limits: chat/completions apply JSON `overrides`/`appends` but not the first-byte budget, sticky window or response headers; WebSocket audio does not use any of this; the request timeout bounds time-to-first-byte, not total transcription time.
+
+---
+
 ## 20. Implementation status
 
 Done and tested against mock engines: config validation; `HardwareMonitor` (mock, system+cgroup, NVML feature); `ProcessDriver` (own process group,
@@ -552,3 +583,4 @@ Park strategies (`unload` via capy-flash endpoints, engine-managed `sleep`, `cud
 - **Maintenance mode:** `GET/POST /admin/api/maintenance {on, drain?, drain_timeout_s?}`. While on, the gateway answers new `x-priority: background` requests with 503 `maintenance` (`Retry-After: 30`); interactive requests, `/health`, `/metrics`, `/v1/models` pass, nothing in flight is cancelled and no model is stopped. `drain: true` additionally blocks the call until the in-flight count over all backends is 0 or the timeout (default `scheduler.drain_timeout_s`, max 600) passes and reports `drained`; interactive traffic keeps arriving, so a busy router can time out. The flag is in memory only (cleared by a restart).
 - **Audit log:** every config apply/reload/rollback, structured edit, key create/update/delete and maintenance toggle (applied or rejected, not dry runs) appends one JSON line `{time_ms, time, actor, action, summary, result}` to `<config path>.audit.jsonl`, rotated to `.audit.jsonl.1` past 1 MiB; `GET /admin/api/audit?limit=`. `actor` is the sanitised optional `x-admin-actor` header (default `admin`) — a label, not an authenticated identity. Summaries carry names and field names only: no key material, no config values, no request content.
 - **Not yet / not verified:** the UI JavaScript is exercised only by static checks (markers, no external URLs, no `innerHTML`, strict CSP) and by the API tests it calls, not in a real browser; creating models, and editing tier/driver/command/port, is not offered by the structured editors; `park_fallback`/`crash` events come from the existing log points only; WebSocket sessions already admitted before maintenance mode are not cut.
+**Audio pipeline (done, §19.1):** per-candidate first-byte budgets with a sticky window per `(alias, engine)` and one sticky 503 retry; alias `overrides` / `appends` for JSON and multipart (buffered and streaming-upload); `ffmpeg` normalization (`wav16k_mono`, optional/required) for buffered STT; duration-aware timeouts and the `fallback_max_audio_s` gate; idle-stop of on-demand (non-autostart, non-exclusive) models; the `form_tts` adapter and `GET /assets/{file}`; warm-up hooks (+ `POST /admin/api/models/{name}/warmup`); `response_headers` on models and aliases. Tested in `tests/voice.rs` against mock engines and a fake `ffmpeg` script, not against real engines or a real ffmpeg. **Not yet:** first-byte budget, sticky window and response headers on chat/completions, and all of it on WebSocket sessions; normalization for streamed uploads; a request-total (rather than time-to-first-byte) timeout; UI editing of the new fields.

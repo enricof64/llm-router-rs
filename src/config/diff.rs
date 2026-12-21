@@ -137,7 +137,20 @@ pub fn model_fields_changed(a: &Model, b: &Model) -> Vec<String> {
             checkpoint_bin,
             park_timeout_s,
             container,
-            helper_socket
+            helper_socket,
+            first_byte_timeout_ms,
+            sticky_s,
+            sticky_first_byte_ms,
+            retry_503_once_when_sticky,
+            audio_normalize,
+            audio_normalize_optional,
+            request_timeout_base_s,
+            request_timeout_per_audio_s,
+            fallback_max_audio_s,
+            api,
+            form_tts,
+            warmup,
+            response_headers
         ]
     );
     if v.is_empty() && a != b {

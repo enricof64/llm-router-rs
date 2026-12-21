@@ -57,8 +57,14 @@ impl Scheduler {
         all.sort_by(|a, b| a.name.cmp(&b.name));
         for b in all {
             let n = &b.name;
+            // Eligible: exclusive models, and on-demand helpers (non-exclusive, not `autostart`, not remote: a CPU fallback
+            // engine, a container-driver model). Those are started by `ensure_hot` on first use and stopped here after the
+            // idle TTL. "Never while in use" holds as for exclusive models: `ensure_hot` touches `last_activity` on entry,
+            // every admitted request holds an in-flight slot, and `try_begin_park` re-checks both under the state lock.
+            let cfg_b = b.cfg();
+            let on_demand = !matches!(cfg_b.tier, Tier::GpuExclusive | Tier::Remote) && !cfg_b.autostart;
             // The home model is what the pool falls back to: parking it would only make the restore start it again.
-            if b.cfg().tier != Tier::GpuExclusive || b.cfg().ttl_idle_s == 0 || Some(n.as_str()) == home {
+            if !(cfg_b.tier == Tier::GpuExclusive || on_demand) || cfg_b.ttl_idle_s == 0 || Some(n.as_str()) == home {
                 continue;
             }
             let ttl = Duration::from_secs(b.cfg().ttl_idle_s);

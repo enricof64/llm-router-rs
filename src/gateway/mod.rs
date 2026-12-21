@@ -1,6 +1,7 @@
 //! axum OpenAI-compatible gateway (ARCHITECTURE §6, §19). Responses stream without buffering; fallback/retry happens only
 //! before the first response byte. Multipart audio is buffered up to `max_retryable_body_bytes` (replayable on fallback) and
 //! streamed above it (`upload`, no retry); WebSocket proxying lives in `ws`.
+pub mod audio;
 pub mod guards;
 pub mod rewrite;
 pub mod stream;
@@ -34,6 +35,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// Same handle as `sched.metrics`.
     pub metrics: Metrics,
+    /// Sticky-engine tracker of the audio pipeline (`gateway/audio`).
+    pub audio: Arc<audio::AudioState>,
 }
 
 impl AppState {
@@ -42,7 +45,7 @@ impl AppState {
     pub fn new(_cfg: impl Into<ConfigHandle>, sched: Arc<Scheduler>) -> Self {
         // No total timeout: streams can be long. Connect timeout only (per-phase timeouts: ARCHITECTURE §19 rule 3).
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().unwrap();
-        Self { cfg: sched.cfg.clone(), metrics: sched.metrics.clone(), sched, http }
+        Self { cfg: sched.cfg.clone(), metrics: sched.metrics.clone(), sched, http, audio: Default::default() }
     }
 }
 
@@ -55,7 +58,8 @@ pub fn public_router(st: AppState) -> Router {
         .route("/v1/responses", post(|s, h, b| json_route(s, h, b, "/responses")))
         .route("/v1/embeddings", post(|s, h, b| json_route(s, h, b, "/embeddings")))
         .route("/v1/rerank", post(|s, h, b| json_route(s, h, b, "/rerank")))
-        .route("/v1/audio/speech", post(|s, h, b| json_route(s, h, b, "/audio/speech")))
+        .route("/v1/audio/speech", post(audio::speech))
+        .route("/assets/{file}", get(audio::assets::serve))
         .route("/v1/audio/transcriptions", post(upload::transcriptions).layer(DefaultBodyLimit::max(boot.server.max_upload_bytes as usize)))
         .merge(ws::routes())
         .route("/v1/models", get(models))
@@ -320,6 +324,7 @@ async fn dispatch(
             guards::normalize_responses_input(&mut body);
         }
         apply_defaults(&mut body, &resolved.defaults);
+        audio::edit::apply_json(&mut body, &resolved.overrides, &resolved.appends);
         let mut retry = false;
         let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
         let n = cands.len();
@@ -403,49 +408,7 @@ pub(crate) async fn transcriptions_buffered(st: AppState, headers: HeaderMap, mu
         Err(e) => return fail(tr, resolve_err(e)),
     };
     let act = st.sched.begin_request(prio);
-    let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
-    let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
-    for (ci, cand) in cands.into_iter().enumerate() {
-        let mut att = match prepare(&st, &cfg, &cand, prio, false, req_id(&headers)).await {
-            Ok(a) => a,
-            Err(Prep::Fail(r)) => {
-                last = r;
-                continue;
-            }
-            Err(Prep::Retry) => continue,
-        };
-        if ci > 0 {
-            att.fallback = true;
-            st.metrics.fallback(&resolved.backend, &cand);
-        }
-        // The buffered body is rebuilt for every candidate: fallback replays the same bytes (ARCHITECTURE §6).
-        let mut form = reqwest::multipart::Form::new();
-        for f in &fields {
-            let data = if f.name == "model" { Bytes::from(att.upstream_model.clone()) } else { f.data.clone() };
-            let mut part = reqwest::multipart::Part::stream(data.clone()).file_name(f.filename.clone().unwrap_or_default());
-            if f.filename.is_none() {
-                part = reqwest::multipart::Part::text(String::from_utf8_lossy(&data).to_string());
-            }
-            if let Some(ct) = &f.content_type {
-                if f.filename.is_some() {
-                    part = part.mime_str(ct).unwrap_or_else(|_| reqwest::multipart::Part::stream(data.clone()));
-                }
-            }
-            form = form.part(f.name.clone(), part);
-        }
-        let mut rb = st.http.post(format!("{}/audio/transcriptions", att.ep.base_url)).multipart(form);
-        if let Some((k, val)) = &att.ep.auth_header {
-            rb = rb.header(k, val);
-        }
-        match rb.send().await {
-            Ok(up) if up.status().is_server_error() && cand != *resolved.fallbacks.last().unwrap_or(&resolved.backend) => {
-                last = err(StatusCode::BAD_GATEWAY, "upstream_error", format!("{cand} returned {}", up.status()));
-            }
-            Ok(up) => return finish(up, att, &resolved.alias, act, tr),
-            Err(e) => last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {e}")),
-        }
-    }
-    fail(tr, last)
+    audio::stt_buffered(st, cfg, headers, resolved, fields, prio, act, tr).await
 }
 
 #[allow(dead_code)]

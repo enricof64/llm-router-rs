@@ -15,6 +15,9 @@ log_level = "info"
 admin_token_env = "ROUTER_ADMIN_TOKEN"   # optional: when this env var is set and non-empty, /admin/api/* requires "Authorization: Bearer <value>"
 shutdown_drain_s = 60
 traffic_buffer = 500                     # finished-request summaries kept in memory for /admin/api/traffic (never any prompt/response content)
+public_base_url = "http://router.internal:8083"   # how engines reach THIS router (builds the voice URLs handed to form_tts engines)
+assets_dir = "/var/lib/vram-router/assets"        # flat directory served read-only at GET /assets/{file} (reference voices)
+ffmpeg_bin = "ffmpeg"                    # used by audio_normalize; ffmpeg_timeout_s / ffmpeg_max_output_bytes bound one run
 metrics_public = false                   # true also serves /metrics on the main listener; by default it is admin-only
 config_backups_keep = 20   # timestamped <file>.bak-<ms> copies kept by POST /admin/api/config/apply|rollback (SIGHUP and /admin/api/config/reload re-read the file)
 # Static bearer keys. Empty = open (bind to loopback/LAN only). Real budgets are out of scope v1.
@@ -283,6 +286,9 @@ driver = "remote_http"
 capabilities = ["stt"]
 base_url = "http://stt-fallback-host:8000/v1"   # placeholder internal host
 upstream_model = "stt-fallback"
+audio_normalize = "wav16k_mono"          # audio pipeline: convert input with ffmpeg first (buffered uploads)...
+audio_normalize_optional = true          # ...but pass the original audio through when ffmpeg is missing
+fallback_max_audio_s = 600               # as a fallback candidate: refuse audio longer than this (503, clear message)
 
 [models.openrouter]
 tier = "remote"
@@ -291,6 +297,61 @@ capabilities = ["chat"]
 base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 upstream_model = "anthropic/claude-sonnet-4.5"     # placeholder id
+
+# --------------------------------------------------------------------------
+# audio pipeline (ARCHITECTURE "Audio pipeline"): the work a speech proxy in front of STT/TTS engines normally does.
+# Names are placeholders: stt-main / stt-fallback / tts-main / tts-fallback.
+# --------------------------------------------------------------------------
+[models.stt-main]                        # main STT engine, always up
+tier = "always_on_cpu"
+driver = "process"
+capabilities = ["stt"]
+command = "/opt/stt/serve"
+args = ["--port", "{port}"]
+port = 9401
+health_path = "/health"
+upstream_model = "stt-main"
+autostart = true
+audio_normalize = "wav16k_mono"          # any input -> WAV 16 kHz mono through ffmpeg (-nostdin, pipes, hard timeout, size cap)
+request_timeout_base_s = 10              # wait for the answer: base + per_audio * audio seconds (after normalization)
+request_timeout_per_audio_s = 0.5
+
+[models.tts-main]                        # main TTS engine speaking the OpenAI API
+tier = "always_on_cpu"
+driver = "process"
+capabilities = ["tts"]
+command = "/opt/tts/serve"
+args = ["--port", "{port}"]
+port = 9402
+health_path = "/health"
+upstream_model = "tts-main"
+autostart = true
+first_byte_timeout_ms = 15000            # no first audio byte in time -> next candidate, before anything reached the client
+sticky_s = 60                            # answered an alias within 60 s => "sticky" for it: no voice change mid-reply
+sticky_first_byte_ms = 45000             # ...so wait longer for it...
+retry_503_once_when_sticky = true        # ...and retry one 503 on the same engine before falling back
+warmup = { path = "/v1/audio/speech", method = "POST", body = { model = "tts-main", input = "warm up", voice = "voice-a" } }
+response_headers = { "X-Engine" = "tts-main" }   # names the engine that answered (never replaces content headers)
+
+[models.tts-fallback]                    # CPU TTS engine with a non-OpenAI form API, started on demand
+tier = "always_on_cpu"
+driver = "process"                       # or "container" with the host helper (§16.1)
+capabilities = ["tts"]
+command = "/opt/tts-cpu/serve"
+args = ["--port", "{port}"]
+port = 9403
+health_path = "/health"
+upstream_model = "tts-fallback"
+ttl_idle_s = 300                         # not autostart + ttl_idle_s: stopped after 5 idle minutes, restarted by the next request
+api = "form_tts"                         # /v1/audio/speech JSON -> form POST to <engine origin> + form_tts.path
+response_headers = { "X-Engine" = "tts-fallback" }
+[models.tts-fallback.form_tts]
+path = "/tts"
+text_field = "text"
+voice_field = "voice_url"
+content_type = "audio/wav"               # advertised when the engine sends none or application/octet-stream
+voices = { voice-a = "voice-a.wav" }     # name -> file in assets_dir, handed to the engine as <public_base_url>/assets/<file>
+default_voice = "voice-a"
 
 # --------------------------------------------------------------------------
 # aliases (LiteLLM-style). Targets may be models or other aliases (depth <= 2).
@@ -353,3 +414,17 @@ target = "reranker"
 # /admin/api/audit and /admin/api/maintenance. Edits keep the comments of this file. API keys created there are stored as
 # `key_sha256` entries under [[server.api_keys]]; the audit log is written next to this file as `<file>.audit.jsonl`.
 # Set `server.admin_token_env` so that all of this requires a bearer token.
+# Audio pipeline aliases
+[aliases.speech-tts]
+strategy = "pinned"
+target = "tts-main"
+fallbacks = ["tts-fallback"]
+overrides = { voice = "voice-a" }        # forced: replaces whatever voice the client asked for (JSON and multipart fields)
+response_headers = { "X-Pipeline" = "speech" }
+
+[aliases.speech-stt]
+strategy = "pinned"
+target = "stt-main"
+fallbacks = ["stt-fallback"]             # started/used only when stt-main fails; refused above its fallback_max_audio_s
+appends = { prompt = "domain term one, domain term two" }   # concatenated after the client's prompt (a space joins them)
+overrides = { language = "en" }

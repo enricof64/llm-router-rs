@@ -43,6 +43,7 @@ pub fn router_with_token(st: AppState, token: Option<String>) -> Router {
         .route("/admin/api/aliases", get(api_aliases))
         .route("/admin/api/models/{name}/start", post(start))
         .route("/admin/api/models/{name}/stop", post(stop))
+        .route("/admin/api/models/{name}/warmup", post(warmup))
         .route("/admin/api/route-test", post(route_test))
         .route("/admin/api/traffic", get(traffic))
         .route("/metrics", get(metrics))
@@ -164,17 +165,17 @@ async fn api_status(State(a): State<Admin>) -> Json<Value> {
 
 fn alias_json(name: &str, al: &Alias) -> Value {
     match al {
-        Alias::Active { fallback, mode, defaults_profile, defaults } => json!({
+        Alias::Active { fallback, mode, defaults_profile, defaults, .. } => json!({
             "name": name, "strategy": "active", "mode": if *mode == ActiveMode::Ride { "ride" } else { "hot" },
             "targets": [], "fallbacks": [fallback], "defaults_profile": defaults_profile, "defaults": defaults,
         }),
-        Alias::Affinity { candidates, preferred, defaults } => json!({
+        Alias::Affinity { candidates, preferred, defaults, .. } => json!({
             "name": name, "strategy": "affinity", "targets": candidates, "preferred": preferred, "fallbacks": [], "defaults": defaults,
         }),
-        Alias::Pinned { target, fallbacks, defaults } => json!({
+        Alias::Pinned { target, fallbacks, defaults, .. } => json!({
             "name": name, "strategy": "pinned", "targets": [target], "fallbacks": fallbacks, "defaults": defaults,
         }),
-        Alias::Spillover { primary, overflow_target, overflow_context_tokens, queue_timeout_ms, defaults } => json!({
+        Alias::Spillover { primary, overflow_target, overflow_context_tokens, queue_timeout_ms, defaults, .. } => json!({
             "name": name, "strategy": "spillover", "targets": [primary], "fallbacks": [overflow_target],
             "overflow_context_tokens": overflow_context_tokens, "queue_timeout_ms": queue_timeout_ms, "defaults": defaults,
         }),
@@ -218,6 +219,20 @@ async fn stop(State(a): State<Admin>, Path(name): Path<String>) -> Response {
     match a.st.sched.stop_model(&name).await {
         Ok(()) => Json(json!({"model": name, "ok": true, "state": state_name(&a, &name)})).into_response(),
         Err(e) => jerr(sched_status(&e), e),
+    }
+}
+
+/// Fire the model's `warmup` request now and report the engine's answer (the model must be Hot).
+async fn warmup(State(a): State<Admin>, Path(name): Path<String>) -> Response {
+    let Some(b) = a.st.sched.backend(&name) else {
+        return jerr(StatusCode::NOT_FOUND, format!("unknown model {name}"));
+    };
+    if b.cfg().warmup.is_none() {
+        return jerr(StatusCode::BAD_REQUEST, format!("{name} has no warmup configured"));
+    }
+    match a.st.sched.warmup_now(&name).await {
+        Ok(code) => Json(json!({"model": name, "ok": true, "status": code})).into_response(),
+        Err(e) => jerr(StatusCode::BAD_GATEWAY, e),
     }
 }
 

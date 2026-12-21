@@ -171,6 +171,7 @@ impl Scheduler {
             Ok(Ok(())) => {
                 *b.last_error.lock().unwrap() = None;
                 b.set_state(BackendState::Hot);
+                self.fire_warmup(b);
                 Ok(())
             }
             // Not enough VRAM right now: the engine is untouched and stays parked.

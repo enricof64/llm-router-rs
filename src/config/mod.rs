@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 mod validate;
+mod voice;
 
 pub mod diff;
 pub mod files;
@@ -67,6 +68,20 @@ pub struct Server {
     pub helper_socket: Option<String>,
     /// Env var holding the helper's shared secret (sent as `x-helper-token`).
     pub helper_token_env: Option<String>,
+    /// `ffmpeg` binary used by `audio_normalize` (name looked up in `PATH`, or a path).
+    #[serde(default = "d_ffmpeg")]
+    pub ffmpeg_bin: String,
+    /// Hard timeout of one normalization run.
+    #[serde(default = "d_ffmpeg_timeout")]
+    pub ffmpeg_timeout_s: u64,
+    /// Output size cap of one normalization run (the process is killed above it).
+    #[serde(default = "d_ffmpeg_max")]
+    pub ffmpeg_max_output_bytes: u64,
+    /// Directory served read-only at `GET /assets/{file}` (flat: no sub-directories). Unset = the route answers 404.
+    pub assets_dir: Option<String>,
+    /// Externally reachable base URL of this router, used to build the URLs of served assets handed to engines
+    /// (`form_tts` voices). Placeholder example: `http://router.internal:8080`.
+    pub public_base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
@@ -291,6 +306,116 @@ pub struct Model {
     pub container: Option<String>,
     /// Overrides `server.helper_socket` for this model.
     pub helper_socket: Option<String>,
+    // audio pipeline (ARCHITECTURE "Audio pipeline"); every field is optional and off by default
+    /// Budget for the first response byte (headers + first body chunk) of this model when it is tried. 0 = none.
+    #[serde(default)]
+    pub first_byte_timeout_ms: u64,
+    /// A model that answered successfully for an alias within this many seconds is "sticky" for that alias. 0 = off.
+    #[serde(default)]
+    pub sticky_s: u64,
+    /// First-byte budget used instead of `first_byte_timeout_ms` while sticky. 0 = keep `first_byte_timeout_ms`.
+    #[serde(default)]
+    pub sticky_first_byte_ms: u64,
+    /// While sticky, a 503 from this model is retried once on the same model before falling back.
+    #[serde(default)]
+    pub retry_503_once_when_sticky: bool,
+    /// Convert STT input before it reaches this model (buffered uploads only).
+    pub audio_normalize: Option<AudioNormalize>,
+    /// Missing ffmpeg is not an error: the original audio is sent.
+    #[serde(default)]
+    pub audio_normalize_optional: bool,
+    /// Wait for the response = `base + per_audio * audio_seconds` (headers + first chunk). 0 = none.
+    #[serde(default)]
+    pub request_timeout_base_s: f64,
+    #[serde(default)]
+    pub request_timeout_per_audio_s: f64,
+    /// As a fallback candidate this model is skipped for audio longer than this many seconds. 0 = no limit.
+    #[serde(default)]
+    pub fallback_max_audio_s: f64,
+    /// Wire protocol the gateway speaks to this model for `/v1/audio/speech`.
+    #[serde(default)]
+    pub api: ModelApi,
+    pub form_tts: Option<FormTts>,
+    /// Request fired (best effort) every time the backend becomes Hot.
+    pub warmup: Option<Warmup>,
+    /// Headers added to every response this model produces (never replacing content headers).
+    #[serde(default)]
+    pub response_headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioNormalize {
+    /// WAV, 16 kHz, mono, signed 16-bit.
+    Wav16kMono,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelApi {
+    #[default]
+    Openai,
+    /// Non-OpenAI TTS engine: `/v1/audio/speech` JSON is converted to a form POST.
+    FormTts,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FormEncoding {
+    #[default]
+    Urlencoded,
+    Multipart,
+}
+
+/// Form-POST TTS engine (`api = "form_tts"`). `path` is resolved against the engine origin (`base_url` without its `/v1`).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FormTts {
+    pub path: String,
+    #[serde(default = "d_text_field")]
+    pub text_field: String,
+    #[serde(default = "d_voice_field")]
+    pub voice_field: String,
+    /// Optional form field receiving the OpenAI `speed`.
+    pub speed_field: Option<String>,
+    /// Content type given to the response when the engine sends none or `application/octet-stream`.
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub encoding: FormEncoding,
+    /// Voice name -> reference file served by `GET /assets/{file}` (or an absolute `http(s)://` URL).
+    #[serde(default)]
+    pub voices: BTreeMap<String, String>,
+    /// Key of `voices` used when the requested voice is not mapped. Without it an unmapped value is sent unchanged.
+    pub default_voice: Option<String>,
+    /// Constant extra form fields.
+    #[serde(default)]
+    pub extra_fields: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Warmup {
+    /// Resolved against the engine origin (`base_url` without its `/v1`).
+    pub path: String,
+    #[serde(default = "d_post")]
+    pub method: String,
+    pub body: Option<serde_json::Value>,
+    #[serde(default = "d_warm_timeout")]
+    pub timeout_s: u64,
+}
+
+/// Per-alias request shaping next to `defaults`, flattened into every alias strategy.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct AliasIo {
+    /// Forced values: replace whatever the client sent (JSON bodies and multipart form fields).
+    #[serde(default)]
+    pub overrides: BTreeMap<String, serde_json::Value>,
+    /// String fields concatenated after the client's value (a single space joins two non-empty values).
+    #[serde(default)]
+    pub appends: BTreeMap<String, String>,
+    /// Added to every response of this alias (never replacing content headers).
+    #[serde(default)]
+    pub response_headers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -304,12 +429,16 @@ pub enum Alias {
         defaults_profile: Option<String>,
         #[serde(default)]
         defaults: BTreeMap<String, serde_json::Value>,
+        #[serde(flatten, default)]
+        io: AliasIo,
     },
     Affinity {
         candidates: Vec<String>,
         preferred: String,
         #[serde(default)]
         defaults: BTreeMap<String, serde_json::Value>,
+        #[serde(flatten, default)]
+        io: AliasIo,
     },
     Pinned {
         target: String,
@@ -318,6 +447,8 @@ pub enum Alias {
         fallbacks: Vec<String>,
         #[serde(default)]
         defaults: BTreeMap<String, serde_json::Value>,
+        #[serde(flatten, default)]
+        io: AliasIo,
     },
     Spillover {
         primary: String,
@@ -326,6 +457,8 @@ pub enum Alias {
         queue_timeout_ms: Option<u64>,
         #[serde(default)]
         defaults: BTreeMap<String, serde_json::Value>,
+        #[serde(flatten, default)]
+        io: AliasIo,
     },
 }
 
@@ -403,6 +536,27 @@ fn d_retry_body() -> u64 {
     25 * 1024 * 1024
 }
 fn d_park_timeout() -> u64 {
+    30
+}
+fn d_ffmpeg() -> String {
+    "ffmpeg".into()
+}
+fn d_ffmpeg_timeout() -> u64 {
+    60
+}
+fn d_ffmpeg_max() -> u64 {
+    512 * 1024 * 1024
+}
+fn d_text_field() -> String {
+    "text".into()
+}
+fn d_voice_field() -> String {
+    "voice_url".into()
+}
+fn d_post() -> String {
+    "POST".into()
+}
+fn d_warm_timeout() -> u64 {
     30
 }
 fn d_model_ready() -> u64 {
