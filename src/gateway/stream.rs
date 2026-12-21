@@ -6,6 +6,7 @@
 //! and releases the slot.
 use super::{AppState, Attempt, dispatch, resolve_err};
 use crate::config::Priority;
+use crate::metrics::Trace;
 use crate::resolver::RouteCtx;
 use crate::scheduler::{ActivityGuard, BackendState};
 use axum::body::{Body, Bytes};
@@ -31,7 +32,7 @@ fn body_of(rx: tokio::sync::mpsc::Receiver<Chunk>) -> Body {
 }
 
 /// Forward upstream chunks unchanged until the upstream ends, goes silent for `idle`, fails, or the client leaves.
-async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration) {
+async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration, tr: &mut Trace) {
     let mut s = up.bytes_stream();
     loop {
         let next = tokio::select! {
@@ -41,10 +42,15 @@ async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration) {
         match next {
             Err(_) => {
                 let _ = tx.send(Ok(event("stream_idle_timeout", &format!("no data from the backend for {}s", idle.as_secs_f64())))).await;
+                tr.complete();
                 return;
             }
-            Ok(None) => return,
+            Ok(None) => {
+                tr.complete();
+                return;
+            }
             Ok(Some(Ok(b))) => {
+                tr.chunk(&b);
                 if tx.send(Ok(b)).await.is_err() {
                     return;
                 }
@@ -52,6 +58,7 @@ async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration) {
             // After the first byte: no fallback, no splicing of another backend (§19 rule 6).
             Ok(Some(Err(e))) => {
                 let _ = tx.send(Ok(event("upstream_error", &format!("upstream stream failed: {e}")))).await;
+                tr.complete();
                 return;
             }
         }
@@ -76,10 +83,12 @@ pub async fn route(
     prio: Priority,
     est: u64,
     act: ActivityGuard,
+    mut tr: Trace,
 ) -> Response {
+    tr.set_stream();
     let resolved = match st.resolver.resolve(&model, &RouteCtx { est_tokens: est }, &*st.sched) {
         Ok(r) => r,
-        Err(e) => return resolve_err(e),
+        Err(e) => return fail_trace(tr, resolve_err(e)),
     };
     let idle = Duration::from_secs(st.cfg.server.stream_idle_timeout_s.max(1));
     let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(16);
@@ -90,49 +99,64 @@ pub async fn route(
         .is_some_and(|b| b.state() == BackendState::Hot && (!resolved.ride || b.in_flight() < b.cfg.max_concurrency as usize));
     if fast {
         return match dispatch(&st, &headers, &v, path, &model, prio, est).await {
-            Ok((up, att, alias)) => fast_response(up, att, &alias, act, tx, rx, idle),
-            Err(r) => r,
+            Ok((up, att, alias)) => fast_response(up, att, &alias, act, tx, rx, idle, tr),
+            Err(r) => fail_trace(tr, r),
         };
     }
     let interval = Duration::from_millis(st.cfg.server.keepalive_interval_ms.max(1));
     let primary = resolved.backend.clone();
     let alias = resolved.alias.clone();
-    tokio::spawn(async move {
-        let _act = act;
-        let disp = dispatch(&st, &headers, &v, path, &model, prio, est);
-        tokio::pin!(disp);
-        let mut tick = tokio::time::interval(interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let out = loop {
-            tokio::select! {
-                _ = tx.closed() => return,
-                _ = tick.tick() => {
-                    if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
-                        return;
+    let span = tracing::Span::current();
+    tokio::spawn(tracing::Instrument::instrument(
+        async move {
+            let _act = act;
+            let mut tr = tr;
+            let disp = dispatch(&st, &headers, &v, path, &model, prio, est);
+            tokio::pin!(disp);
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let out = loop {
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tick.tick() => {
+                        if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                            return;
+                        }
+                        st.metrics.keepalive_sent();
                     }
+                    r = &mut disp => break r,
                 }
-                r = &mut disp => break r,
+            };
+            match out {
+                Ok((up, att, alias)) if up.status().is_success() => {
+                    tr.set_alias(&alias);
+                    tr.set_backend(&att.backend, att.queue_ms, att.swap_ms, att.fallback);
+                    tr.set_status(up.status().as_u16());
+                    let _guard = att.guard;
+                    pipe(up, &tx, idle, &mut tr).await;
+                }
+                Ok((up, att, alias)) => {
+                    tr.set_alias(&alias);
+                    tr.set_backend(&att.backend, att.queue_ms, att.swap_ms, att.fallback);
+                    tr.set_status(up.status().as_u16());
+                    tr.complete();
+                    let status = up.status();
+                    let text = up.text().await.unwrap_or_default();
+                    let text: String = text.chars().take(512).collect();
+                    let _ = tx.send(Ok(event("upstream_error", &format!("{} returned {status}: {text}", att.backend)))).await;
+                    let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                }
+                Err(r) => {
+                    tr.set_status(r.status().as_u16());
+                    tr.complete();
+                    let msg = error_message(r).await;
+                    let _ = tx.send(Ok(event("backend_unavailable", &msg))).await;
+                    let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                }
             }
-        };
-        match out {
-            Ok((up, att, _)) if up.status().is_success() => {
-                let _guard = att.guard;
-                pipe(up, &tx, idle).await;
-            }
-            Ok((up, att, _)) => {
-                let status = up.status();
-                let text = up.text().await.unwrap_or_default();
-                let text: String = text.chars().take(512).collect();
-                let _ = tx.send(Ok(event("upstream_error", &format!("{} returned {status}: {text}", att.backend)))).await;
-                let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
-            }
-            Err(r) => {
-                let msg = error_message(r).await;
-                let _ = tx.send(Ok(event("backend_unavailable", &msg))).await;
-                let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
-            }
-        }
-    });
+        },
+        span,
+    ));
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
@@ -144,6 +168,13 @@ pub async fn route(
         .unwrap()
 }
 
+fn fail_trace(mut tr: Trace, r: Response) -> Response {
+    tr.set_status(r.status().as_u16());
+    tr.complete();
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fast_response(
     up: reqwest::Response,
     a: Attempt,
@@ -152,7 +183,11 @@ fn fast_response(
     tx: Sender<Chunk>,
     rx: tokio::sync::mpsc::Receiver<Chunk>,
     idle: Duration,
+    mut tr: Trace,
 ) -> Response {
+    tr.set_alias(alias);
+    tr.set_backend(&a.backend, a.queue_ms, a.swap_ms, a.fallback);
+    tr.set_status(up.status().as_u16());
     let mut rb = Response::builder().status(up.status().as_u16());
     for (k, v) in up.headers() {
         if matches!(k.as_str(), "connection" | "transfer-encoding" | "content-length" | "keep-alive") {
@@ -164,9 +199,13 @@ fn fast_response(
         .header("x-resolved-model", HeaderValue::from_str(&a.backend).unwrap())
         .header("x-swap-duration-ms", a.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
-    tokio::spawn(async move {
-        let _g = (a.guard, act);
-        pipe(up, &tx, idle).await;
-    });
+    let span = tracing::Span::current();
+    tokio::spawn(tracing::Instrument::instrument(
+        async move {
+            let _g = (a.guard, act);
+            pipe(up, &tx, idle, &mut tr).await;
+        },
+        span,
+    ));
     rb.body(body_of(rx)).unwrap()
 }
