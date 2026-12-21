@@ -97,6 +97,9 @@ pub struct SchedulerCfg {
     /// Base delay before restarting a crashed resident (doubles per attempt, 5 attempts).
     #[serde(default = "d_backoff")]
     pub restart_backoff_ms: u64,
+    /// Period of the housekeeping task (idle TTL parking + home-model restore).
+    #[serde(default = "d_housekeeping")]
+    pub housekeeping_ms: u64,
     #[serde(default = "d_idle")]
     pub idle_window_s: u64,
     #[serde(default)]
@@ -115,6 +118,7 @@ impl Default for SchedulerCfg {
             background_max_wait_s: d_bg(),
             vram_wait_s: d_vram_wait(),
             restart_backoff_ms: d_backoff(),
+            housekeeping_ms: d_housekeeping(),
             idle_window_s: d_idle(),
             default_park: Park::Unload,
             home_model: None,
@@ -292,6 +296,9 @@ fn d_idle() -> u64 {
     5
 }
 fn d_backoff() -> u64 {
+    1000
+}
+fn d_housekeeping() -> u64 {
     1000
 }
 fn d_vram_wait() -> u64 {

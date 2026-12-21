@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 
+mod housekeeping;
+
 pub use crate::config::Priority;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -61,6 +63,8 @@ pub struct Backend {
     epoch: AtomicU64,
     epoch_notify: Notify,
     last_error: Mutex<Option<String>>,
+    /// Last admission or completion of a request; drives the idle TTL (ARCHITECTURE §6, §12).
+    last_activity: Mutex<Instant>,
 }
 
 pub enum Admit {
@@ -76,6 +80,7 @@ pub struct InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.backend.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.backend.touch();
         self.backend.notify.notify_waiters();
     }
 }
@@ -95,7 +100,26 @@ impl Backend {
             epoch: AtomicU64::new(0),
             epoch_notify: Notify::new(),
             last_error: Mutex::new(None),
+            last_activity: Mutex::new(Instant::now()),
         })
+    }
+
+    fn touch(&self) {
+        *self.last_activity.lock().unwrap() = Instant::now();
+    }
+
+    /// Atomically claim an idle Hot backend for parking: Hot, nothing in flight, idle for longer than `ttl`.
+    /// Flips it to Draining under the state lock so no request can be admitted afterwards.
+    fn try_begin_park(&self, ttl: Duration) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if *st != BackendState::Hot || self.in_flight.load(Ordering::SeqCst) != 0 {
+            return false;
+        }
+        if self.last_activity.lock().unwrap().elapsed() <= ttl {
+            return false;
+        }
+        *st = BackendState::Draining;
+        true
     }
 
     pub fn state(&self) -> BackendState {
@@ -124,6 +148,7 @@ impl Backend {
             return Admit::SlotsFull;
         }
         self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.touch();
         Admit::Admitted(InFlightGuard { backend: self.clone() })
     }
 
@@ -183,6 +208,12 @@ pub struct Scheduler {
     reserve: Arc<AtomicU64>,
     pub last_swap_ms: AtomicU64,
     pub swap_count: AtomicU64,
+    shutting_down: AtomicBool,
+    hk_stop: watch::Sender<bool>,
+    hk_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    home_busy: AtomicBool,
+    /// (consecutive failed home restores, no restore attempt before this instant)
+    home_backoff: Mutex<(u32, Option<Instant>)>,
 }
 
 pub struct ActivityGuard {
@@ -242,6 +273,11 @@ impl Scheduler {
             reserve,
             last_swap_ms: AtomicU64::new(0),
             swap_count: AtomicU64::new(0),
+            shutting_down: AtomicBool::new(false),
+            hk_stop: watch::channel(false).0,
+            hk_handle: Mutex::new(None),
+            home_busy: AtomicBool::new(false),
+            home_backoff: Mutex::new((0, None)),
         })
     }
 
@@ -281,8 +317,15 @@ impl Scheduler {
 
     /// Make `name` Hot, swapping if needed. Returns the wait in ms (0 if it was already Hot).
     pub async fn ensure_hot(self: &Arc<Self>, name: &str, prio: Priority) -> Result<u64, SchedError> {
+        self.ensure_hot_opts(name, prio, false).await
+    }
+
+    /// `home` marks a housekeeping home restore: it is gated by the caller (no interactive traffic when it starts),
+    /// re-checks right before it takes the pool, never waits for claims, and aborts if the router is shutting down.
+    async fn ensure_hot_opts(self: &Arc<Self>, name: &str, prio: Priority, home: bool) -> Result<u64, SchedError> {
         let b = self.backends.get(name).ok_or_else(|| SchedError::Unknown(name.into()))?.clone();
         let t0 = Instant::now();
+        b.touch();
         for _round in 0..8 {
             if b.state() == BackendState::Hot {
                 return Ok(t0.elapsed().as_millis() as u64);
@@ -290,7 +333,7 @@ impl Scheduler {
             if b.suppressed.load(Ordering::SeqCst) {
                 return Err(SchedError::ResidentEvicted(name.into()));
             }
-            if prio == Priority::Background {
+            if prio == Priority::Background && !home {
                 self.wait_no_interactive().await?;
             }
             let mut rx = {
@@ -308,7 +351,7 @@ impl Scheduler {
                     // Scheduler-owned: survives the requester being dropped (client disconnect).
                     tokio::spawn(async move {
                         let r = match prio {
-                            Priority::Background => match s.wait_no_interactive().await {
+                            Priority::Background if !home => match s.wait_no_interactive().await {
                                 Ok(()) => None,
                                 Err(e) => Some(Err(e)),
                             },
@@ -317,8 +360,14 @@ impl Scheduler {
                         // The pool stays locked until the waiters of this transaction have been admitted (grace-bounded):
                         // otherwise a queued transaction for another model drains the backend before anyone used it.
                         let pool = s.pool.lock().await;
+                        // Interactive traffic that showed up while we queued for the pool wins: a background transaction
+                        // (home restore included) never starts a model under it.
                         let r = match r {
                             Some(e) => e,
+                            None if home && s.shutting_down.load(Ordering::SeqCst) => {
+                                Err(SchedError::StartFailed(n.clone(), "router is shutting down".into()))
+                            }
+                            None if prio == Priority::Background && s.interactive_busy() => Err(SchedError::BackgroundBusy),
                             None => s.run_txn(&n).await,
                         };
                         s.txns.lock().unwrap().remove(&n);
@@ -328,7 +377,7 @@ impl Scheduler {
                         let waiters = tx.receiver_count();
                         let ok = r.is_ok();
                         let _ = tx.send(Some(r));
-                        if ok {
+                        if ok && !home {
                             let b = s.backends[&n].clone();
                             let deadline = Instant::now() + Duration::from_millis(1500);
                             while b.claims.load(Ordering::SeqCst) < waiters && Instant::now() < deadline {
@@ -348,7 +397,11 @@ impl Scheduler {
                     break Err(SchedError::StartFailed(name.into(), "transaction dropped".into()));
                 }
             };
-            res?;
+            match res {
+                // The background transaction we joined yielded to interactive traffic: run our own.
+                Err(SchedError::BackgroundBusy) if prio == Priority::Interactive => continue,
+                other => other?,
+            }
         }
         Err(SchedError::Unstable(name.into()))
     }
@@ -713,6 +766,17 @@ impl Scheduler {
 
     /// Drain and stop everything. Residents and CPU helpers included.
     pub async fn shutdown(&self) {
+        // Housekeeping first: nothing may park or restore a model while we tear the pool down.
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.hk_stop.send(true);
+        let hk = self.hk_handle.lock().unwrap().take();
+        if let Some(h) = hk {
+            let _ = h.await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(self.cfg.server.shutdown_drain_s);
+        while self.home_busy.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let to = Duration::from_secs(self.cfg.server.shutdown_drain_s);
         for b in self.backends.values() {
             if b.cfg.tier != Tier::Remote {
