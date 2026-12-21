@@ -186,7 +186,7 @@ async fn alias_edit_round_trips_comments_and_goes_through_validation() {
     assert!(t.contains("coder") && t.contains("temperature"), "{t}");
     let cfg = e.rig.sched.cfg.current();
     match &cfg.aliases["pick"] {
-        vram_router::config::Alias::Pinned { target, fallbacks, defaults } => {
+        vram_router::config::Alias::Pinned { target, fallbacks, defaults, .. } => {
             assert_eq!(target, "coder");
             assert_eq!(fallbacks, &vec!["qwen".to_string()]);
             assert_eq!(defaults["temperature"], json!(0.2));
