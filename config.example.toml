@@ -1,0 +1,316 @@
+# vram-router — example configuration (placeholders only).
+# Copy to config.toml and adjust. Keep real paths, hostnames and keys OUT of the repo.
+
+[server]
+listen = "0.0.0.0:8083"
+admin_listen = "127.0.0.1:8084"          # /admin/* and /ui; keep off the LAN
+compat_listen = "0.0.0.0:8080"           # llama-swap-compatible routes; restrict to the internal docker network
+compat_auth = "none"                     # "none" | "bearer"; flip to bearer after the host scripts are migrated
+max_retryable_body_bytes = 26214400      # 25 MiB: buffered so fallback/retry can replay; above it, pure streaming
+log_level = "info"
+shutdown_drain_s = 60
+# Static bearer keys. Empty = open (bind to loopback/LAN only). Real budgets are out of scope v1.
+[[server.api_keys]]
+name = "default"
+key_env = "ROUTER_API_KEY"               # read from the environment, never from this file
+allowed_aliases = ["*"]
+
+[[server.api_keys]]                      # imported LiteLLM virtual key: only its sha256 is stored
+name = "example-client"
+key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+allowed_aliases = ["local-nothink", "local-embed"]
+
+[hardware]
+backend = "nvml"                         # "nvml" | "mock"
+safety_margin_mib = 512                  # VRAM left untouched on every GPU
+ram_safety_margin_mib = 4096             # MemAvailable never driven below this by parking
+ram_evict_threshold_mib = 40000          # starting a model with host_ram_mib above this evicts Checkpointed ones first
+
+[[hardware.gpus]]
+id = "gpu0"
+uuid = "GPU-00000000-0000-0000-0000-000000000000"   # nvidia-smi -L
+
+[[hardware.gpus]]
+id = "gpu1"
+uuid = "GPU-11111111-1111-1111-1111-111111111111"
+
+[scheduler]
+swap_ready_timeout_s = 300
+drain_timeout_s = 120                    # max wait for in-flight streams before aborting a swap
+background_max_wait_s = 600
+idle_window_s = 5
+default_park = "unload"                  # "unload" | "sleep" | "checkpoint" | "stop"
+home_model = "qwen4-35b"                 # restored when the pool is empty (built-in watchdog)
+restore_order = ["embedder", "reranker", "whisper-cpp", "chatterbox", "qwen4-35b"]
+
+# --------------------------------------------------------------------------
+# gpu_resident: never downgraded to CPU, never evicted by the scheduler.
+# --------------------------------------------------------------------------
+[models.whisper-cpp]
+tier = "gpu_resident"
+driver = "process"
+capabilities = ["stt"]
+command = "/opt/whisper.cpp/build/bin/whisper-server"
+args = ["--host", "127.0.0.1", "--port", "{port}", "-m", "/models/whisper/ggml-large-v3-turbo.bin"]
+port = 9101
+health_path = "/health"
+env = { CUDA_VISIBLE_DEVICES = "1" }
+gpus = ["gpu1"]
+reserved_vram_mib = { gpu1 = 2048 }      # footprint the LLM scheduler must always leave free
+upstream_model = "whisper"
+autostart = true
+ready_timeout_s = 120
+
+[models.chatterbox]
+tier = "gpu_resident"
+driver = "process"
+capabilities = ["tts"]
+command = "/opt/chatterbox/serve"
+args = ["--host", "127.0.0.1", "--port", "{port}"]
+port = 9102
+health_path = "/health"
+env = { CUDA_VISIBLE_DEVICES = "0" }
+gpus = ["gpu0"]
+reserved_vram_mib = { gpu0 = 4096 }
+upstream_model = "chatterbox"
+autostart = true
+ready_timeout_s = 180
+
+# --------------------------------------------------------------------------
+# Embedder/reranker are gpu_resident here (decision D2). `always_on_cpu` is for CPU-only services (e.g. OCR on CPU).
+# --------------------------------------------------------------------------
+[models.embedder]
+tier = "gpu_resident"
+driver = "process"
+capabilities = ["embeddings"]
+command = "/opt/llama.cpp/llama-server"
+args = ["--embedding", "-m", "/models/embed/bge-m3-f16.gguf", "--host", "127.0.0.1", "--port", "{port}", "-ngl", "99"]
+port = 9111
+health_path = "/health"
+env = { CUDA_VISIBLE_DEVICES = "0" }
+gpus = ["gpu0"]
+reserved_vram_mib = { gpu0 = 1536 }
+cpu_fallback = "embedder-cpu"            # v1: persistent CPU copy used while this resident is suppressed/evicted
+upstream_model = "bge-m3"
+autostart = true
+
+[models.embedder-cpu]
+tier = "always_on_cpu"
+driver = "process"
+capabilities = ["embeddings"]
+command = "/opt/llama.cpp/llama-server"
+args = ["--embedding", "-m", "/models/embed/bge-m3-f16.gguf", "--host", "127.0.0.1", "--port", "{port}", "-ngl", "0", "-t", "8"]
+port = 9113
+health_path = "/health"
+env = { CUDA_VISIBLE_DEVICES = "" }
+upstream_model = "bge-m3"
+autostart = true
+
+[models.reranker-cpu]
+tier = "always_on_cpu"
+driver = "process"
+capabilities = ["rerank"]
+command = "/opt/llama.cpp/llama-server"
+args = ["--reranking", "-m", "/models/embed/bge-reranker-v2-m3.gguf", "--host", "127.0.0.1", "--port", "{port}", "-ngl", "0", "-t", "4"]
+port = 9114
+health_path = "/health"
+env = { CUDA_VISIBLE_DEVICES = "" }
+upstream_model = "bge-reranker-v2-m3"
+autostart = true
+
+[models.reranker]
+tier = "gpu_resident"
+driver = "process"
+capabilities = ["rerank"]
+command = "/opt/llama.cpp/llama-server"
+args = ["--reranking", "-m", "/models/embed/bge-reranker-v2-m3.gguf", "--host", "127.0.0.1", "--port", "{port}", "-ngl", "99"]
+port = 9112
+health_path = "/health"
+env = { CUDA_VISIBLE_DEVICES = "0" }
+gpus = ["gpu0"]
+reserved_vram_mib = { gpu0 = 1024 }
+cpu_fallback = "reranker-cpu"
+upstream_model = "bge-reranker-v2-m3"
+autostart = true
+
+# --------------------------------------------------------------------------
+# gpu_exclusive: one hot at a time, shares what residents leave over.
+# --------------------------------------------------------------------------
+[models.qwen4-35b]
+tier = "gpu_exclusive"
+driver = "capy_flash"                    # switch to "process" + the basalt block below if the 1v1 bench says so
+capabilities = ["chat"]
+# capy-flash ships its own libc: some builds ship their own libc: the loader is then the command, e.g.
+#   command = "<root>/rootfs/lib64/ld-linux-x86-64.so.2", args = ["--library-path", "...", "<root>/opt/capy-flash/bin/ninfer-serve", ...]
+command = "/opt/capy-flash/bin/ninfer-serve"
+args = [
+  "/models/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer",
+  "--profile", "35b-a3b", "--model-id", "{model_id}",
+  "--host", "127.0.0.1", "--port", "{port}", "--devices", "0,1",
+  "--max-context", "262144", "--max-concurrency", "3", "--kv-ram-active",
+  "--spec", "mtp", "--draft-tokens", "1",
+  "--unload-endpoints",                  # REQUIRED for POST /unload and /load (off by default)
+  "--load-min-free-mib", "auto", "--load-wait-seconds", "30",   # capy-flash has NO reserve flag: it 503s a load that finds too little free VRAM
+  "--idle-unload-seconds", "0",
+]
+depends_on = ["whisper-cpp", "chatterbox"]   # wait for residents to be Ready before sizing/loading
+port = 9201
+health_path = "/health"
+upstream_model = "qwen4-35b"
+max_concurrency = 3
+rideable = true
+profiles = { nothink = { cache_prompt = false, chat_template_kwargs = { enable_thinking = false } } }   # keys used by common OpenAI-compatible clients
+min_free_mib = { gpu0 = 9000, gpu1 = 9000 }   # router-side check against real NVML free
+host_ram_mib = 20000
+park = "unload"                          # capy-flash POST /unload + /load, process and port stay
+ready_timeout_s = 240
+ttl_idle_s = 0                           # 0 = never park on idle
+
+[models.qwen3-8-27b]
+tier = "gpu_exclusive"
+driver = "capy_flash"
+capabilities = ["chat"]
+command = "/opt/capy-flash/bin/ninfer-serve"
+args = [
+  "/models/qwen3.8-27b/qwen3_8_27b_quasar_nvfp4_dflash2.ninfer",
+  "--profile", "27b", "--model-id", "{model_id}",
+  "--host", "127.0.0.1", "--port", "{port}", "--devices", "0,1",
+  "--max-context", "122880", "--max-concurrency", "1",
+  "--unload-endpoints", "--load-min-free-mib", "auto", "--load-wait-seconds", "30",
+]
+depends_on = ["whisper-cpp", "chatterbox"]
+port = 9202
+health_path = "/health"
+upstream_model = "qwen3.8-27b"
+min_free_mib = { gpu0 = 11000, gpu1 = 11000 }
+host_ram_mib = 12000
+park = "checkpoint"                      # falls back to "unload" when cuda-checkpoint is absent
+ready_timeout_s = 240
+ttl_idle_s = 300
+
+[models.mistral-5-nano]
+tier = "gpu_exclusive"
+driver = "process"                       # basalt: no unload endpoint, park = stop
+capabilities = ["chat"]
+command = "/opt/basalt/bin/basalt"
+args = [
+  "serve", "--model", "/models/basalt/Mistral-5-Nano-Preview-MXFP4.basalt", "--alias", "{model_id}",
+  "--host", "127.0.0.1", "--port", "{port}",
+  "--kv", "int8", "--max-context", "131072", "--max-running", "2",
+  "--gpu", "0,1", "--gpu-mode", "peer", "--vision", "dynamic",
+  "--vram-reserve-mib", "{vram_reserve_mib}",   # basalt takes ALL free VRAM unless told; this is what protects residents
+]
+port = 9203
+health_path = "/health"
+ready_json = { loaded = true }           # basalt answers HTTP 200 while still loading: Ready = body match, not status
+upstream_model = "mistral-5-nano"
+max_concurrency = 2
+rideable = false                         # mostly-thinking model: flip to true only if a per-request no-think switch is verified fast
+profiles = { nothink = { chat_template_kwargs = { enable_thinking = false } } }   # unverified for this engine
+min_free_mib = { gpu0 = 12000, gpu1 = 12000 }
+host_ram_mib = 52000                     # above ram_evict_threshold_mib: parked backends are evicted first
+park = "sleep"                          # basalt --idle-sleep: fast wake but the weights stay in host RAM while parked (RAM-guarded, falls back to stop)
+evict_all = true                         # unloads everything else from the GPUs, restore_order brings them back
+allow_evict_resident = true
+ready_timeout_s = 420
+ttl_idle_s = 300
+
+[models.qwen-image]
+tier = "gpu_exclusive"
+driver = "process"
+capabilities = ["images"]
+command = "/opt/sd-server/sd-server"
+args = ["--listen-port", "{port}", "-m", "/models/image/qwen-image-turbo-q8.gguf"]
+port = 9301
+health_path = "/health"
+upstream_model = "qwen-image"
+min_free_mib = { gpu0 = 8000 }
+host_ram_mib = 8000
+park = "stop"
+ttl_idle_s = 120
+ready_timeout_s = 120
+
+[models.ocr]
+tier = "always_on_cpu"
+driver = "process"
+capabilities = ["ocr"]
+command = "/opt/paddle-ocr/serve"
+args = ["--port", "{port}"]
+port = 9302
+health_path = "/health"
+upstream_model = "ocr"
+autostart = true
+
+# --------------------------------------------------------------------------
+# remote
+# --------------------------------------------------------------------------
+[models.stt-fallback]
+tier = "remote"
+driver = "remote_http"
+capabilities = ["stt"]
+base_url = "http://stt-fallback-host:8000/v1"   # placeholder internal host
+upstream_model = "stt-fallback"
+
+[models.openrouter]
+tier = "remote"
+driver = "remote_http"
+capabilities = ["chat"]
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+upstream_model = "anthropic/claude-sonnet-4.5"     # placeholder id
+
+# --------------------------------------------------------------------------
+# aliases (LiteLLM-style). Targets may be models or other aliases (depth <= 2).
+# --------------------------------------------------------------------------
+[aliases.local-hot]
+strategy = "active"                      # whichever heavy LLM is hot; none -> boot fallback
+fallback = "qwen4-35b"
+
+# Rides whatever heavy model is hot (needs a free slot), thinking off, never swaps. For quick phone-keyboard fixes.
+[aliases.local-tastiera]
+strategy = "active"
+mode = "ride"
+fallback = "qwen4-35b"
+defaults_profile = "nothink"
+
+[aliases.local-nothink]
+strategy = "active"
+mode = "ride"
+fallback = "qwen4-35b"
+defaults_profile = "nothink"
+
+[aliases.coding]
+strategy = "affinity"
+candidates = ["qwen4-35b", "qwen3-8-27b"]
+preferred = "qwen3-8-27b"
+defaults = { temperature = 0.2 }
+
+[aliases.deep-think]
+strategy = "pinned"
+target = "mistral-5-nano"
+defaults = { temperature = 0.6, reasoning_effort = "high" }
+
+[aliases.smart-auto]
+strategy = "spillover"
+primary = "local-hot"
+overflow_target = "openrouter"
+overflow_context_tokens = 100000
+queue_timeout_ms = 20000
+
+# Non-LLM aliases (OpenAI-standard names clients already use)
+[aliases.whisper-1]
+strategy = "pinned"
+target = "whisper-cpp"                   # main: whisper.cpp on GPU
+fallbacks = ["stt-fallback"]               # fallback: CPU STT service
+
+[aliases.tts-1]
+strategy = "pinned"
+target = "chatterbox"
+
+[aliases.local-embed]
+strategy = "pinned"
+target = "embedder"
+
+[aliases.local-rerank]
+strategy = "pinned"
+target = "reranker"

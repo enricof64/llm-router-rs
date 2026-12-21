@@ -1,0 +1,336 @@
+//! axum OpenAI-compatible gateway (ARCHITECTURE §6, §19). Responses stream without buffering; fallback/retry happens only
+//! before the first response byte. Phase 2 limits: multipart audio is buffered up to `max_retryable_body_bytes`;
+//! SSE keep-alive during swaps, the compat listener and WebSocket proxying are Phase 3.
+pub mod guards;
+
+use crate::config::{Config, Priority};
+use crate::drivers::Endpoint;
+use crate::resolver::{ResolveError, Resolver, RouteCtx, apply_defaults};
+use crate::scheduler::{ActivityGuard, InFlightGuard, Scheduler};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Multipart, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::{Stream, StreamExt};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<Config>,
+    pub sched: Arc<Scheduler>,
+    pub resolver: Arc<Resolver>,
+    pub http: reqwest::Client,
+}
+
+impl AppState {
+    pub fn new(cfg: Arc<Config>, sched: Arc<Scheduler>) -> Self {
+        // No total timeout: streams can be long. Connect timeout only (per-phase timeouts: ARCHITECTURE §19 rule 3).
+        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().unwrap();
+        Self { resolver: Arc::new(Resolver::new(cfg.clone())), cfg, sched, http }
+    }
+}
+
+pub fn public_router(st: AppState) -> Router {
+    let limit = st.cfg.server.max_retryable_body_bytes.max(64 * 1024 * 1024) as usize;
+    Router::new()
+        .route("/v1/chat/completions", post(|s, h, b| json_route(s, h, b, "/chat/completions")))
+        .route("/v1/completions", post(|s, h, b| json_route(s, h, b, "/completions")))
+        .route("/v1/responses", post(|s, h, b| json_route(s, h, b, "/responses")))
+        .route("/v1/embeddings", post(|s, h, b| json_route(s, h, b, "/embeddings")))
+        .route("/v1/rerank", post(|s, h, b| json_route(s, h, b, "/rerank")))
+        .route("/v1/audio/speech", post(|s, h, b| json_route(s, h, b, "/audio/speech")))
+        .route("/v1/audio/transcriptions", post(transcriptions))
+        .route("/v1/models", get(models))
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .layer(DefaultBodyLimit::max(limit))
+        .with_state(st)
+}
+
+pub fn admin_router(st: AppState) -> Router {
+    Router::new().route("/admin/status", get(|State(s): State<AppState>| async move { Json(s.sched.status()) })).with_state(st)
+}
+
+fn err(status: StatusCode, kind: &str, msg: impl ToString) -> Response {
+    (status, Json(json!({"error": {"type": kind, "message": msg.to_string()}}))).into_response()
+}
+
+fn priority(h: &HeaderMap) -> Priority {
+    match h.get("x-priority").and_then(|v| v.to_str().ok()) {
+        Some("background") => Priority::Background,
+        _ => Priority::Interactive,
+    }
+}
+
+fn bearer(h: &HeaderMap) -> Option<String> {
+    h.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(|s| s.trim().to_string())
+}
+
+/// None = allowed.
+fn authorize(cfg: &Config, h: &HeaderMap, alias: &str) -> Option<Response> {
+    if cfg.server.api_keys.is_empty() {
+        return None;
+    }
+    let tok = bearer(h).unwrap_or_default();
+    let hash = hex::encode(Sha256::digest(tok.as_bytes()));
+    for k in &cfg.server.api_keys {
+        let ok = k.key_env.as_ref().and_then(|e| std::env::var(e).ok()).map(|v| !v.is_empty() && v == tok).unwrap_or(false)
+            || k.key_sha256.as_ref().map(|s| s.eq_ignore_ascii_case(&hash)).unwrap_or(false);
+        if ok {
+            let allowed = k.allowed_aliases.iter().any(|a| a == "*" || a == alias);
+            return if allowed {
+                None
+            } else {
+                Some(err(StatusCode::FORBIDDEN, "alias_not_allowed", format!("key not allowed for {alias}")))
+            };
+        }
+    }
+    Some(err(StatusCode::UNAUTHORIZED, "invalid_api_key", "invalid or missing bearer token"))
+}
+
+/// Rough routing hint (not a tokenizer): characters of all string content / 3.5.
+fn estimate_tokens(v: &Value) -> u64 {
+    fn chars(v: &Value) -> usize {
+        match v {
+            Value::String(s) => s.len(),
+            Value::Array(a) => a.iter().map(chars).sum(),
+            Value::Object(o) => o.iter().filter(|(k, _)| k.as_str() != "model").map(|(_, v)| chars(v)).sum(),
+            _ => 0,
+        }
+    }
+    (chars(v) as f64 / 3.5).ceil() as u64
+}
+
+async fn models(State(st): State<AppState>) -> Json<Value> {
+    let mut ids: Vec<&String> = st.cfg.aliases.keys().chain(st.cfg.models.keys()).collect();
+    ids.sort();
+    ids.dedup();
+    Json(
+        json!({"object": "list", "data": ids.iter().map(|i| json!({"id": i, "object": "model", "owned_by": "vram-router"})).collect::<Vec<_>>()}),
+    )
+}
+
+/// Streams the upstream body while holding the in-flight and activity guards: they drop when the client finishes or leaves.
+struct GuardedStream<S> {
+    inner: S,
+    _g: (InFlightGuard, ActivityGuard),
+}
+impl<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin> Stream for GuardedStream<S> {
+    type Item = Result<Bytes, std::io::Error>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx).map(|o| o.map(|r| r.map_err(std::io::Error::other)))
+    }
+}
+
+struct Attempt {
+    backend: String,
+    swap_ms: u64,
+    guard: InFlightGuard,
+    ep: Endpoint,
+    upstream_model: String,
+}
+
+enum Prep {
+    /// Ride request found its model gone: re-resolve instead of swapping.
+    Retry,
+    Fail(Response),
+}
+
+/// Make `cand` Hot, admit (slot reservation for ride aliases), and return what is needed to call it.
+async fn prepare(st: &AppState, cand: &str, prio: Priority, ride: bool) -> Result<Attempt, Prep> {
+    match st.sched.acquire(cand, prio, ride, Duration::from_millis(ride_wait_ms(&st.cfg))).await {
+        Ok((guard, swap_ms)) => {
+            let b = st.sched.backend(cand).unwrap();
+            Ok(Attempt { backend: cand.into(), swap_ms, guard, ep: b.driver.endpoint(), upstream_model: b.cfg.upstream_model.clone() })
+        }
+        Err(crate::scheduler::SchedError::NotHot) => Err(Prep::Retry),
+        Err(crate::scheduler::SchedError::SlotsFull) => {
+            Err(Prep::Fail(err(StatusCode::SERVICE_UNAVAILABLE, "slots_full", "no free slot on the hot model")))
+        }
+        Err(e) => Err(Prep::Fail(err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", e))),
+    }
+}
+
+fn ride_wait_ms(cfg: &Config) -> u64 {
+    cfg.aliases
+        .values()
+        .filter_map(|a| if let crate::config::Alias::Spillover { queue_timeout_ms: Some(q), .. } = a { Some(*q) } else { None })
+        .max()
+        .unwrap_or(5000)
+}
+
+fn resolve_err(e: ResolveError) -> Response {
+    match e {
+        ResolveError::Unknown(m) => err(StatusCode::NOT_FOUND, "model_not_found", format!("unknown model {m}")),
+        ResolveError::NoRideable => err(StatusCode::SERVICE_UNAVAILABLE, "no_rideable_model", e.to_string()),
+        other => err(StatusCode::INTERNAL_SERVER_ERROR, "config_error", other),
+    }
+}
+
+fn finish(up: reqwest::Response, a: Attempt, alias: &str, act: ActivityGuard) -> Response {
+    let mut rb = Response::builder().status(up.status().as_u16());
+    for (k, v) in up.headers() {
+        if matches!(k.as_str(), "connection" | "transfer-encoding" | "content-length" | "keep-alive") {
+            continue;
+        }
+        rb = rb.header(k, v);
+    }
+    rb = rb
+        .header("x-resolved-model", HeaderValue::from_str(&a.backend).unwrap())
+        .header("x-swap-duration-ms", a.swap_ms.to_string())
+        .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
+    let body = Body::from_stream(GuardedStream { inner: Box::pin(up.bytes_stream()), _g: (a.guard, act) });
+    rb.body(body).unwrap()
+}
+
+async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes, path: &'static str) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::BAD_REQUEST, "invalid_json", e),
+    };
+    let Some(model) = v.get("model").and_then(|m| m.as_str()).map(str::to_string) else {
+        return err(StatusCode::BAD_REQUEST, "missing_model", "request has no `model`");
+    };
+    if let Some(r) = authorize(&st.cfg, &headers, &model) {
+        return r;
+    }
+    let prio = priority(&headers);
+    let est = estimate_tokens(&v);
+    let act = st.sched.begin_request(prio);
+    let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
+    for _round in 0..3 {
+        let resolved = match st.resolver.resolve(&model, &RouteCtx { est_tokens: est }, &*st.sched) {
+            Ok(r) => r,
+            Err(e) => return resolve_err(e),
+        };
+        let mut body = v.clone();
+        if path == "/responses" {
+            guards::normalize_responses_input(&mut body);
+        }
+        apply_defaults(&mut body, &resolved.defaults);
+        let mut retry = false;
+        let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
+        let n = cands.len();
+        for (i, cand) in cands.into_iter().enumerate() {
+            let att = match prepare(&st, &cand, prio, resolved.ride).await {
+                Ok(a) => a,
+                Err(Prep::Retry) => {
+                    retry = true;
+                    break;
+                }
+                Err(Prep::Fail(r)) => {
+                    last = r;
+                    continue;
+                }
+            };
+            body["model"] = json!(att.upstream_model);
+            let mut rb = st.http.post(format!("{}{}", att.ep.base_url, path)).json(&body);
+            if let Some((k, val)) = &att.ep.auth_header {
+                rb = rb.header(k, val);
+            }
+            if let Some(a) = headers.get(header::ACCEPT) {
+                rb = rb.header(header::ACCEPT, a);
+            }
+            match rb.send().await {
+                // Fallback only while no byte has reached the client: a connect error or a 5xx status line.
+                Ok(up) if up.status().is_server_error() && i + 1 < n => {
+                    last = err(StatusCode::BAD_GATEWAY, "upstream_error", format!("{cand} returned {}", up.status()));
+                }
+                Ok(up) => return finish(up, att, &resolved.alias, act),
+                Err(e) => last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {e}")),
+            }
+        }
+        if !retry {
+            break;
+        }
+    }
+    last
+}
+
+struct Field {
+    name: String,
+    filename: Option<String>,
+    content_type: Option<String>,
+    data: Bytes,
+}
+
+async fn transcriptions(State(st): State<AppState>, headers: HeaderMap, mut mp: Multipart) -> Response {
+    let mut fields = Vec::new();
+    let mut total = 0u64;
+    while let Ok(Some(f)) = mp.next_field().await {
+        let name = f.name().unwrap_or("").to_string();
+        let filename = f.file_name().map(str::to_string);
+        let content_type = f.content_type().map(str::to_string);
+        let Ok(data) = f.bytes().await else { return err(StatusCode::BAD_REQUEST, "bad_multipart", "unreadable field") };
+        total += data.len() as u64;
+        if total > st.cfg.server.max_retryable_body_bytes {
+            // Phase 3: pure streaming above the threshold. Until then, refuse instead of silently buffering.
+            return err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "audio_too_large",
+                "streaming upload above max_retryable_body_bytes arrives in Phase 3",
+            );
+        }
+        fields.push(Field { name, filename, content_type, data });
+    }
+    let Some(model) = fields.iter().find(|f| f.name == "model").and_then(|f| String::from_utf8(f.data.to_vec()).ok()) else {
+        return err(StatusCode::BAD_REQUEST, "missing_model", "multipart has no `model` field");
+    };
+    if let Some(r) = authorize(&st.cfg, &headers, &model) {
+        return r;
+    }
+    let prio = priority(&headers);
+    let resolved = match st.resolver.resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
+        Ok(r) => r,
+        Err(e) => return resolve_err(e),
+    };
+    let act = st.sched.begin_request(prio);
+    let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
+    let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
+    for cand in cands {
+        let att = match prepare(&st, &cand, prio, false).await {
+            Ok(a) => a,
+            Err(Prep::Fail(r)) => {
+                last = r;
+                continue;
+            }
+            Err(Prep::Retry) => continue,
+        };
+        // The buffered body is rebuilt for every candidate: fallback replays the same bytes (ARCHITECTURE §6).
+        let mut form = reqwest::multipart::Form::new();
+        for f in &fields {
+            let data = if f.name == "model" { Bytes::from(att.upstream_model.clone()) } else { f.data.clone() };
+            let mut part = reqwest::multipart::Part::stream(data.clone()).file_name(f.filename.clone().unwrap_or_default());
+            if f.filename.is_none() {
+                part = reqwest::multipart::Part::text(String::from_utf8_lossy(&data).to_string());
+            }
+            if let Some(ct) = &f.content_type {
+                if f.filename.is_some() {
+                    part = part.mime_str(ct).unwrap_or_else(|_| reqwest::multipart::Part::stream(data.clone()));
+                }
+            }
+            form = form.part(f.name.clone(), part);
+        }
+        let mut rb = st.http.post(format!("{}/audio/transcriptions", att.ep.base_url)).multipart(form);
+        if let Some((k, val)) = &att.ep.auth_header {
+            rb = rb.header(k, val);
+        }
+        match rb.send().await {
+            Ok(up) if up.status().is_server_error() && cand != *resolved.fallbacks.last().unwrap_or(&resolved.backend) => {
+                last = err(StatusCode::BAD_GATEWAY, "upstream_error", format!("{cand} returned {}", up.status()));
+            }
+            Ok(up) => return finish(up, att, &resolved.alias, act),
+            Err(e) => last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {e}")),
+        }
+    }
+    last
+}
+
+#[allow(dead_code)]
+fn _assert_stream<S: StreamExt>(_: S) {}

@@ -1,0 +1,472 @@
+# vram-router — Architecture v4
+
+> v4.1 adds §19 (streaming, a first-class requirement for chat, TTS and STT). v4 = v3 + independent review fixes folded **into the body**. The body is normative; §17 is only a rationale log. Implementation order: Phase 2 supports `stop/start` only.
+
+Single-binary, OpenAI-compatible router + GPU model lifecycle manager.
+Replaces `llama-swap` (process lifecycle) and `LiteLLM` (aliases, routing) on a
+2-GPU Linux home server. Rust, `tokio` + `axum`.
+
+Status: **design v2 (decisions of 2026-12-22 applied)**. Nothing below is implemented yet except config types.
+
+Goal: llama-swap **and** LiteLLM are removed entirely. The router takes LiteLLM's listen address
+(same port, same `/v1/*` surface, same alias names), so no client is reconfigured; a thin
+proxy on the old address is the fallback if some client cannot move.
+
+---
+
+## 1. Resource tiers
+
+Every backend belongs to exactly one tier. The tier decides who may evict it.
+
+| Tier | Meaning | Examples | Evictable? |
+|---|---|---|---|
+| `gpu_resident` | Must stay on GPU. Has a fixed `reserved_vram_mib` per GPU. | whisper.cpp (STT), Chatterbox (TTS), embedder, reranker | Never, unless an LLM sets `allow_evict_resident = true` |
+| `always_on_cpu` | 0 VRAM, started at boot, restarted on crash. | OCR on CPU, CPU fallbacks | Never |
+| `gpu_exclusive` | Heavy LLM. Competes for the VRAM left after residents. **At most one is `Hot` at a time.** | capy-flash, basalt, llama-server | Yes, by the scheduler |
+| `remote` | External OpenAI-compatible API. No local resources. | OpenRouter | n/a |
+
+### VRAM budget
+
+```
+pool(gpu_i) = total(gpu_i) - Σ reserved_vram_mib(resident on gpu_i) - safety_margin_mib
+```
+
+- The **reservation is a floor, not the truth**. Before any start/load the
+  scheduler reads real free VRAM from the `HardwareMonitor` and requires
+  `free(gpu_i) >= model.min_free_mib[i]`; the estimate alone is never trusted
+  (other containers also use the GPUs).
+- Engines that grab all free VRAM (basalt, capy-flash) are told how much to
+  leave: the router injects `{vram_reserve_mib}` (= residents + margin) into the
+  model's `args`/`env` templates. This is the router's main job for residents:
+  it makes "never starve whisper/chatterbox" structural, not a per-model flag
+  someone forgets.
+- **Engine support differs (from the engines' own help and typical wrapper scripts):**
+  basalt has `--vram-reserve-mib` and otherwise takes all free VRAM → reserve is
+  enforced by the engine. capy-flash (`ninfer-serve`) has no *resident-reserve* flag (`--vram-headroom-mib` only sizes the KV pool with `--kv-capacity auto`); its
+  protection is `--load-min-free-mib auto|N` (+ `--load-wait-seconds`), which makes
+  a load answer 503 instead of failing mid-load. So for capy-flash, residents are
+  protected only by the router's own NVML check plus that 503, and `depends_on`
+  ensures residents are Ready (and holding their VRAM) *before* the LLM sizes itself.
+  Today's wrapper scripts do the same by polling `nvidia-smi` and waiting on
+  whisper/chatterbox `/health`; the router replaces those shell loops.
+- Host RAM is a second budget (`MemAvailable`, read from `/proc/meminfo` on
+  every decision, never cached longer than 1 s). See §5.
+
+---
+
+## 2. Backend state machine
+
+```
+                 start()                    health ok
+   Stopped ───────────────► Starting ─────────────────► Hot ◄──────────┐
+      ▲                        │ fail/timeout            │ │           │
+      │                        ▼                         │ │ load()/   │ restore()
+      │                     Failed ──(backoff)──► Stopped│ │ restore   │
+      │                                                  │ ▼           │
+      │            stop() finished       Draining ◄──────┘ (admission closed,
+      │                 ▲                   │              in_flight → 0)
+      │                 │                   │ in_flight == 0
+      │              Stopping ◄─────────────┤
+      │                 ▲                   ├──────────► Unloaded       (process alive, VRAM freed:
+      │                 │                   │  unload()                  capy-flash /unload)
+      └─────────────────┘                   └──────────► Checkpointed   (process alive, VRAM+KV in host RAM:
+                                               checkpoint()             cuda-checkpoint)
+   Unloaded ──load()──► Hot        Checkpointed ──restore()──► Hot
+   Unloaded / Checkpointed ──stop()──► Stopping ──► Stopped
+```
+
+Additions to the states you listed (flagged for review):
+
+- **`Draining`**: a sub-state of "leaving Hot". Admission is closed (new requests
+  wait), existing SSE/audio streams finish. Without it, "never unload with a
+  stream in flight" has no place to live.
+- **`Failed`**: start/health timeout or crash. Backoff, then `Stopped`. Surfaced
+  in `/admin/status`. A `Failed` backend never blocks the pool.
+
+Tier-specific shape:
+
+| Tier | States actually used |
+|---|---|
+| `gpu_resident`, `always_on_cpu` | `Stopped → Starting → Hot`, and `Failed`; stopped only at shutdown |
+| `gpu_exclusive` | all of them |
+| `remote` | permanently `Hot` (health = last-call success; circuit breaker, not a process) |
+
+### Transition table
+
+| From | Event | To | Driver call | Precondition |
+|---|---|---|---|---|
+| Stopped | ensure_hot | Starting | `start` | pool lock held; VRAM + RAM checks pass |
+| Starting | `Health::Ready` | Hot | `health` poll | **Ready is the engine's own readiness, never bare HTTP 200**: basalt answers 200 while still loading, so models declare `ready_json = {loaded=true}` and the poll matches the body; capy-flash `/health` reports Engine state |
+| Starting | timeout / exit | Failed | `stop` (kill group) | — |
+| Hot | evict | Draining | — | pool lock held; target ≠ self |
+| Draining | in_flight == 0 | Unloaded / Checkpointed / Stopping | `unload` / `checkpoint` / `stop` | drain timeout not exceeded |
+| Draining | drain timeout | Hot (abort swap) | — | swap request gets 503 `swap_timeout` |
+| Unloaded | ensure_hot | Hot | `load` | VRAM check (capy-flash itself answers 503 if short) |
+| Checkpointed | ensure_hot | Hot | `restore` | RAM was reserved at checkpoint time |
+| any local | shutdown | Stopping → Stopped | `stop` | in-flight drained or timeout |
+
+**Park strategy** (what "evict" means) is chosen per model, `park = "unload" | "checkpoint" | "stop"`,
+and falls back down that list when a precondition fails (e.g. checkpoint → stop when
+`MemAvailable` is too low).
+
+---
+
+## 3. Locking invariants
+
+Three levels, always acquired in this order. Never the reverse, never skip.
+
+1. **`pool_lock`** — one `tokio::sync::Mutex<PoolState>` for the whole
+   `gpu_exclusive` pool. Held for the entire duration of a swap
+   (drain → park old → start/load new → health ok). Only the holder may change
+   the state of any `gpu_exclusive` backend, and only the holder may start a
+   `gpu_resident` backend's VRAM-affecting restart.
+2. **`backend.state`** — per-backend `Mutex<BackendState>`; held only for
+   state reads/transitions, **never across a driver `.await`** (the transition
+   is recorded as `Starting/Draining/...` first, lock released, driver called,
+   lock re-taken to commit).
+3. **`backend.in_flight`** — `AtomicUsize` + `Notify`. Lock-free; touched by
+   every request.
+
+Invariants (each one has a test in Phase 2):
+
+- **I1 Single hot LLM.** At any instant `|{b : tier=gpu_exclusive ∧ state ∈ {Starting, Hot, Draining}}| ≤ 1`, except while the
+  holder of `pool_lock` is mid-swap (old = Draining, new not yet Starting).
+- **I2 No unload under load.** `unload/checkpoint/stop` on a backend is only
+  issued when `state = Draining ∧ in_flight == 0`. SSE streams and audio
+  requests hold an `InFlightGuard` for the whole body lifetime (guard is moved
+  into the response body stream, dropped on completion **or** client
+  disconnect).
+- **I3 Admission race closed.** A request obtains its guard *under* the
+  `backend.state` lock after checking `state == Hot`
+  (`try_admit() -> Admit`, `enum Admit { Admitted(InFlightGuard), NotHot, SlotsFull }`; slot reservation `in_flight < max_concurrency` is part of the same critical section). Drain sets `Draining`
+  under the same lock, so a request either gets in before the drain (and is
+  waited for) or sees `Draining` and waits for the swap. No window between
+  "check hot" and "count in-flight".
+- **I4 Singleflight.** Swaps are scheduler-owned `Transaction{id, generation, plan, phase}`; waiters subscribe to
+  `watch<(generation, Result)>` (§17.1). `NotHot` → re-resolve and (maybe) join/start a transaction; `SlotsFull` never
+  enters the swap path: ride aliases wait on a per-backend `Notify` up to `queue_timeout_ms`, then `fallback_remote` or 503.
+  N concurrent requests needing the same target await one shared result; a
+  request needing a *different* target is queued (§6) and re-evaluates after
+  the swap, because the alias resolver may now pick the model that just became
+  hot (affinity/active → zero swap).
+- **I5 Residents are untouchable.** `Scheduler::plan_swap` has no code path
+  that returns a `gpu_resident` eviction unless the *incoming* model has
+  `allow_evict_resident = true`. When it does, the plan lists the residents it
+  will stop; they are restarted (not just left down) when that LLM leaves.
+- **I6 RAM guard.** Applies to **every state that retains host RAM**: `Unloaded` (capy-flash keeps page-locked weights unless
+  `--unload-release-host`), `Sleeping`, `Checkpointed`. Effective budget = `min(MemAvailable, cgroup_headroom)` where
+  `cgroup_headroom = memory.max - memory.current` of the router container (pinned memory counts and is not swappable).
+  Parking requires `budget ≥ retained_size_estimate + ram_safety_margin`. Starting a model with `host_ram_mib` above
+  `ram_evict_threshold_mib` first stops/evicts retained backends (oldest first) until the estimate fits. The container memory cap
+  is set from the RAM census, never copied from another launcher's cap.
+- **I7 Zero orphans.** Every child is spawned in its own process group
+  (`setsid`); `stop` is `SIGTERM` to the group → grace → `SIGKILL` to the group.
+  Shutdown and `Failed` both go through the same path. On startup the router
+  scans for stale PID files of its previous run and kills those groups.
+- **I8 Lock-order safety.** No code holds `backend.state` while waiting for
+  `pool_lock`. Request path: `resolve → (maybe swap under pool_lock) → try_admit`.
+
+---
+
+## 4. Drivers (`RuntimeDriver`)
+
+```rust
+#[async_trait]
+pub trait RuntimeDriver: Send + Sync {
+    async fn start(&self)      -> Result<()>;   // spawn / ensure process, wait for readiness
+    async fn stop(&self)       -> Result<()>;   // group-wide terminate
+    async fn unload(&self)     -> Result<()>;   // free VRAM, keep process (default: Unsupported)
+    async fn load(&self)       -> Result<()>;   // inverse of unload     (default: Unsupported)
+    async fn checkpoint(&self) -> Result<()>;   // park VRAM in host RAM (default: Unsupported)
+    async fn restore(&self)    -> Result<()>;   // inverse               (default: Unsupported)
+    async fn health(&self)     -> Health;       // Ready | Loading | Unloaded | Down(reason)
+    fn endpoint(&self)         -> Endpoint;     // base URL + optional auth header
+    fn capabilities(&self)     -> DriverCaps;   // which of unload/checkpoint are real
+}
+```
+
+`capabilities()` lets the scheduler pick a park strategy without try/fail.
+
+| Driver | Backs | Notes |
+|---|---|---|
+| `ProcessDriver` | whisper.cpp, chatterbox, basalt, llama-server, embedder, reranker | process group, env incl. `CUDA_VISIBLE_DEVICES`, log forwarding to `tracing`, readiness poll, restart-on-crash only for `always_on_cpu`/`gpu_resident` |
+| `CapyFlashDriver` | capy-flash | wraps a `ProcessDriver`. `unload` → `POST /unload` (409 while a request runs → treated as drain not finished, retry), `load` → `POST /load` (503 = not enough VRAM → surfaces as a planning error). Same model file → `unload/load`; different model file → `stop/start`. Reserves a `switch()` hook for a future `POST /switch`. Uses `/health` state to distinguish `Unloaded` from `Down`. |
+| `CudaCheckpointDriver` | wrapper over any `ProcessDriver` | shells out to `cuda-checkpoint --toggle --pid`. `checkpoint`/`restore` only. **The binary may be missing** — driver reports `capabilities().checkpoint = false` when it is missing, and the config validator rejects `park = "checkpoint"` then. Engines with multi-process/NCCL (tp2) may not be checkpointable at all: per-model opt-in, default off. |
+| `RemoteHttpDriver` | OpenRouter, any OpenAI-compatible | `Hot` always; key from env var (`api_key_env`), never from the file; circuit breaker so `spillover` can skip a dead remote. |
+
+---
+
+## 5. Hardware monitor
+
+```rust
+pub trait HardwareMonitor: Send + Sync {
+    fn gpus(&self) -> Result<Vec<GpuStats>>;   // index, uuid, total/used/free MiB
+    fn mem_available_mib(&self) -> Result<u64>; // /proc/meminfo MemAvailable
+}
+```
+
+- `NvmlMonitor` (feature `nvml`, Linux): `nvml-wrapper` + `/proc/meminfo`.
+- `MockMonitor`: scriptable values, used by every test and on non-GPU dev machines.
+- Pass UUIDs straight into `CUDA_VISIBLE_DEVICES=GPU-aaa,GPU-bbb`; inside the child the engines see **relative indices 0,1 in the order listed**, so `--devices 0,1` args must follow that order.
+- GPUs addressed by **UUID** in config (index order can change between boots),
+  resolved to indices at startup.
+
+---
+
+## 6. Alias resolver and request path
+
+Strategies (config `[aliases.*]`, `strategy = ...`):
+
+| Strategy | Resolution |
+|---|---|
+| `active` | the currently Hot `gpu_exclusive` LLM; none hot → `fallback` (boots it) |
+| `affinity` | any `candidates` member that is Hot (or Unloaded/Checkpointed before a cold one); else `preferred` |
+| `pinned` | exactly `target` |
+| `spillover` | `primary`, unless `estimated_input_tokens > overflow_context_tokens` or interactive queue wait `> queue_timeout_ms` or `primary` is `Failed` → `overflow_target` |
+
+- A target may be a model **or another alias** (depth ≤ 2, cycle check at load).
+- Token estimate for spillover: `ceil(bytes_of_message_text / 3.5)`; cheap and
+  deliberately conservative. It is a routing hint, not a tokenizer.
+- Per alias: `defaults` (merged into the body **only for keys the client did not
+  set**), `rewrite_model = <upstream id>`.
+- `GET /v1/models` lists aliases + models. Response headers:
+  `X-Resolved-Model`, `X-Swap-Duration-Ms` (0 when zero-swap).
+
+**Request path** (chat/completions/embeddings/rerank/audio):
+
+```
+auth → parse the JSON body with serde_json::Value (cost is negligible next to TTFT; no custom partial parser
+       until a benchmark proves a problem) → resolve alias → rewrite `model`, merge defaults/profile
+     → ensure_hot(target, priority) → try_admit() → proxy upstream (stream body, guard moved into the stream) → response headers
+```
+
+Multipart (`/v1/audio/transcriptions`): the `model` field is read from the first
+part only while streaming; the body is forwarded untouched when the alias maps
+to a model with the same upstream name, otherwise the single field is
+rewritten in-stream.
+**Retry/fallback vs streaming (explicit rule):** an endpoint that has `fallbacks` or retry (e.g. `whisper-1`) buffers the request body in
+memory up to `max_retryable_body_bytes` (default 25 MiB); within that size a failure *before any response byte* replays the same body on
+the next backend. Above the threshold the body is streamed straight through and **no mid-upload retry/fallback** is attempted (error
+returned). `/v1/responses` must support SSE streaming as well as non-streaming.
+
+### Ride aliases per engine (verified)
+
+- capy-flash: `--no-thinking`, `--default-reasoning-effort`, per-request effort. basalt: `--reasoning-effort {none,…}` as server
+  default and per-request "effort, thinking switch or budget". **The exact per-request key must be verified per engine** (spike); profiles in the example are placeholders.
+- A model that spends most of its tokens thinking: `rideable = false` by default; becomes true only if the spike shows a fast
+  no-think answer. A `ride` alias then falls through to the next rideable hot model, else to `fallback` (never a swap).
+
+### Priority lanes
+
+- `X-Priority: interactive` (default) | `background`.
+- Two explicit queues per pool (not mutex FIFO); interactive always dequeued first.
+- **Background never causes a swap while interactive traffic is active**
+  (`interactive_in_flight > 0` or interactive queue non-empty). It waits, or
+  routes to a backend that is already Hot (zero-swap is always allowed); after
+  `background_max_wait_s` it gets `503 + Retry-After`.
+- **Background never evicts interactive in-flight work**, by I2.
+- No promotion: a background request that waited past `background_max_wait_s` is **rejected** (503 + `Retry-After`).
+
+### Idle TTL
+
+Optional `ttl_idle_s` per `gpu_exclusive` model: after N idle seconds, park
+(per `park`) to free VRAM, so a later whisper/TTS burst has headroom. `0` =
+never.
+
+---
+
+## 7. Shutdown
+
+`SIGINT/SIGTERM` → stop accepting → `Draining` all backends → wait for
+in-flight up to `shutdown_drain_s` → `stop()` every driver in parallel
+(group kill) → exit 0. A second signal skips the drain.
+
+---
+
+## 8. Replacing llama-swap and LiteLLM: feature mapping
+
+| Feature (llama-swap / LiteLLM) | vram-router |
+|---|---|
+| On-demand load by model name, idle `ttl` | ✅ `ttl_idle_s` (park strategies arrive in Phase 3) |
+| `groups` (`swap` / `exclusive` / `persistent`) | ✅ tiers + pool lock; `exclusive` ≈ model flag `evict_all` |
+| `useModelName`, `aliases`, `unlisted` | ✅ `upstream_model`, aliases, `listed = false` |
+| Startup preload | ✅ `autostart` + `restore_order` (residents first, each waits for real readiness) |
+| Readiness check | ✅ health path + optional `ready_json` (some engines answer HTTP 200 while still loading) |
+| Engine stderr capture | ✅ built in (forwarded to `tracing`) |
+| `/running`, `/api/models/unload/<m>`, `/upstream/<m>/*` used by scripts | ✅ compat listener (`compat_listen`, auth configurable) |
+| Warm-model watchdog | ✅ built in (§12) and crash supervision |
+| Non-LLM engines (image generation, OCR) | ✅ ordinary `ProcessDriver` models with `capabilities` |
+| Model aliases with per-alias default parameters / template kwargs | ✅ alias `defaults`, per-model `profiles` |
+| GPU → CPU embedding fallback | ✅ `cpu_fallback` and alias `fallbacks` |
+| Request-body fix-up callbacks | ✅ `gateway/guards.rs` (`/v1/responses` input-item normalization) |
+| Virtual keys, budgets, spend tracking, admin UI for keys | ❌ out of scope by decision: static bearer keys (plaintext from env or sha256) with per-key allowed aliases |
+| Provider format translation (Anthropic, Gemini, …) | ❌ out of scope: backends must speak the OpenAI API |
+
+**Prompt-cache trap (documented, enforced by a validator warning):** changing a template kwarg such as `reasoning_effort` between aliases that share one
+backend changes the prompt prefix and invalidates the engine's cached tool schemas. Fallbacks must not point at "same backend, different effort".
+
+`litellm-import` converts a LiteLLM `config.yaml` into aliases and remote models; its output is deployment-specific and must stay out of version control.
+
+## 9. Out of scope (v1)
+
+- Spend tracking / budgets / virtual-key management (dropped on purpose).
+- Model download or conversion.
+- Cross-request batching (engines do their own).
+- Multi-host.
+- Engine-specific tuning flags: they live in the model's `args`; the router only injects VRAM/RAM numbers, ports and model ids.
+
+---
+
+## 10. Design decisions
+
+| # | Decision |
+|---|---|
+| D1 | llama-swap and LiteLLM are both replaced; the router takes LiteLLM's address/port. No budgets, no spend tracking. |
+| D2 | Embedder and reranker are `gpu_resident`; they are evicted only by a model with `allow_evict_resident`, and restored before the home model. CPU fallbacks (`cpu_fallback`) are part of v1. STT: whisper.cpp on GPU is the main backend, a CPU service the fallback. |
+| D3 | A very large model may use `evict_all`; the router (not an external watchdog) restores residents, then the home model. |
+| D4 | `unload` / `sleep` / `checkpoint` are enabled per model only after a measured spike (§17.3 rationale); Phase 2 supports `stop/start` only. |
+| D5 | The watchdog is built in: `home_model` + `restore_order` (§12). |
+| D6 | Image generation and OCR run through the router; a small compat surface keeps llama-swap-style scripts working (§15). |
+| D7 | Engine selection (which inference engine serves which model) is outside this repository. |
+
+## 11. Parallel-aware "ride the hot model" aliases
+
+Use case: daily driver = Qwen4-35B; Mistral is loaded for a coding session; the phone keyboard
+(`local-tastiera`) asks for a quick correction. It must **not** swap back to Qwen4: it should run on
+whatever is hot, with thinking off, in a free parallel slot.
+
+- Alias strategy `active` gains `mode = "ride"`: pick the hot `gpu_exclusive` chat model that has a free slot
+  (`max_concurrency - in_flight > 0`); if none is hot, boot `fallback`; if the hot model is full, wait up to
+  `queue_timeout_ms` then use `fallback_remote` or fail (never swap for a `ride` alias, even interactive).
+- `defaults` can be a **named profile resolved per backend**: `defaults_profile = "nothink"`; each model declares
+  `[models.X.profiles.nothink] = { chat_template_kwargs = { enable_thinking = false } }` (key differs per engine/template).
+  A profile missing on the chosen backend is a config error at load time, not a runtime surprise.
+- Cache-trap guard (§8): profiles that change `reasoning_effort`/template kwargs shift the prompt prefix; the validator
+  warns when a `ride` alias and a long-session alias would share a backend with different kwargs only if both are
+  declared `cache_sensitive = true` (agent/tool sessions).
+- Slots count: `max_concurrency` per model comes from config (qwen4: 3, mistral: 2, 27b: 1); a 1-slot model is not
+  rideable by default.
+
+## 12. Home model and watchdog (built in)
+
+- `home_model` and `restore_order = ["embedder", "reranker", "stt", "tts", "<home_model>"]`.
+- When the pool becomes empty (idle TTL, an `evict_all` model leaving, a crash), the scheduler restores in `restore_order`, each step waiting for
+  **real readiness** (`ready_json`, not just HTTP 200) before the next, so the home model never sizes itself before residents hold their VRAM.
+- Park strategies per model: `unload` (engine endpoint), `checkpoint` (cuda-checkpoint), `sleep` (engine-native), `stop`. Anything but `stop`
+  requires a host-RAM check (I6) and a measured spike. Cold start time is dominated by the engine itself; the router's gains are zero-swap alias
+  routing, parked wake-ups where RAM allows, and no shell-script polling.
+
+## 13. Out of scope: engine benchmarking
+
+Comparing inference engines is a separate activity; the router only needs each engine's launch command, health path and readiness rule.
+
+## 14. Remaining open items
+
+1. Exact alias list and kwargs migration from LiteLLM (generated, reviewed once).
+2. Which clients, if any, cannot follow the address change (proxy fallback).
+3. `/v1/responses` support depth (only the input-item normalization today).
+
+---
+
+## 15. Drop-in compatibility
+
+To replace LiteLLM without touching clients the router: listens on LiteLLM's internal port and publishes the same host ports; carries the same
+network aliases; accepts the existing virtual keys by **sha256 of the key** (`key_sha256`) with their allowed-alias lists; and serves llama-swap-style
+routes on `compat_listen`. Only OpenAI-compatible backends are supported. Key import is verified on a copy of the key store before cutover.
+
+## 16. Deployment
+
+- One container with the NVIDIA runtime on all GPUs, the models mount, `ulimit -l unlimited` (page-locked memory) and `init: true` (zombie reaping).
+- Memory limit sized from a host-RAM census: it must cover the largest engine plus its pinned memory (I6 uses `min(MemAvailable, cgroup headroom)`).
+- Residents that live in separate containers need a start/stop path: a restricted host-side helper on a Unix socket (`start|stop|status` for named
+  containers). The Docker socket is not mounted into the router.
+
+## 17. Rationale (review outcomes already reflected in the body)
+
+- 17.1 Scheduler-owned transactions (never owned by an HTTP handler); subscribers get a terminal `(generation, Result)`; dependencies are resolved inside the
+  transaction; exit events arrive on an independent channel; every driver call has a deadline; admission reserves a slot atomically; failures restore residents.
+- 17.3 Engine claims (unload cost, sleep RAM, cuda-checkpoint with multi-GPU/pinned memory) are unproven until measured: gate each per model.
+- 17.4 A Docker socket with an application allow-list is not a security boundary; use a minimal host helper.
+- 17.5 Operational controls from day one: metrics, correlated ids, readiness reasons, bounded queues, backpressure, upstream cancellation on disconnect,
+  authenticated admin/compat routes, atomic validated config reload, failure injection in mock drivers.
+
+## 18. Management UI (full, served by the binary)
+
+Goal: manage models, rules and runtime from one place, no SSH/TOML editing for routine changes. Served on the admin listener
+(`/ui`, static assets embedded in the binary, no build step on the server; talks to `/admin/api/*`, the same API a CLI can use).
+
+**Pages**
+1. **Dashboard** — per-GPU VRAM bars (used/reserved/free), host RAM and cgroup headroom, every backend with state, in-flight count,
+   queue depth by lane, last swap duration, active transaction with its phase; fallback-in-use badges (e.g. STT on fallback).
+2. **Models** — list/detail per model: tier, driver, command/args/env, ports, VRAM/RAM numbers, slots, profiles, ready check, park strategy,
+   TTL. Actions: Load / Unload / Sleep / Checkpoint / Stop / Restart, "make home model", "pin hot". Create/clone/edit/delete with
+   validation (same validator as startup) and a diff before apply. Live log tail (stdout/stderr per backend, kept on disk).
+3. **Aliases & rules** — table of aliases with strategy (`active`/`ride`/`affinity`/`pinned`/`spillover`), targets, fallbacks, default
+   params and profiles; a **"test route" box**: pick alias + priority + token estimate → shows resolved backend, whether it would swap, and why
+   (dry-run of the resolver). Spillover thresholds, queue timeouts, priority rules, restore order, home model, residents' eviction policy.
+4. **Keys & clients** — API keys (hash only), allowed aliases, per-key rate limits; last-seen per key. (No budgets by decision.)
+5. **Traffic** — recent requests (alias → resolved model, priority, queue wait, swap ms, TTFT, tok/s, status), filters, per-alias stats, errors.
+6. **Operations** — swap history with phase timings, failure/crash log, config history with one-click rollback, "drain & maintenance mode",
+   engine spikes (run a load/unload/checkpoint self-test on a model and record the result that unlocks the strategy, §17.3).
+7. **Benchmarks (later)** — run the 1v1 protocol from the UI, store results, compare engines per model.
+
+**Config model**: `config.toml` stays the source of truth (git-friendly); the UI edits it through the API: validate → show diff →
+atomic write with timestamped backup → **hot reload** (immutable in-flight snapshots, §17.5). Secrets never shown or stored in the file
+(env references only). Every change is an audit-log entry (who, what, diff). A bad edit can never take the router down: reload failure
+keeps the previous config and reports the error in the UI.
+
+**Hot-reload semantics on running backends:** reload applies immediately to aliases, keys, policy and *future* starts. A backend that is already
+running (or a `gpu_resident`) whose `args/env/limits` changed is marked `config_stale = true` in `/admin/status` and the UI — never
+killed silently mid-session — and picks up the new config at its next swap or an explicit restart.
+
+**Auth/safety**: admin listener loopback by default; when exposed it requires a separate admin credential (not the API keys), CSRF-safe
+(token header, same-origin), destructive actions (stop, delete, evict-all) need confirmation and are refused while an interactive stream
+is in flight unless forced. UI is a thin client over the admin API — everything it does is also scriptable.
+
+**Phasing**: Phase 3 ships Dashboard + Models (read/actions) + test-route (covers most operational value). Phase 4 (config editor, audit log, traffic history, keys UI) starts only after 1–2 weeks of real production use, so the UI is not rewritten while the `config.toml` schema settles; benchmarks last. The admin API and state/metrics it needs are designed in Phase 2 so the UI is not a retrofit.
+
+---
+
+## 19. Streaming (first-class requirement: models, TTS, STT)
+
+Principle: **responses are never buffered; the first byte from the engine is the first byte to the client.** Only the *request* side may be
+buffered (bounded, §6 `max_retryable_body_bytes`) so fallback can replay it.
+
+| Path | Streaming behaviour |
+|---|---|
+| `/v1/chat/completions`, `/v1/completions`, `/v1/responses` (`stream:true`) | SSE passthrough chunk-for-chunk, including `usage` chunk (`stream_options`) and `[DONE]`; no re-framing unless a profile rewrite requires it. Engines' reasoning deltas pass through untouched |
+| `/v1/audio/speech` (TTS) | chunked response forwarded as produced (wav/pcm/mp3/opus); `Content-Type` and `Transfer-Encoding` preserved; nothing waits for the full clip. Time-to-first-audio-byte is a tracked metric |
+| `/v1/audio/transcriptions` (STT) | upload streamed/buffered per §6; `stream=true` (SSE transcript events) passed through when the backend supports it, otherwise plain JSON. Backends differ — see "to verify" below |
+| WebSocket (live voice, realtime-style STT/TTS) | transparent bidirectional proxy on a dedicated route, one `InFlightGuard` for the whole session, ping/pong keep-alive, close frames propagated both ways |
+| `/v1/embeddings`, `/v1/rerank` | not streamed (request/response) |
+
+Rules (each has a test in Phase 2 against a mock engine that emits slow chunks):
+1. **No buffering/compression** on streaming responses (no gzip layer, `X-Accel-Buffering: no`, flush per chunk).
+2. **Backpressure:** bounded channel between upstream and client; a slow client slows the upstream read, never grows memory unbounded. Per-connection byte cap.
+3. **Timeouts are per phase, not total:** connect, time-to-first-byte, and **idle-between-chunks** (e.g. 60 s) for streams; the 900 s total timeout applies to non-streaming only. Long thinking streams stay alive.
+4. **Keep-alive:** SSE comment frames (`: keepalive`) sent while a swap/queue wait is in progress so clients and proxies do not time out during the ~20 s a cold swap takes; the response status/headers are sent only when the backend is Hot (queue errors still map to a clean 503 before any byte).
+5. **Disconnect = cancellation:** client drop closes the upstream connection immediately (engines that keep generating after a dropped connection are listed in the engine notes); the `InFlightGuard` is released only when the stream body is dropped, so drain (I2) waits for real completion.
+6. **Failure mid-stream:** fallback/retry only **before the first response byte** (§17.2). After the first byte: SSE gets a terminal `data: {"error": ...}` event then close; audio/WebSocket get a clean close with an error code. Never silently splice two backends' output.
+7. **Priority and streams:** a stream already running keeps its slot; a swap waits for it (drain timeout §3) — streaming never starves or is killed by a background swap.
+8. **Metrics per stream:** TTFB, inter-chunk max gap, bytes, tokens/s (when `usage` is present), cancellation count, fallback-before-first-byte count; shown in the UI Traffic/Dashboard pages.
+9. **Ride aliases and streaming:** `ride` admission (slot) happens before headers; a `SlotsFull` wait emits keep-alives per rule 4.
+
+**To verify in the Phase-2 engine spike (not assumed):**
+- Does whisper.cpp's server stream transcripts (SSE or chunked) or only return full JSON? If not, a router-side option is "segment and stream": split with VAD and emit partial results as SSE — decide only if the engine cannot do it.
+- Does chatterbox stream audio chunks for `/v1/audio/speech` (and in which formats), and what is its time-to-first-audio?
+- Does the fallback service stream in the same format, so a TTS/STT fallback before first byte is transparent to the client?
+- Which engines stop generating when the client disconnects.
+
+---
+
+## 20. Implementation status
+
+Done and tested against mock engines: config validation; `HardwareMonitor` (mock, system+cgroup, NVML feature); `ProcessDriver` (own process group,
+group kill, log forwarding, `ready_json`), `RemoteHttpDriver`, `MockDriver`; scheduler (singleflight transactions, `try_admit` with slot reservation,
+drain, `evict_all` + ordered restore, failure restore, VRAM polling + RAM checks, background gating, crash supervision with auto-restart of residents);
+resolver (active/ride/affinity/pinned/spillover, defaults/profiles, `cpu_fallback`); gateway (streaming JSON proxy, fallback before first byte, buffered
+multipart STT up to a threshold, auth by key/hash, `/v1/models`, `/admin/status`); `/v1/responses` guard; `litellm-import`.
+
+**Not yet:** SSE keep-alive during swaps (§19 rule 4), WebSocket proxy, pure-streaming multipart above the threshold, compat listener, CapyFlash /
+CudaCheckpoint / sleep park strategies, idle TTL + home-model auto-restore, management UI, metrics, config hot-reload, host helper for external containers.
+

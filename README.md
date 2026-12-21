@@ -1,0 +1,21 @@
+# llm-router-rs
+
+A single-binary, OpenAI-compatible **router and GPU model lifecycle manager** written in Rust. It replaces a model launcher (llama-swap style)
+and an API proxy (LiteLLM style) on a small multi-GPU box:
+
+- **VRAM/RAM-aware scheduling** — one heavy model hot at a time, residents (speech, embeddings) protected, real free-VRAM checks, ordered restore.
+- **Dynamic aliases** — `active` / `ride` / `affinity` / `pinned` / `spillover`, per-alias default parameters, fallbacks before the first response byte.
+- **Streaming first** — SSE, chunked audio and WebSocket pass-through without buffering; in-flight work is never killed by a swap.
+- **Crash supervision**, priority lanes (interactive vs background), and process-group cleanup (no orphan GPU processes).
+
+Status: **Phase 2** (core scheduler, resolver, gateway, drivers) is implemented and tested against mock engines. See [ARCHITECTURE.md](ARCHITECTURE.md)
+for the design and what is still missing, and [config.example.toml](config.example.toml) for the configuration shape. Everything in this repository
+is generic; deployment-specific configuration (aliases, hosts, keys) belongs outside version control.
+
+```sh
+cargo test                       # unit + integration tests (no GPU needed)
+cargo run -- --config config.toml
+cargo run --bin litellm-import -- litellm/config.yaml > aliases.toml   # migration helper
+```
+
+License: AGPL-3.0-only.

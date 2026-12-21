@@ -1,0 +1,7 @@
+//! vram-router: see ARCHITECTURE.md.
+pub mod config;
+pub mod drivers;
+pub mod gateway;
+pub mod hardware;
+pub mod resolver;
+pub mod scheduler;
