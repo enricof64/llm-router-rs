@@ -28,6 +28,12 @@ pub struct Server {
     /// Bodies up to this size are buffered so fallback/retry can replay them.
     #[serde(default = "d_retry_body")]
     pub max_retryable_body_bytes: u64,
+    /// SSE comment frame (`: keepalive`) cadence while a streamed request waits for a swap/start/slot (ARCHITECTURE §19 rule 4).
+    #[serde(default = "d_keepalive_ms")]
+    pub keepalive_interval_ms: u64,
+    /// A stream that receives nothing from the upstream for this long is closed with an error event (per-phase, not a total timeout).
+    #[serde(default = "d_stream_idle")]
+    pub stream_idle_timeout_s: u64,
     #[serde(default = "d_log")]
     pub log_level: String,
     #[serde(default = "d_drain")]
@@ -306,6 +312,12 @@ fn d_vram_wait() -> u64 {
 }
 fn d_one() -> u32 {
     1
+}
+fn d_keepalive_ms() -> u64 {
+    10_000
+}
+fn d_stream_idle() -> u64 {
+    120
 }
 fn d_retry_body() -> u64 {
     25 * 1024 * 1024
