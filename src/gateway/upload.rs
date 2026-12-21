@@ -1,0 +1,329 @@
+//! `/v1/audio/transcriptions` request-body strategy (ARCHITECTURE §6, §19).
+//!
+//! * Body known to fit `max_retryable_body_bytes`: the existing buffered path (replayable, so fallback works).
+//! * Larger (Content-Length above the threshold, or a chunked body that grows past it): **pure streaming**. Only the leading
+//!   multipart parts up to and including `model` are read (the client must send `model` before the file, else 400), the
+//!   backend is resolved and acquired, and the body is forwarded as a stream. The `model` value is replaced by the upstream
+//!   id; every other byte passes through untouched. Memory stays bounded to a few chunks (see `peak_buffered_bytes`).
+//!   **No retry or fallback once the upload started**: a stream cannot be replayed. Fallback candidates are only tried while
+//!   acquiring the backend, before the first body byte is sent. Total size is capped by `server.max_upload_bytes`.
+use super::{
+    AppState, Attempt, Prep, alias_label, authorize, err, finish, prepare, priority, req_id, resolve_err, transcriptions_buffered,
+};
+use crate::resolver::RouteCtx;
+use axum::body::{Body, Bytes};
+use axum::extract::{FromRequest, Multipart, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::Response;
+use futures_util::{Stream, StreamExt, stream};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+
+/// Largest preamble (everything before the end of the `model` part) we are willing to hold in memory.
+const MAX_HEAD: usize = 64 * 1024;
+
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+/// Peak number of upload body bytes held in the proxy at once on the streaming path since the last `reset_peak` (test hook).
+pub fn peak_buffered_bytes() -> usize {
+    PEAK.load(Ordering::SeqCst)
+}
+pub fn reset_peak() {
+    CURRENT.store(0, Ordering::SeqCst);
+    PEAK.store(0, Ordering::SeqCst);
+}
+
+type BodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
+
+pub(crate) async fn transcriptions(State(st): State<AppState>, headers: HeaderMap, req: Request) -> Response {
+    let threshold = st.cfg.server.max_retryable_body_bytes;
+    let cl = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if cl.is_some_and(|n| n > st.cfg.server.max_upload_bytes) {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "upload_too_large", "upload exceeds server.max_upload_bytes");
+    }
+    let (parts, body) = req.into_parts();
+    let mut prefix: Vec<Bytes> = Vec::new();
+    let mut rest: Option<BodyStream> = None;
+    let buffered_body = match cl {
+        Some(n) if n <= threshold => Some(body),
+        _ => {
+            // Unknown length (chunked) or known-large. Known-large streams straight away; unknown is read up to the
+            // threshold: if it ends before, it is a small request after all and takes the buffered path.
+            let mut s: BodyStream = Box::pin(body.into_data_stream().map(|r| r.map_err(std::io::Error::other)));
+            let mut total = 0u64;
+            let mut finished = cl.is_none();
+            if cl.is_none() {
+                finished = false;
+                loop {
+                    match s.next().await {
+                        None => {
+                            finished = true;
+                            break;
+                        }
+                        Some(Ok(b)) => {
+                            total += b.len() as u64;
+                            prefix.push(b);
+                            if total > threshold {
+                                break;
+                            }
+                        }
+                        Some(Err(_)) => return err(StatusCode::BAD_REQUEST, "bad_body", "unreadable request body"),
+                    }
+                }
+            }
+            if finished && cl.is_none() {
+                Some(Body::from(prefix.concat()))
+            } else {
+                rest = Some(s);
+                None
+            }
+        }
+    };
+    if let Some(body) = buffered_body {
+        let req = Request::from_parts(parts, body);
+        return match Multipart::from_request(req, &()).await {
+            Ok(mp) => transcriptions_buffered(st, headers, mp).await,
+            Err(e) => err(StatusCode::BAD_REQUEST, "bad_multipart", e),
+        };
+    }
+    let Some(boundary) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).and_then(boundary_of) else {
+        return err(StatusCode::BAD_REQUEST, "bad_multipart", "Content-Type must be multipart/form-data with a boundary");
+    };
+    let ct = headers.get(header::CONTENT_TYPE).cloned().unwrap();
+    let incoming: BodyStream = Box::pin(stream::iter(prefix.into_iter().map(Ok)).chain(rest.unwrap()));
+    stream_upload(st, headers, ct, boundary, cl, incoming).await
+}
+
+fn boundary_of(ct: &str) -> Option<String> {
+    if !ct.trim_start().to_ascii_lowercase().starts_with("multipart/") {
+        return None;
+    }
+    ct.split(';').skip(1).find_map(|p| {
+        let p = p.trim();
+        let (k, v) = p.split_once('=')?;
+        k.trim().eq_ignore_ascii_case("boundary").then(|| v.trim().trim_matches('"').to_string())
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum Locate {
+    NeedMore,
+    /// Byte range of the `model` value inside the head.
+    Found(usize, usize),
+    Bad(&'static str),
+}
+
+fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
+    if from > h.len() {
+        return None;
+    }
+    h[from..].windows(n.len()).position(|w| w == n).map(|p| p + from)
+}
+
+fn part_name(hdrs: &str) -> (Option<String>, bool) {
+    let mut name = None;
+    let mut file = false;
+    for line in hdrs.split("\r\n") {
+        if !line.to_ascii_lowercase().starts_with("content-disposition:") {
+            continue;
+        }
+        for seg in line.split(';').skip(1) {
+            let seg = seg.trim();
+            if let Some(v) = seg.strip_prefix("name=") {
+                name = Some(v.trim_matches('"').to_string());
+            } else if seg.starts_with("filename=") || seg.starts_with("filename*=") {
+                file = true;
+            }
+        }
+    }
+    (name, file)
+}
+
+/// Walk the leading parts of a multipart body. Parts before `model` are allowed if they are plain fields; a file part
+/// before `model` is an error (the file must not be read ahead).
+fn locate_model(head: &[u8], boundary: &str) -> Locate {
+    let delim = format!("--{boundary}");
+    let delim = delim.as_bytes();
+    let nl_delim = [b"\r\n", delim].concat();
+    if head.len() < delim.len() {
+        return Locate::NeedMore;
+    }
+    if !head.starts_with(delim) {
+        return Locate::Bad("multipart body must start with the boundary");
+    }
+    let mut pos = 0;
+    loop {
+        pos += delim.len();
+        if head.len() < pos + 2 {
+            return Locate::NeedMore;
+        }
+        if &head[pos..pos + 2] == b"--" {
+            return Locate::Bad("multipart has no `model` field");
+        }
+        if &head[pos..pos + 2] != b"\r\n" {
+            return Locate::Bad("malformed multipart boundary line");
+        }
+        pos += 2;
+        let Some(he) = find(head, b"\r\n\r\n", pos - 2) else { return Locate::NeedMore };
+        let (name, is_file) = part_name(&String::from_utf8_lossy(&head[pos..he]));
+        let vs = he + 4;
+        if is_file || name.as_deref() == Some("file") {
+            return Locate::Bad("`model` must be sent before the file part when the upload is streamed");
+        }
+        let Some(ve) = find(head, &nl_delim, vs) else { return Locate::NeedMore };
+        if name.as_deref() == Some("model") {
+            return Locate::Found(vs, ve);
+        }
+        pos = ve + 2;
+    }
+}
+
+/// Counts bytes in flight (current chunk until the consumer asks for the next) and enforces the byte cap.
+struct Counted {
+    inner: BodyStream,
+    held: usize,
+    sent: u64,
+    cap: u64,
+    first: Option<Bytes>,
+}
+impl Counted {
+    fn hold(&mut self, n: usize) {
+        self.held = n;
+        let cur = CURRENT.fetch_add(n, Ordering::SeqCst) + n;
+        PEAK.fetch_max(cur, Ordering::SeqCst);
+    }
+}
+impl Stream for Counted {
+    type Item = Result<Bytes, std::io::Error>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let held = std::mem::take(&mut self.held);
+        CURRENT.fetch_sub(held, Ordering::SeqCst);
+        let item = if let Some(h) = self.first.take() { Poll::Ready(Some(Ok(h))) } else { self.inner.as_mut().poll_next(cx) };
+        if let Poll::Ready(Some(Ok(b))) = &item {
+            self.sent += b.len() as u64;
+            if self.sent > self.cap {
+                return Poll::Ready(Some(Err(std::io::Error::other("upload exceeds server.max_upload_bytes"))));
+            }
+            self.hold(b.len());
+        }
+        item
+    }
+}
+impl Drop for Counted {
+    fn drop(&mut self) {
+        CURRENT.fetch_sub(self.held, Ordering::SeqCst);
+    }
+}
+
+async fn stream_upload(
+    st: AppState,
+    headers: HeaderMap,
+    content_type: header::HeaderValue,
+    boundary: String,
+    content_length: Option<u64>,
+    mut incoming: BodyStream,
+) -> Response {
+    let mut head: Vec<u8> = Vec::new();
+    let (vs, ve) = loop {
+        match locate_model(&head, &boundary) {
+            Locate::Found(a, b) => break (a, b),
+            Locate::Bad(m) => return err(StatusCode::BAD_REQUEST, "model_not_first", m),
+            Locate::NeedMore => {}
+        }
+        if head.len() > MAX_HEAD {
+            return err(StatusCode::BAD_REQUEST, "model_not_first", "`model` must be one of the first multipart fields");
+        }
+        match incoming.next().await {
+            Some(Ok(b)) => head.extend_from_slice(&b),
+            _ => return err(StatusCode::BAD_REQUEST, "bad_multipart", "body ended before the `model` field"),
+        }
+    };
+    let Ok(model) = String::from_utf8(head[vs..ve].to_vec()) else {
+        return err(StatusCode::BAD_REQUEST, "bad_multipart", "`model` is not valid UTF-8");
+    };
+    let model = model.trim().to_string();
+    if let Some(r) = authorize(&st.cfg, &headers, &model) {
+        return r;
+    }
+    let prio = priority(&headers);
+    let tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&st.cfg, &model), prio.label());
+    let resolved = match st.resolver.resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
+        Ok(r) => r,
+        Err(e) => return resolve_err(e),
+    };
+    let act = st.sched.begin_request(prio);
+    let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
+    let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
+    let mut chosen: Option<Attempt> = None;
+    for cand in cands {
+        match prepare(&st, &cand, prio, false, req_id(&headers)).await {
+            Ok(a) => {
+                chosen = Some(a);
+                break;
+            }
+            Err(Prep::Fail(r)) => last = r,
+            Err(Prep::Retry) => {}
+        }
+    }
+    let Some(att) = chosen else { return last };
+    let new_len = content_length.map(|n| n - (ve - vs) as u64 + att.upstream_model.len() as u64);
+    let mut new_head = Vec::with_capacity(head.len() + att.upstream_model.len());
+    new_head.extend_from_slice(&head[..vs]);
+    new_head.extend_from_slice(att.upstream_model.as_bytes());
+    new_head.extend_from_slice(&head[ve..]);
+    drop(head);
+    let mut counted =
+        Counted { inner: incoming, held: 0, sent: 0, cap: st.cfg.server.max_upload_bytes, first: Some(Bytes::from(new_head)) };
+    // The head is accounted as soon as it exists, not when first polled.
+    if let Some(h) = &counted.first {
+        let n = h.len();
+        counted.hold(n);
+        counted.held = 0;
+        CURRENT.fetch_sub(n, Ordering::SeqCst);
+    }
+    let mut rb = st
+        .http
+        .post(format!("{}/audio/transcriptions", att.ep.base_url))
+        .header(header::CONTENT_TYPE, content_type)
+        .body(reqwest::Body::wrap_stream(counted));
+    if let Some(n) = new_len {
+        rb = rb.header(header::CONTENT_LENGTH, n);
+    }
+    if let Some((k, val)) = &att.ep.auth_header {
+        rb = rb.header(k, val);
+    }
+    // No fallback past this point: the upload cannot be replayed.
+    match rb.send().await {
+        Ok(up) => finish(up, att, &resolved.alias, act, tr),
+        Err(e) => err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}: {e}", att.backend)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locates_model_after_plain_fields() {
+        let b = "XX";
+        let body = "--XX\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nit\r\n--XX\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nDATA";
+        let Locate::Found(s, e) = locate_model(body.as_bytes(), b) else { panic!() };
+        assert_eq!(&body[s..e], "whisper-1");
+        assert_eq!(locate_model(&body.as_bytes()[..30], b), Locate::NeedMore);
+    }
+
+    #[test]
+    fn file_before_model_is_bad() {
+        let body = "--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nDATA\r\n--XX\r\n";
+        assert!(matches!(locate_model(body.as_bytes(), "XX"), Locate::Bad(_)));
+    }
+
+    #[test]
+    fn boundary_parsing() {
+        assert_eq!(boundary_of("multipart/form-data; boundary=abc").as_deref(), Some("abc"));
+        assert_eq!(boundary_of("multipart/form-data; boundary=\"a b\"").as_deref(), Some("a b"));
+        assert_eq!(boundary_of("application/json"), None);
+    }
+}
