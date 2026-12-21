@@ -557,6 +557,35 @@ impl Scheduler {
         self.reserve.store(max + self.cfg.hardware.safety_margin_mib, Ordering::Relaxed);
     }
 
+    /// Operator action: drain, then stop one backend. Takes the pool lock; refuses remote backends.
+    /// Aborts (backend stays Hot) if in-flight work does not finish within `drain_timeout_s`.
+    pub async fn stop_model(self: &Arc<Self>, name: &str) -> Result<(), SchedError> {
+        let b = self.backends.get(name).ok_or_else(|| SchedError::Unknown(name.into()))?.clone();
+        if b.cfg.tier == Tier::Remote {
+            return Err(SchedError::Unknown(format!("{name} is remote and cannot be stopped")));
+        }
+        let _pool = self.pool.lock().await;
+        if matches!(b.state(), BackendState::Stopped) {
+            return Ok(());
+        }
+        if !b.drain(Duration::from_secs(self.cfg.scheduler.drain_timeout_s)).await {
+            if b.state() == BackendState::Draining {
+                b.set_state(BackendState::Hot);
+            }
+            return Err(SchedError::DrainTimeout(name.into()));
+        }
+        b.bump_epoch();
+        b.set_state(BackendState::Stopping);
+        let _ = b.driver.stop().await;
+        b.set_state(BackendState::Stopped);
+        Ok(())
+    }
+
+    /// Operator action: make a backend Hot (same path as a request, interactive priority).
+    pub async fn start_model(self: &Arc<Self>, name: &str) -> Result<u64, SchedError> {
+        self.ensure_hot(name, Priority::Interactive).await
+    }
+
     /// Crash supervision (ARCHITECTURE §17.1): the exit event is delivered independently of `pool`.
     fn supervise(self: &Arc<Self>, b: Arc<Backend>) {
         let epoch = b.epoch.load(Ordering::SeqCst);

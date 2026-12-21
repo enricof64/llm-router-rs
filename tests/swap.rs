@@ -281,3 +281,15 @@ async fn intentional_stop_is_not_reported_as_a_crash() {
     assert_eq!(state_of(&r, "qwen"), "Stopped");
     assert_eq!(r.count("start:qwen"), 1);
 }
+
+#[tokio::test]
+async fn operator_stop_and_start_model() {
+    let r = rig().await;
+    r.chat("qwen", serde_json::json!({})).await;
+    r.sched.stop_model("qwen").await.unwrap();
+    assert_eq!(state_of(&r, "qwen"), "Stopped");
+    assert_eq!(r.count("stop:qwen"), 1);
+    r.sched.start_model("qwen").await.unwrap();
+    assert_eq!(state_of(&r, "qwen"), "Hot");
+    assert!(r.sched.stop_model("stt-fallback").await.is_err(), "remote backends cannot be stopped");
+}
