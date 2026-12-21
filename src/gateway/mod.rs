@@ -1,8 +1,10 @@
 //! axum OpenAI-compatible gateway (ARCHITECTURE §6, §19). Responses stream without buffering; fallback/retry happens only
-//! before the first response byte. Phase 2 limits: multipart audio is buffered up to `max_retryable_body_bytes`;
-//! WebSocket proxying is Phase 3.
+//! before the first response byte. Multipart audio is buffered up to `max_retryable_body_bytes` (replayable on fallback) and
+//! streamed above it (`upload`, no retry); WebSocket proxying lives in `ws`.
 pub mod guards;
 pub mod stream;
+pub mod upload;
+pub mod ws;
 
 use crate::config::{Config, Priority};
 use crate::drivers::Endpoint;
@@ -50,7 +52,11 @@ pub fn public_router(st: AppState) -> Router {
         .route("/v1/embeddings", post(|s, h, b| json_route(s, h, b, "/embeddings")))
         .route("/v1/rerank", post(|s, h, b| json_route(s, h, b, "/rerank")))
         .route("/v1/audio/speech", post(|s, h, b| json_route(s, h, b, "/audio/speech")))
-        .route("/v1/audio/transcriptions", post(transcriptions))
+        .route(
+            "/v1/audio/transcriptions",
+            post(upload::transcriptions).layer(DefaultBodyLimit::max(st.cfg.server.max_upload_bytes as usize)),
+        )
+        .merge(ws::routes())
         .route("/v1/models", get(models))
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .layer(DefaultBodyLimit::max(limit));
@@ -348,7 +354,7 @@ struct Field {
     data: Bytes,
 }
 
-async fn transcriptions(State(st): State<AppState>, headers: HeaderMap, mut mp: Multipart) -> Response {
+pub(crate) async fn transcriptions_buffered(st: AppState, headers: HeaderMap, mut mp: Multipart) -> Response {
     let mut fields = Vec::new();
     let mut total = 0u64;
     while let Ok(Some(f)) = mp.next_field().await {

@@ -15,7 +15,8 @@ nvml = ["dep:nvml-wrapper"]
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "signal", "sync", "time", "fs", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
-axum = { version = "0.8", features = ["macros", "multipart"] }
+axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
+tokio-tungstenite = "=0.29.0"
 tower-http = { version = "0.6", features = ["trace"] }
 reqwest = { version = "0.12", default-features = false, features = ["stream", "multipart", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

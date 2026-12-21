@@ -34,6 +34,13 @@ pub struct Server {
     /// A stream that receives nothing from the upstream for this long is closed with an error event (per-phase, not a total timeout).
     #[serde(default = "d_stream_idle")]
     pub stream_idle_timeout_s: u64,
+    /// WebSocket sessions (`/v1/realtime`, `/v1/audio/stream`) with no frame in either direction for this long are closed;
+    /// a ping goes out at half of it to keep the connection alive.
+    #[serde(default = "d_ws_idle")]
+    pub ws_idle_timeout_s: u64,
+    /// Hard cap for a pure-streaming multipart upload (above `max_retryable_body_bytes`). Default 2 GiB.
+    #[serde(default = "d_max_upload")]
+    pub max_upload_bytes: u64,
     #[serde(default = "d_log")]
     pub log_level: String,
     #[serde(default = "d_drain")]
@@ -301,6 +308,12 @@ impl Config {
 
 fn d_traffic() -> usize {
     500
+}
+fn d_ws_idle() -> u64 {
+    300
+}
+fn d_max_upload() -> u64 {
+    2 * 1024 * 1024 * 1024
 }
 fn d_log() -> String {
     "info".into()
