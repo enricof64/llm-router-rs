@@ -151,6 +151,7 @@ struct Inner {
     seq: AtomicU64,
     txn_seq: AtomicU64,
     joiners: Mutex<HashMap<String, Vec<String>>>,
+    events: crate::events::Hub,
 }
 
 /// Cheap-to-clone handle (an `Arc`), shared by the scheduler, the gateway and the admin API.
@@ -186,6 +187,7 @@ impl Metrics {
             seq: AtomicU64::new(0),
             txn_seq: AtomicU64::new(0),
             joiners: Mutex::new(HashMap::new()),
+            events: crate::events::Hub::new(),
         }))
     }
 
@@ -207,18 +209,25 @@ impl Metrics {
     pub fn fallback(&self, from: &str, to: &str) {
         self.0.fallbacks.get(&[from, to]).inc(1);
     }
+    /// Operations event ring and maintenance flag (per router instance).
+    pub fn events(&self) -> &crate::events::Hub {
+        &self.0.events
+    }
     pub fn crash(&self, backend: &str) {
         self.0.crashes.get(&[backend]).inc(1);
     }
     pub fn restart(&self, backend: &str) {
         self.0.restarts.get(&[backend]).inc(1);
+        self.0.events.restart(backend);
     }
     pub fn swap_done(&self, from: &str, to: &str, secs: f64) {
         self.0.swaps.get(&[from, to]).inc(1);
         self.0.swap_duration.get(&[from, to]).observe(secs);
+        self.0.events.swap_done(from, to, secs);
     }
-    pub fn swap_failed(&self, reason: &str) {
+    pub fn swap_failed(&self, model: &str, reason: &str) {
         self.0.swap_failures.get(&[reason]).inc(1);
+        self.0.events.swap_failed(model, reason);
     }
 
     /// Counts a request as waiting in its lane until the guard drops.

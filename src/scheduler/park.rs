@@ -72,6 +72,7 @@ impl Scheduler {
                 // A configured strategy that cannot be used deserves a warning; the global default only a note.
                 if v.cfg().park.is_some() {
                     tracing::warn!(model = %v.name, park = ?requested, "park falls back to stop: {why}");
+                    self.metrics.events().park_fallback(&v.name, why);
                 } else {
                     tracing::debug!(model = %v.name, park = ?requested, "default park falls back to stop: {why}");
                 }
@@ -115,6 +116,7 @@ impl Scheduler {
                     Some(BackendState::Sleeping)
                 } else {
                     tracing::warn!(model = %v.name, "park = sleep but the engine is not asleep, stopping instead");
+                    self.metrics.events().park_fallback(&v.name, "park = sleep but the engine is not asleep");
                     None
                 }
             }
@@ -130,6 +132,7 @@ impl Scheduler {
             Ok(()) => Some(to),
             Err(e) => {
                 tracing::warn!(model = %v.name, "park to {to:?} failed, stopping instead: {e}");
+                self.metrics.events().park_fallback(&v.name, &format!("park to {to:?} failed: {e}"));
                 None
             }
         }

@@ -347,3 +347,9 @@ target = "embedder"
 [aliases.local-rerank]
 strategy = "pinned"
 target = "reranker"
+
+# Management UI phase 4 (nothing to configure): the admin listener also serves the structured editors
+# (PUT/DELETE /admin/api/config/aliases/{name}, /admin/api/config/models/{name}), /admin/api/keys, /admin/api/events,
+# /admin/api/audit and /admin/api/maintenance. Edits keep the comments of this file. API keys created there are stored as
+# `key_sha256` entries under [[server.api_keys]]; the audit log is written next to this file as `<file>.audit.jsonl`.
+# Set `server.admin_token_env` so that all of this requires a bearer token.

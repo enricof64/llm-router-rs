@@ -31,6 +31,35 @@ impl ConfigDiff {
     pub fn is_empty(&self) -> bool {
         *self == ConfigDiff::default()
     }
+
+    /// One-line human summary (names and field names only, never values): used by the audit log and the event ring.
+    pub fn summary(&self) -> String {
+        fn list(tag: &str, plus: &[String], minus: &[String], changed: Vec<String>, out: &mut Vec<String>) {
+            let mut parts: Vec<String> = Vec::new();
+            if !plus.is_empty() {
+                parts.push(format!("+{}", plus.join(",")));
+            }
+            if !minus.is_empty() {
+                parts.push(format!("-{}", minus.join(",")));
+            }
+            if !changed.is_empty() {
+                parts.push(format!("~{}", changed.join(",")));
+            }
+            if !parts.is_empty() {
+                out.push(format!("{tag} {}", parts.join(" ")));
+            }
+        }
+        let mut out = Vec::new();
+        let mc = self.models_changed.iter().map(|m| format!("{}({})", m.name, m.fields.join("/"))).collect();
+        list("models", &self.models_added, &self.models_removed, mc, &mut out);
+        list("aliases", &self.aliases_added, &self.aliases_removed, self.aliases_changed.clone(), &mut out);
+        for (tag, v) in [("scheduler", &self.scheduler_changed), ("server", &self.server_changed), ("hardware", &self.hardware_changed)] {
+            if !v.is_empty() {
+                out.push(format!("{tag} ~{}", v.join(",")));
+            }
+        }
+        if out.is_empty() { "no changes".into() } else { out.join("; ") }
+    }
 }
 
 /// Fields that define how a backend process is launched or what it holds while running. Changing one of them never
