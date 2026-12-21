@@ -7,9 +7,8 @@
 //!   id; every other byte passes through untouched. Memory stays bounded to a few chunks (see `peak_buffered_bytes`).
 //!   **No retry or fallback once the upload started**: a stream cannot be replayed. Fallback candidates are only tried while
 //!   acquiring the backend, before the first body byte is sent. Total size is capped by `server.max_upload_bytes`.
-use super::{
-    AppState, Attempt, Prep, alias_label, authorize, err, finish, prepare, priority, req_id, resolve_err, transcriptions_buffered,
-};
+use super::audio::{self, edit, first_byte, normalize};
+use super::{AppState, Attempt, Prep, alias_label, authorize, err, prepare, priority, req_id, resolve_err, transcriptions_buffered};
 use crate::resolver::RouteCtx;
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Multipart, Request, State};
@@ -181,6 +180,85 @@ fn locate_model(head: &[u8], boundary: &str) -> Locate {
     }
 }
 
+/// A plain (non-file) multipart field found in the head: its name and the byte range of its value.
+struct PartLoc {
+    name: String,
+    vs: usize,
+    ve: usize,
+}
+
+enum Walk {
+    NeedMore,
+    Bad(&'static str),
+    /// Every plain field before the first file part, and where that file part's boundary line starts.
+    Done(Vec<PartLoc>, usize),
+}
+
+/// Like `locate_model`, but collects every plain field up to the first file part (needed to edit fields other than `model`).
+fn walk_parts(head: &[u8], boundary: &str) -> Walk {
+    let delim = format!("--{boundary}");
+    let delim = delim.as_bytes();
+    let nl_delim = [b"\r\n", delim].concat();
+    if head.len() < delim.len() {
+        return Walk::NeedMore;
+    }
+    if !head.starts_with(delim) {
+        return Walk::Bad("multipart body must start with the boundary");
+    }
+    let (mut pos, mut parts) = (0usize, Vec::new());
+    loop {
+        let at = pos;
+        pos += delim.len();
+        if head.len() < pos + 2 {
+            return Walk::NeedMore;
+        }
+        if &head[pos..pos + 2] == b"--" {
+            return Walk::Bad("multipart has no file part");
+        }
+        if &head[pos..pos + 2] != b"\r\n" {
+            return Walk::Bad("malformed multipart boundary line");
+        }
+        pos += 2;
+        let Some(he) = find(head, b"\r\n\r\n", pos - 2) else { return Walk::NeedMore };
+        let (name, is_file) = part_name(&String::from_utf8_lossy(&head[pos..he]));
+        if is_file || name.as_deref() == Some("file") {
+            return Walk::Done(parts, at);
+        }
+        let vs = he + 4;
+        let Some(ve) = find(head, &nl_delim, vs) else { return Walk::NeedMore };
+        parts.push(PartLoc { name: name.unwrap_or_default(), vs, ve });
+        pos = ve + 2;
+    }
+}
+
+/// New head with the model value replaced, alias overrides/appends applied to the plain fields and missing forced fields
+/// inserted right before the file part.
+fn rebuild_head(head: &[u8], parts: &[PartLoc], file_at: usize, boundary: &str, upstream: &str, r: &crate::resolver::Resolved) -> Vec<u8> {
+    let mut out = Vec::with_capacity(head.len() + 128);
+    let mut cursor = 0usize;
+    for p in parts {
+        out.extend_from_slice(&head[cursor..p.vs]);
+        let cur = String::from_utf8_lossy(&head[p.vs..p.ve]).into_owned();
+        if p.name == "model" {
+            out.extend_from_slice(upstream.as_bytes());
+        } else {
+            out.extend_from_slice(edit::field_value(&p.name, Some(&cur), &r.overrides, &r.appends).unwrap_or(cur).as_bytes());
+        }
+        cursor = p.ve;
+    }
+    out.extend_from_slice(&head[cursor..file_at]);
+    for name in edit::touched_names(&r.overrides, &r.appends) {
+        if parts.iter().any(|p| p.name == name) {
+            continue;
+        }
+        if let Some(v) = edit::field_value(name, None, &r.overrides, &r.appends) {
+            out.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{v}\r\n").as_bytes());
+        }
+    }
+    out.extend_from_slice(&head[file_at..]);
+    out
+}
+
 /// Counts bytes in flight (current chunk until the consumer asks for the next) and enforces the byte cap.
 struct Counted {
     inner: BodyStream,
@@ -255,6 +333,28 @@ async fn stream_upload(
         Ok(r) => r,
         Err(e) => return resolve_err(e),
     };
+    // Field edits need the whole plain-field preamble (up to the first file part), not only `model`.
+    let edits = !resolved.overrides.is_empty() || !resolved.appends.is_empty();
+    let mut walked: Option<(Vec<PartLoc>, usize)> = None;
+    if edits {
+        loop {
+            match walk_parts(&head, &boundary) {
+                Walk::Done(p, at) => {
+                    walked = Some((p, at));
+                    break;
+                }
+                Walk::Bad(m) => return err(StatusCode::BAD_REQUEST, "bad_multipart", m),
+                Walk::NeedMore => {}
+            }
+            if head.len() > MAX_HEAD {
+                return err(StatusCode::BAD_REQUEST, "model_not_first", "form fields must precede the file when the upload is streamed");
+            }
+            match incoming.next().await {
+                Some(Ok(b)) => head.extend_from_slice(&b),
+                _ => return err(StatusCode::BAD_REQUEST, "bad_multipart", "body ended before the file part"),
+            }
+        }
+    }
     let act = st.sched.begin_request(prio);
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
@@ -270,11 +370,17 @@ async fn stream_upload(
         }
     }
     let Some(att) = chosen else { return last };
-    let new_len = content_length.map(|n| n - (ve - vs) as u64 + att.upstream_model.len() as u64);
-    let mut new_head = Vec::with_capacity(head.len() + att.upstream_model.len());
-    new_head.extend_from_slice(&head[..vs]);
-    new_head.extend_from_slice(att.upstream_model.as_bytes());
-    new_head.extend_from_slice(&head[ve..]);
+    let new_head = match &walked {
+        Some((parts, at)) => rebuild_head(&head, parts, *at, &boundary, &att.upstream_model, &resolved),
+        None => {
+            let mut h = Vec::with_capacity(head.len() + att.upstream_model.len());
+            h.extend_from_slice(&head[..vs]);
+            h.extend_from_slice(att.upstream_model.as_bytes());
+            h.extend_from_slice(&head[ve..]);
+            h
+        }
+    };
+    let new_len = content_length.map(|n| n - head.len() as u64 + new_head.len() as u64);
     drop(head);
     let mut counted = Counted { inner: incoming, held: 0, sent: 0, cap: cfg.server.max_upload_bytes, first: Some(Bytes::from(new_head)) };
     // The head is accounted as soon as it exists, not when first polled.
@@ -295,10 +401,24 @@ async fn stream_upload(
     if let Some((k, val)) = &att.ep.auth_header {
         rb = rb.header(k, val);
     }
-    // No fallback past this point: the upload cannot be replayed.
-    match rb.send().await {
-        Ok(up) => finish(up, att, &resolved.alias, act, tr),
-        Err(e) => err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}: {e}", att.backend)),
+    // No fallback past this point: the upload cannot be replayed. The duration-aware timeout still applies.
+    let mcfg = st.sched.backend(&att.backend).map(|b| b.cfg());
+    let secs = content_length.map(normalize::estimate_secs_from_len).unwrap_or(0.0);
+    let budget = mcfg.as_ref().and_then(|m| first_byte::budget_for(m, false, secs));
+    match first_byte::send(rb, budget).await {
+        Ok(up) => match mcfg {
+            Some(m) => {
+                let backend = att.backend.clone();
+                let mut tr = tr;
+                tr.set_alias(&resolved.alias);
+                audio::finish_up(audio::won(&st, &resolved, &backend, &m, up, att), &resolved.alias, act, tr)
+            }
+            None => err(StatusCode::BAD_GATEWAY, "upstream_error", "backend vanished"),
+        },
+        Err(first_byte::FirstByteError::Timeout(d)) => {
+            err(StatusCode::GATEWAY_TIMEOUT, "first_byte_timeout", format!("{} sent nothing within {} ms", att.backend, d.as_millis()))
+        }
+        Err(first_byte::FirstByteError::Net(e)) => err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}: {e}", att.backend)),
     }
 }
 

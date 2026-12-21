@@ -13,6 +13,7 @@ use tokio::sync::{Notify, watch};
 mod housekeeping;
 mod park;
 pub mod reload;
+mod warmup;
 
 pub use crate::config::Priority;
 
@@ -738,6 +739,7 @@ impl Scheduler {
                 if b.cfg().tier != Tier::Remote {
                     self.supervise(b.clone());
                 }
+                self.fire_warmup(b);
                 Ok(())
             }
             other => {

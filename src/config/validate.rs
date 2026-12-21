@@ -103,6 +103,7 @@ impl Config {
                 e.push(format!("scheduler: unknown model {n} in restore_order/home_model"));
             }
         }
+        self.validate_voice(&mut e);
         e
     }
 
@@ -191,7 +192,10 @@ upstream_model="m"
     fn detects_problems() {
         let mut cfg = Config::parse(include_str!("../../config.example.toml")).unwrap();
         cfg.models.get_mut("mistral-5-nano").unwrap().depends_on.push("whisper-cpp".into());
-        cfg.aliases.insert("bad".into(), Alias::Pinned { target: "nope".into(), fallbacks: vec![], defaults: Default::default() });
+        cfg.aliases.insert(
+            "bad".into(),
+            Alias::Pinned { target: "nope".into(), fallbacks: vec![], defaults: Default::default(), io: Default::default() },
+        );
         let errs = cfg.validate();
         assert!(errs.iter().any(|e| e.contains("cannot depend on resident")));
         assert!(errs.iter().any(|e| e.contains("unknown target nope")));
