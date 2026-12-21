@@ -434,10 +434,6 @@ impl Scheduler {
         Err(SchedError::Unstable(name.into()))
     }
 
-    fn interactive_busy(&self) -> bool {
-        self.interactive_active.load(Ordering::SeqCst) > 0 || self.interactive_pending.load(Ordering::SeqCst) > 0
-    }
-
     async fn wait_no_interactive(&self) -> Result<(), SchedError> {
         let deadline = Instant::now() + Duration::from_secs(self.cfg.scheduler.background_max_wait_s);
         while self.interactive_active.load(Ordering::SeqCst) > 0 || self.interactive_pending.load(Ordering::SeqCst) > 0 {
