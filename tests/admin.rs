@@ -163,7 +163,7 @@ async fn ui_is_self_contained() {
     assert!(r.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
     let html = r.text().await.unwrap();
     for marker in
-        ["Dashboard", "Models", "Test route", "/admin/api/status", "/admin/api/route-test", "prefers-color-scheme", "sessionStorage"]
+        ["Overview", "Models", "Test route", "/admin/api/status", "/admin/api/route-test", "prefers-color-scheme", "sessionStorage"]
     {
         assert!(html.contains(marker), "missing {marker}");
     }
