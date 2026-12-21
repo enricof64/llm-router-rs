@@ -31,7 +31,11 @@ async fn main() -> anyhow::Result<()> {
     };
     tracing::info!(listen = %cfg.server.listen, admin = %cfg.server.admin_listen, "vram-router up");
     let boot = sched.clone();
-    tokio::spawn(async move { boot.boot().await });
+    // Housekeeping (idle TTL, home restore) only starts once boot has brought the residents up.
+    tokio::spawn(async move {
+        boot.boot().await;
+        boot.start_housekeeping();
+    });
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let shutdown = |mut rx: tokio::sync::watch::Receiver<bool>| async move {

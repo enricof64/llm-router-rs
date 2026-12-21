@@ -40,6 +40,7 @@ swap_ready_timeout_s = 300
 drain_timeout_s = 120                    # max wait for in-flight streams before aborting a swap
 background_max_wait_s = 600
 idle_window_s = 5
+housekeeping_ms = 1000                   # period of the built-in watchdog: idle TTL parking + home-model restore
 default_park = "unload"                  # "unload" | "sleep" | "checkpoint" | "stop"
 home_model = "qwen4-35b"                 # restored when the pool is empty (built-in watchdog)
 restore_order = ["embedder", "reranker", "whisper-cpp", "chatterbox", "qwen4-35b"]
@@ -165,7 +166,7 @@ min_free_mib = { gpu0 = 9000, gpu1 = 9000 }   # router-side check against real N
 host_ram_mib = 20000
 park = "unload"                          # capy-flash POST /unload + /load, process and port stay
 ready_timeout_s = 240
-ttl_idle_s = 0                           # 0 = never park on idle
+ttl_idle_s = 0                           # 0 = never park on idle; idle parking stops the model (park strategy `stop` only for now); the home model is exempt
 
 [models.qwen3-8-27b]
 tier = "gpu_exclusive"

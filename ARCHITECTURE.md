@@ -271,7 +271,8 @@ returned). `/v1/responses` must support SSE streaming as well as non-streaming.
 
 Optional `ttl_idle_s` per `gpu_exclusive` model: after N idle seconds, park
 (per `park`) to free VRAM, so a later whisper/TTS burst has headroom. `0` =
-never.
+never. Idle = no admission and no completed request for `ttl_idle_s`; the housekeeping task (`scheduler.housekeeping_ms`, default 1000) checks it.
+The home model is never parked by TTL. Only `stop` is implemented so far.
 
 ---
 
@@ -466,8 +467,10 @@ group kill, log forwarding, `ready_json`), `RemoteHttpDriver`, `MockDriver`; sch
 drain, `evict_all` + ordered restore, failure restore, VRAM polling + RAM checks, background gating, crash supervision with auto-restart of residents);
 resolver (active/ride/affinity/pinned/spillover, defaults/profiles, `cpu_fallback`); gateway (streaming JSON proxy, fallback before first byte, buffered
 multipart STT up to a threshold, auth by key/hash, `/v1/models`, `/admin/status`); `/v1/responses` guard; `litellm-import`; **management UI v1** (dashboard, model start/stop with confirm, resolver test-route dry run via `Scheduler::plan_preview`, optional admin bearer token). Phase 4 UI (config editor, keys, traffic, ops) is not started.; compat listener
-(`src/compat`: `/running`, `/health`, `/api/models/unload/{m}`, `/unload`, streaming `/upstream/{m}/*` that never starts a model; `compat_auth` none|bearer).
+(`src/compat`: `/running`, `/health`, `/api/models/unload/{m}`, `/unload`, streaming `/upstream/{m}/*` that never starts a model; `compat_auth` none|bearer).; built-in watchdog (`scheduler/housekeeping.rs`): idle TTL parking of `gpu_exclusive` models (park by `stop` only; never with in-flight work,
+pending waiters or a running transaction; the home model is exempt) and home-model auto-restore (evicted residents in `restore_order` first, then `home_model` as a
+background transaction that yields to interactive traffic, exponential backoff `restart_backoff_ms * 2^n` capped at 5 min after a failed start; `shutdown()` stops it).
 
 **Not yet:** SSE keep-alive during swaps (§19 rule 4), WebSocket proxy, pure-streaming multipart above the threshold, CapyFlash /
-CudaCheckpoint / sleep park strategies, idle TTL + home-model auto-restore, metrics, config hot-reload, host helper for external containers.
+CudaCheckpoint / sleep park strategies, metrics, config hot-reload, host helper for external containers.
 
