@@ -1,7 +1,8 @@
 //! axum OpenAI-compatible gateway (ARCHITECTURE §6, §19). Responses stream without buffering; fallback/retry happens only
 //! before the first response byte. Phase 2 limits: multipart audio is buffered up to `max_retryable_body_bytes`;
-//! SSE keep-alive during swaps and WebSocket proxying are Phase 3.
+//! WebSocket proxying is Phase 3.
 pub mod guards;
+pub mod stream;
 
 use crate::config::{Config, Priority};
 use crate::drivers::Endpoint;
@@ -204,11 +205,31 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
     let prio = priority(&headers);
     let est = estimate_tokens(&v);
     let act = st.sched.begin_request(prio);
+    if stream::wants_stream(path, &v) {
+        return stream::route(st, headers, v, path, model, prio, est, act).await;
+    }
+    match dispatch(&st, &headers, &v, path, &model, prio, est).await {
+        Ok((up, att, alias)) => finish(up, att, &alias, act),
+        Err(r) => r,
+    }
+}
+
+/// Resolve, make a candidate Hot and send the request; fallback only before any response byte. Returns the upstream response
+/// (status line received) with its admission guard, or the error response to give the client.
+async fn dispatch(
+    st: &AppState,
+    headers: &HeaderMap,
+    v: &Value,
+    path: &'static str,
+    model: &str,
+    prio: Priority,
+    est: u64,
+) -> Result<(reqwest::Response, Attempt, String), Response> {
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     for _round in 0..3 {
-        let resolved = match st.resolver.resolve(&model, &RouteCtx { est_tokens: est }, &*st.sched) {
+        let resolved = match st.resolver.resolve(model, &RouteCtx { est_tokens: est }, &*st.sched) {
             Ok(r) => r,
-            Err(e) => return resolve_err(e),
+            Err(e) => return Err(resolve_err(e)),
         };
         let mut body = v.clone();
         if path == "/responses" {
@@ -219,7 +240,7 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
         let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
         let n = cands.len();
         for (i, cand) in cands.into_iter().enumerate() {
-            let att = match prepare(&st, &cand, prio, resolved.ride).await {
+            let att = match prepare(st, &cand, prio, resolved.ride).await {
                 Ok(a) => a,
                 Err(Prep::Retry) => {
                     retry = true;
@@ -243,7 +264,7 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
                 Ok(up) if up.status().is_server_error() && i + 1 < n => {
                     last = err(StatusCode::BAD_GATEWAY, "upstream_error", format!("{cand} returned {}", up.status()));
                 }
-                Ok(up) => return finish(up, att, &resolved.alias, act),
+                Ok(up) => return Ok((up, att, resolved.alias.clone())),
                 Err(e) => last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {e}")),
             }
         }
@@ -251,7 +272,7 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
             break;
         }
     }
-    last
+    Err(last)
 }
 
 struct Field {

@@ -7,7 +7,8 @@ use vram_router::config::Priority;
 #[tokio::test]
 async fn swap_waits_for_inflight_sse_then_stops_old_model() {
     let r = rig().await;
-    // qwen hot with a streaming request in flight (7 chunks * 100 ms)
+    // qwen hot (a cold stream would begin with keep-alive comments, see tests/sse.rs), then a streaming request in flight (7 chunks * 100 ms)
+    assert_eq!(r.chat("qwen", serde_json::json!({})).await.status(), 200);
     let resp = r.chat("qwen", serde_json::json!({"stream": true})).await;
     assert_eq!(resp.status(), 200);
     let mut stream = resp.bytes_stream();

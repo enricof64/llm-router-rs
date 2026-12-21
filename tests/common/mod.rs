@@ -18,6 +18,10 @@ pub struct Mock {
     pub sse_chunks: usize,
     pub chunk_delay: Duration,
     pub fail_500: Arc<std::sync::atomic::AtomicBool>,
+    /// SSE: stop producing (without closing) once this many data chunks were sent. `usize::MAX` = never.
+    pub stall_after: Arc<AtomicUsize>,
+    /// SSE: abort the connection with an error once this many data chunks were sent. `usize::MAX` = never.
+    pub abort_after: Arc<AtomicUsize>,
 }
 
 /// Mock upstream engine on a random port. Returns its `/v1` base URL.
@@ -30,11 +34,19 @@ pub async fn upstream(m: Mock) -> String {
         }
         if v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false) {
             let (n, d, name) = (m.sse_chunks, m.chunk_delay, m.name.clone());
+            let (stall, abort) = (m.stall_after.clone(), m.abort_after.clone());
             let s = futures_util::stream::unfold(0usize, move |i| {
                 let name = name.clone();
+                let (stall, abort) = (stall.clone(), abort.clone());
                 async move {
                     if i > n {
                         return None;
+                    }
+                    if i >= stall.load(Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    if i >= abort.load(Ordering::SeqCst) {
+                        return Some((Err(std::io::Error::other("mock abort")), usize::MAX));
                     }
                     tokio::time::sleep(d).await;
                     let line =
@@ -193,6 +205,11 @@ pub async fn rig_with(toml: &str) -> Rig {
 
 /// `chunks` x `delay_ms` controls how long a mock SSE stream stays in flight.
 pub async fn rig_full(toml: &str, chunks: usize, delay_ms: u64) -> Rig {
+    rig_delays(toml, chunks, delay_ms, &[]).await
+}
+
+/// Like `rig_full`, with a per-model start delay in milliseconds (a slow cold start / swap).
+pub async fn rig_delays(toml: &str, chunks: usize, delay_ms: u64, start_delays: &[(&str, u64)]) -> Rig {
     let cfg = Arc::new(Config::parse(toml).unwrap());
     let errs = cfg.validate();
     assert!(errs.is_empty(), "{errs:?}");
@@ -207,9 +224,15 @@ pub async fn rig_full(toml: &str, chunks: usize, delay_ms: u64) -> Rig {
             sse_chunks: chunks,
             chunk_delay: Duration::from_millis(delay_ms),
             fail_500: Default::default(),
+            stall_after: Arc::new(AtomicUsize::new(usize::MAX)),
+            abort_after: Arc::new(AtomicUsize::new(usize::MAX)),
         };
         let base = upstream(m.clone()).await;
-        let d = Arc::new(MockDriver::new(n, &base, log.clone()));
+        let mut d = MockDriver::new(n, &base, log.clone());
+        if let Some((_, ms)) = start_delays.iter().find(|(k, _)| k == n) {
+            d = d.with_start_delay(Duration::from_millis(*ms));
+        }
+        let d = Arc::new(d);
         dyn_drivers.insert(n.clone(), d.clone());
         drivers.insert(n.clone(), d);
         mocks.insert(n.clone(), m);
@@ -259,4 +282,12 @@ pub async fn serve_admin(rig: &Rig, token: Option<&str>) -> String {
     let url = format!("http://{}", l.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     url
+}
+
+/// `CFG` with short SSE timings for stream tests.
+pub fn sse_cfg(keepalive_ms: u64, idle_s: u64) -> String {
+    CFG.replace(
+        "max_retryable_body_bytes = 1048576",
+        &format!("max_retryable_body_bytes = 1048576\nkeepalive_interval_ms = {keepalive_ms}\nstream_idle_timeout_s = {idle_s}"),
+    )
 }
