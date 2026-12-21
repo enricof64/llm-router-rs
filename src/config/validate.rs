@@ -44,6 +44,19 @@ impl Config {
             if m.evict_all && !m.allow_evict_resident {
                 e.push(format!("model {n}: evict_all requires allow_evict_resident"));
             }
+            let park = m.park.unwrap_or(self.scheduler.default_park);
+            if park == Park::Checkpoint && (m.park.is_some() || m.park_verified) {
+                if m.driver != DriverKind::CudaCheckpoint {
+                    e.push(format!("model {n}: park = \"checkpoint\" needs driver = \"cuda_checkpoint\""));
+                } else if crate::drivers::cuda_checkpoint::resolve_bin(m.checkpoint_bin.as_deref().unwrap_or("cuda-checkpoint")).is_none() {
+                    e.push(format!(
+                        "model {n}: park = \"checkpoint\" but the checkpoint binary is missing (capabilities.checkpoint = false)"
+                    ));
+                }
+            }
+            if m.park == Some(Park::Sleep) && m.sleeping_json.is_none() {
+                e.push(format!("model {n}: park = \"sleep\" needs sleeping_json (how the engine health reports it is asleep)"));
+            }
             if let Some(f) = &m.cpu_fallback {
                 if !self.models.contains_key(f) {
                     e.push(format!("model {n}: cpu_fallback {f} unknown"));
@@ -93,6 +106,26 @@ impl Config {
         e
     }
 
+    /// Non-fatal findings (logged at load, never block startup).
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        for (n, m) in &self.models {
+            if m.driver == DriverKind::CapyFlash && !m.args.iter().any(|a| a.contains("unload-endpoints")) {
+                w.push(format!("model {n}: driver capy_flash but no arg contains `unload-endpoints`: POST /unload and /load are off by default, park will fall back to stop"));
+            }
+            let park = m.park.unwrap_or(self.scheduler.default_park);
+            if m.park_verified && park != Park::Stop && m.host_ram_mib == 0 {
+                w.push(format!(
+                    "model {n}: park_verified with park = {park:?} but host_ram_mib = 0: the RAM guard (I6) cannot size the retained memory"
+                ));
+            }
+            if m.park.is_some_and(|p| p != Park::Stop) && !m.park_verified {
+                w.push(format!("model {n}: park = {:?} is ignored (stop is used) until park_verified = true", m.park.unwrap()));
+            }
+        }
+        w
+    }
+
     fn alias_depth(&self, name: &str, d: usize) -> usize {
         if d > 3 {
             return d;
@@ -115,6 +148,44 @@ mod tests {
         let cfg = Config::parse(include_str!("../../config.example.toml")).unwrap();
         let errs = cfg.validate();
         assert!(errs.is_empty(), "{errs:#?}");
+    }
+    fn base(extra: &str) -> Config {
+        Config::parse(&format!(
+            r#"
+[server]
+listen="x"
+admin_listen="y"
+[hardware]
+backend="mock"
+[models.m]
+tier="gpu_exclusive"
+driver="cuda_checkpoint"
+command="x"
+port=1
+upstream_model="m"
+{extra}
+"#
+        ))
+        .unwrap()
+    }
+    #[test]
+    fn checkpoint_park_needs_binary_and_driver() {
+        let e = base("park=\"checkpoint\"\ncheckpoint_bin=\"/nonexistent/cuda-checkpoint\"").validate();
+        assert!(e.iter().any(|x| x.contains("binary is missing")), "{e:?}");
+        assert!(base("park=\"checkpoint\"\ncheckpoint_bin=\"/bin/sh\"").validate().is_empty());
+        let mut c = base("park=\"checkpoint\"\ncheckpoint_bin=\"/bin/sh\"");
+        c.models.get_mut("m").unwrap().driver = DriverKind::Process;
+        assert!(c.validate().iter().any(|x| x.contains("needs driver")));
+    }
+    #[test]
+    fn sleep_park_needs_sleeping_json_and_capy_warns_without_flag() {
+        assert!(base("park=\"sleep\"").validate().iter().any(|x| x.contains("sleeping_json")));
+        assert!(base("park=\"sleep\"\nsleeping_json={state=\"sleeping\"}").validate().is_empty());
+        let mut c = base("");
+        c.models.get_mut("m").unwrap().driver = DriverKind::CapyFlash;
+        assert!(c.warnings().iter().any(|x| x.contains("unload-endpoints")));
+        c.models.get_mut("m").unwrap().args = vec!["--unload-endpoints".into()];
+        assert!(c.warnings().is_empty());
     }
     #[test]
     fn detects_problems() {

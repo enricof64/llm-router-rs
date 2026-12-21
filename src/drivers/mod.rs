@@ -1,4 +1,5 @@
-//! RuntimeDriver trait + drivers. Phase 2 supports start/stop only; unload/checkpoint/sleep are gated (ARCHITECTURE §17.3).
+//! RuntimeDriver trait + drivers. Park strategies beyond `stop` (unload / checkpoint / engine sleep) are per model
+//! opt-in, gated by `park_verified` (ARCHITECTURE §17.3).
 use crate::config::{Config, DriverKind, Tier};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -10,6 +11,8 @@ pub enum Health {
     Ready,
     Loading,
     Unloaded,
+    /// The engine put itself to sleep (VRAM freed, host RAM kept); the next request wakes it.
+    Sleeping,
     Down(String),
 }
 
@@ -17,6 +20,8 @@ pub enum Health {
 pub struct DriverCaps {
     pub unload: bool,
     pub checkpoint: bool,
+    /// Engine-managed sleep is observable through `health()` (`sleeping_json`).
+    pub sleep: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -69,9 +74,9 @@ pub trait RuntimeDriver: Send + Sync {
     }
 }
 
-pub mod capy_flash; // Phase 3
+pub mod capy_flash;
 pub mod container;
-pub mod cuda_checkpoint; // Phase 3
+pub mod cuda_checkpoint;
 pub mod mock;
 pub mod process;
 pub mod remote;
@@ -84,7 +89,8 @@ pub fn build(cfg: &Config, reserve: Arc<AtomicU64>) -> HashMap<String, Arc<dyn R
             let d: Arc<dyn RuntimeDriver> = match (m.tier, m.driver) {
                 (Tier::Remote, _) | (_, DriverKind::RemoteHttp) => Arc::new(remote::RemoteHttpDriver::new(n, m)),
                 (_, DriverKind::Container) => Arc::new(container::ContainerDriver::from_config(cfg, n, m)),
-                // CapyFlash/CudaCheckpoint drivers wrap ProcessDriver in Phase 3; until then they behave as plain processes.
+                (_, DriverKind::CapyFlash) => Arc::new(capy_flash::CapyFlashDriver::new(n, m, reserve.clone())),
+                (_, DriverKind::CudaCheckpoint) => Arc::new(cuda_checkpoint::CudaCheckpointDriver::new(n, m, reserve.clone())),
                 _ => Arc::new(process::ProcessDriver::new(n, m, reserve.clone())),
             };
             (n.clone(), d)

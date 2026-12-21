@@ -186,8 +186,12 @@ profiles = { nothink = { cache_prompt = false, chat_template_kwargs = { enable_t
 min_free_mib = { gpu0 = 9000, gpu1 = 9000 }   # router-side check against real NVML free
 host_ram_mib = 20000
 park = "unload"                          # capy-flash POST /unload + /load, process and port stay
+park_verified = false                    # park is ignored (stop is used) until you set this to true after a measured spike
+park_timeout_s = 30                      # every unload/load/checkpoint call; also how long a busy engine (HTTP 409) is retried
+ready_json = { state = "ready" }         # field names: take them from your engine's /health body
+unloaded_json = { state = "unloaded" }   # lets health tell Unloaded from Down/Loading
 ready_timeout_s = 240
-ttl_idle_s = 0                           # 0 = never park on idle; idle parking stops the model (park strategy `stop` only for now); the home model is exempt
+ttl_idle_s = 0                           # 0 = never park on idle; idle parking uses `park` like a swap does; the home model is exempt
 
 [models.qwen3-8-27b]
 tier = "gpu_exclusive"
@@ -207,7 +211,8 @@ health_path = "/health"
 upstream_model = "qwen3.8-27b"
 min_free_mib = { gpu0 = 11000, gpu1 = 11000 }
 host_ram_mib = 12000
-park = "checkpoint"                      # falls back to "unload" when cuda-checkpoint is absent
+park = "unload"                          # for a checkpoint park use driver = "cuda_checkpoint" (+ optional checkpoint_bin, default "cuda-checkpoint"):
+                                         # the validator rejects park = "checkpoint" when the binary is missing; the I6 RAM guard falls back to stop
 ready_timeout_s = 240
 ttl_idle_s = 300
 
@@ -222,6 +227,7 @@ args = [
   "--kv", "int8", "--max-context", "131072", "--max-running", "2",
   "--gpu", "0,1", "--gpu-mode", "peer", "--vision", "dynamic",
   "--vram-reserve-mib", "{vram_reserve_mib}",   # basalt takes ALL free VRAM unless told; this is what protects residents
+  "--idle-sleep", "{sleep_idle_s}",
 ]
 port = 9203
 health_path = "/health"
@@ -232,7 +238,10 @@ rideable = false                         # mostly-thinking model: flip to true o
 profiles = { nothink = { chat_template_kwargs = { enable_thinking = false } } }   # unverified for this engine
 min_free_mib = { gpu0 = 12000, gpu1 = 12000 }
 host_ram_mib = 52000                     # above ram_evict_threshold_mib: parked backends are evicted first
-park = "sleep"                          # basalt --idle-sleep: fast wake but the weights stay in host RAM while parked (RAM-guarded, falls back to stop)
+park = "sleep"                          # engine-managed: it sleeps itself after sleep_idle_s and wakes on the next request; weights stay in host RAM (RAM-guarded)
+sleep_idle_s = 300                       # substituted for {sleep_idle_s} in args
+sleeping_json = { sleeping = true }      # health body when asleep: the router then marks the backend Sleeping
+park_verified = false
 evict_all = true                         # unloads everything else from the GPUs, restore_order brings them back
 allow_evict_resident = true
 ready_timeout_s = 420
