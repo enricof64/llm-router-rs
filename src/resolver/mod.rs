@@ -77,7 +77,7 @@ impl Resolver {
                 let chosen = match mode {
                     ActiveMode::Hot => hot.first().cloned().unwrap_or_else(|| fallback.clone()),
                     ActiveMode::Ride => {
-                        let ok: Vec<&String> = hot.iter().filter(|m| self.cfg.models[*m].rideable).collect();
+                        let ok: Vec<&String> = hot.iter().filter(|m| self.cfg.models.get(*m).is_some_and(|x| x.rideable)).collect();
                         if hot.is_empty() {
                             fallback.clone()
                         } else if ok.is_empty() {
@@ -89,8 +89,13 @@ impl Resolver {
                 };
                 let mut d = Map::new();
                 if let Some(p) = defaults_profile {
-                    let prof =
-                        self.cfg.models[&chosen].profiles.get(p).ok_or_else(|| ResolveError::MissingProfile(chosen.clone(), p.clone()))?;
+                    // `chosen` may be a model this (older) snapshot does not know: a reload can add models while a request lives.
+                    let prof = self
+                        .cfg
+                        .models
+                        .get(&chosen)
+                        .and_then(|m| m.profiles.get(p))
+                        .ok_or_else(|| ResolveError::MissingProfile(chosen.clone(), p.clone()))?;
                     d.extend(prof.iter().map(|(k, v)| (k.clone(), v.clone())));
                 }
                 merge_low(&mut d, defaults);

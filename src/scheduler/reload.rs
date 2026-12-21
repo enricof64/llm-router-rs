@@ -1,0 +1,353 @@
+//! Atomic, validated config hot-reload (ARCHITECTURE §18 "Hot-reload semantics on running backends", §17.5).
+//!
+//! Rules:
+//! * a new config is parsed and validated first; any error keeps the active config untouched;
+//! * what applies immediately: aliases, resolver rules, API keys, policy/timeouts, restore order, home model, profiles and every
+//!   *future* start of a model. In-flight requests keep the snapshot they were admitted with;
+//! * a backend that is already running and whose launch fields changed (see [`crate::config::diff::LAUNCH_FIELDS`]) is never
+//!   touched: it is marked `config_stale` and takes the new launch config at its next start;
+//! * new models are added (autostart honoured when no other model has to leave); removed models are flagged `removed` and
+//!   stopped once idle (drained first);
+//! * settings only read at startup are reported in `restart_required`.
+use super::*;
+use crate::config::diff::{self, ConfigDiff};
+use crate::config::files;
+use crate::drivers::DriverFactoryFn;
+use serde::Serialize;
+use std::sync::atomic::AtomicBool;
+
+pub type DriverFactory = Arc<DriverFactoryFn>;
+
+/// Per-backend reload bookkeeping.
+#[derive(Default)]
+pub struct BackendReload {
+    removed: AtomicBool,
+    /// Full new model config waiting for the next start of a running backend.
+    pending: Mutex<Option<crate::config::Model>>,
+}
+
+impl BackendReload {
+    pub fn removed(&self) -> bool {
+        self.removed.load(Ordering::SeqCst)
+    }
+    pub fn stale(&self) -> bool {
+        self.pending.lock().unwrap().is_some()
+    }
+}
+
+impl Backend {
+    /// Running with an older launch config than the active one. A stopped backend is not stale: its next start uses the new one.
+    pub fn config_stale(&self) -> bool {
+        self.reload.stale() && !matches!(self.state(), BackendState::Stopped | BackendState::Failed)
+    }
+    pub fn removed(&self) -> bool {
+        self.reload.removed()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ReloadReport {
+    pub applied: bool,
+    pub diff: ConfigDiff,
+    pub models_added: Vec<String>,
+    pub models_removed: Vec<String>,
+    /// Running backends that keep their old launch config until their next start.
+    pub config_stale: Vec<String>,
+    /// Settings that need a router restart to take effect (relative to the config the process started with).
+    pub restart_required: Vec<String>,
+    /// Backup of the previous file made by `apply`/`rollback`.
+    pub backup: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ValidateReport {
+    pub ok: bool,
+    pub errors: Vec<String>,
+    /// Diff against the active config (present when the text parsed).
+    pub diff: Option<ConfigDiff>,
+    pub restart_required: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReloadError {
+    #[error("invalid config: {}", .0.join("; "))]
+    Invalid(Vec<String>),
+    #[error("no config file is attached to this router")]
+    NoSource,
+    #[error("unknown or malformed backup name")]
+    BadBackup,
+    #[error("{0}")]
+    Io(String),
+}
+
+impl Scheduler {
+    /// Replace how drivers of added/changed models are built (tests inject mock drivers here).
+    pub fn set_driver_factory(&self, f: DriverFactory) {
+        *self.driver_factory.lock().unwrap() = Some(f);
+    }
+
+    /// Driver for `m`, built against the config `cfg` it belongs to (container drivers read `server.helper_*`).
+    fn make_driver(&self, cfg: &Config, name: &str, m: &crate::config::Model) -> Arc<dyn RuntimeDriver> {
+        let f = self.driver_factory.lock().unwrap().clone();
+        match f {
+            Some(f) => f(cfg, name, m),
+            None => crate::drivers::build_one(cfg, name, m, self.reserve.clone()),
+        }
+    }
+
+    /// Parse + validate `text` without side effects.
+    pub fn validate_text(&self, text: &str) -> ValidateReport {
+        match Config::parse(text) {
+            Err(e) => ValidateReport { ok: false, errors: vec![format!("parse error: {e}")], diff: None, restart_required: vec![] },
+            Ok(new) => {
+                let errors = new.validate();
+                let cur = self.cfg.current();
+                ValidateReport {
+                    ok: errors.is_empty(),
+                    errors,
+                    diff: Some(diff::diff(&cur, &new)),
+                    restart_required: diff::restart_required(&self.cfg.boot, &new),
+                }
+            }
+        }
+    }
+
+    fn source_path(&self) -> Result<std::path::PathBuf, ReloadError> {
+        self.cfg.meta.path.lock().unwrap().clone().ok_or(ReloadError::NoSource)
+    }
+
+    /// Text of the active config (the file content it was loaded from), if a file is attached.
+    pub fn config_text(&self) -> Option<String> {
+        self.cfg.meta.text.lock().unwrap().clone()
+    }
+
+    /// SIGHUP / `POST /admin/api/config/reload`: re-read the config file and apply it.
+    pub async fn reload_from_file(self: &Arc<Self>) -> Result<ReloadReport, ReloadError> {
+        let path = self.source_path()?;
+        let _l = self.cfg.meta.lock.lock().await;
+        let text = std::fs::read_to_string(&path).map_err(|e| ReloadError::Io(format!("{}: {e}", path.display())))?;
+        self.apply_validated(&text, None).map_err(|e| {
+            tracing::error!("config reload rejected, keeping the previous config: {e}");
+            e
+        })
+    }
+
+    /// `POST /admin/api/config/apply`: validate `text`, back up and atomically replace the file, then reload.
+    pub async fn apply_text(self: &Arc<Self>, text: &str) -> Result<ReloadReport, ReloadError> {
+        let path = self.source_path()?;
+        let _l = self.cfg.meta.lock.lock().await;
+        self.apply_text_locked(&path, text)
+    }
+
+    fn apply_text_locked(self: &Arc<Self>, path: &std::path::Path, text: &str) -> Result<ReloadReport, ReloadError> {
+        let new = Self::parse_valid(text)?;
+        let backup = files::make_backup(path).map_err(|e| ReloadError::Io(e.to_string()))?;
+        files::write_atomic(path, text).map_err(|e| ReloadError::Io(e.to_string()))?;
+        let mut rep = self.apply_config(Arc::new(new), text);
+        rep.backup = backup;
+        if let Err(e) = files::prune_backups(path, self.cfg.current().server.config_backups_keep) {
+            tracing::warn!("config backup pruning failed: {e}");
+        }
+        Ok(rep)
+    }
+
+    /// `GET /admin/api/config/history`.
+    pub fn config_history(&self) -> Result<Vec<files::BackupInfo>, ReloadError> {
+        let path = self.source_path()?;
+        files::list_backups(&path).map_err(|e| ReloadError::Io(e.to_string()))
+    }
+
+    /// `POST /admin/api/config/rollback/{backup}`: same as `apply` with the backup's text (so the current file is backed up too).
+    pub async fn rollback(self: &Arc<Self>, backup: &str) -> Result<ReloadReport, ReloadError> {
+        let path = self.source_path()?;
+        let bp = files::backup_path(&path, backup).ok_or(ReloadError::BadBackup)?;
+        let _l = self.cfg.meta.lock.lock().await;
+        let text = std::fs::read_to_string(&bp).map_err(|_| ReloadError::BadBackup)?;
+        self.apply_text_locked(&path, &text)
+    }
+
+    fn parse_valid(text: &str) -> Result<Config, ReloadError> {
+        let new = Config::parse(text).map_err(|e| ReloadError::Invalid(vec![format!("parse error: {e}")]))?;
+        let errs = new.validate();
+        if errs.is_empty() { Ok(new) } else { Err(ReloadError::Invalid(errs)) }
+    }
+
+    fn apply_validated(self: &Arc<Self>, text: &str, backup: Option<String>) -> Result<ReloadReport, ReloadError> {
+        let new = Self::parse_valid(text)?;
+        let mut rep = self.apply_config(Arc::new(new), text);
+        rep.backup = backup;
+        Ok(rep)
+    }
+
+    /// Infallible once the config is validated. Order matters: models are added to the pool *before* the snapshot is
+    /// swapped (nothing resolves to an unknown backend) and removed ones are flagged *after* it.
+    fn apply_config(self: &Arc<Self>, new: Arc<Config>, text: &str) -> ReloadReport {
+        let old = self.cfg.current();
+        let d = diff::diff(&old, &new);
+        let mut rep = ReloadReport { applied: true, ..Default::default() };
+
+        // Container drivers copy `server.helper_*` at build time: a change there is a launch change for them.
+        let helper_changed =
+            old.server.helper_socket != new.server.helper_socket || old.server.helper_token_env != new.server.helper_token_env;
+        // 1. new models, and launch/limit changes on existing ones
+        let mut added = Vec::new();
+        for (n, m) in &new.models {
+            match self.backend(n) {
+                None => {
+                    let b = Backend::new(n, m.clone(), self.make_driver(&new, n, m));
+                    self.backends.write().unwrap().insert(n.clone(), b);
+                    added.push(n.clone());
+                }
+                Some(b) => {
+                    b.reload.removed.store(false, Ordering::SeqCst);
+                    self.reconcile(&new, &b, m, helper_changed);
+                }
+            }
+        }
+        // 2. swap the snapshot: every later request / decision sees the new config
+        self.cfg.store(new.clone());
+        *self.cfg.meta.text.lock().unwrap() = Some(text.to_string());
+        // 3. removed models: flagged, then stopped when idle
+        let mut removed = Vec::new();
+        for b in self.all_backends() {
+            if !new.models.contains_key(&b.name) && !b.reload.removed.swap(true, Ordering::SeqCst) {
+                removed.push(b.name.clone());
+                let s = self.clone();
+                tokio::spawn(async move { s.retire(b).await });
+            }
+        }
+        // 4. autostart for new models, only when nothing has to leave for them
+        for n in &added {
+            if new.models[n].autostart {
+                if let Some(p) = self.plan_preview(n) {
+                    if p.needs_start && p.victims.is_empty() {
+                        let s = self.clone();
+                        let n = n.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = s.ensure_hot(&n, Priority::Interactive).await {
+                                tracing::warn!(model = %n, "autostart of a model added by reload failed: {e}");
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        rep.config_stale = self.all_backends().iter().filter(|b| b.config_stale()).map(|b| b.name.clone()).collect();
+        rep.config_stale.sort();
+        rep.restart_required = diff::restart_required(&self.cfg.boot, &new);
+        *self.cfg.meta.restart_required.lock().unwrap() = rep.restart_required.clone();
+        rep.models_added = added;
+        rep.models_removed = removed;
+        tracing::info!(
+            diff = %serde_json::to_string(&d).unwrap_or_default(),
+            stale = ?rep.config_stale,
+            restart_required = ?rep.restart_required,
+            "config reloaded"
+        );
+        rep.diff = d;
+        rep
+    }
+
+    /// Apply model `m` to an existing backend according to the stale rules.
+    fn reconcile(&self, new: &Config, b: &Arc<Backend>, m: &crate::config::Model, helper_changed: bool) {
+        let cur = b.cfg();
+        let helper = helper_changed && m.driver == crate::config::DriverKind::Container;
+        if *cur == *m && !b.reload.stale() && !helper {
+            return;
+        }
+        let launch = helper || diff::launch_changed(&cur, m);
+        // The state lock is held across the swap so a start (which sets Starting under the same lock) cannot interleave.
+        let st = b.state.lock().unwrap();
+        let idle = matches!(*st, BackendState::Stopped | BackendState::Failed) && b.in_flight() == 0;
+        let remote = m.tier == Tier::Remote && cur.tier == Tier::Remote;
+        // Parked backends (Unloaded/Checkpointed/Sleeping) keep a live process: they count as running here, and
+        // `activate_backend` cold-starts them with the new config instead of restoring the old one.
+        if idle || remote || !launch {
+            // Nothing is running with the old launch config (or nothing differs there): take it all now.
+            if launch || b.reload.stale() {
+                *b.driver.write().unwrap() = self.make_driver(new, &b.name, m);
+            }
+            *b.model.write().unwrap() = Arc::new(m.clone());
+            *b.reload.pending.lock().unwrap() = None;
+        } else {
+            // Running: policy fields now, launch fields at the next start.
+            let mut eff = m.clone();
+            keep_launch_fields(&mut eff, &cur);
+            *b.model.write().unwrap() = Arc::new(eff);
+            *b.reload.pending.lock().unwrap() = Some(m.clone());
+        }
+    }
+
+    /// At the start of a (re)start: swap in the pending launch config. Called with the backend already `Starting`.
+    pub(super) fn apply_pending(&self, b: &Arc<Backend>) {
+        let Some(m) = b.reload.pending.lock().unwrap().take() else { return };
+        *b.driver.write().unwrap() = self.make_driver(&self.cfg.current(), &b.name, &m);
+        *b.model.write().unwrap() = Arc::new(m);
+        tracing::info!(model = %b.name, "pending config applied at start");
+    }
+
+    /// A model removed from the config: stop it once idle (drain first), unless it is re-added meanwhile.
+    async fn retire(self: Arc<Self>, b: Arc<Backend>) {
+        loop {
+            if !b.reload.removed() || self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            if matches!(b.state(), BackendState::Stopped | BackendState::Failed) || b.cfg().tier == Tier::Remote {
+                return;
+            }
+            let resident = matches!(b.cfg().tier, Tier::GpuResident | Tier::AlwaysOnCpu);
+            let _pool = self.pool.lock().await;
+            if !b.reload.removed() {
+                return;
+            }
+            // Parked-but-alive states (unloaded/sleeping/...) have nothing in flight: stop them straight away.
+            if !matches!(b.state(), BackendState::Hot | BackendState::Starting | BackendState::Draining | BackendState::Stopping) {
+                b.bump_epoch();
+                b.set_state(BackendState::Stopping);
+                let _ = b.driver().stop().await;
+                b.set_state(BackendState::Stopped);
+                return;
+            }
+            // Residents are never made to wait in a drain queue: they are stopped only at the exact moment nothing uses them.
+            let idle = if resident {
+                b.try_begin_park(Duration::ZERO)
+            } else {
+                let to = Duration::from_secs(self.cfg.current().scheduler.drain_timeout_s);
+                let ok = b.drain(to).await;
+                if !ok && b.state() == BackendState::Draining {
+                    b.set_state(BackendState::Hot);
+                }
+                ok
+            };
+            if idle {
+                tracing::info!(model = %b.name, "model removed by reload: stopped (idle)");
+                b.bump_epoch();
+                b.set_state(BackendState::Stopping);
+                let _ = b.driver().stop().await;
+                b.set_state(BackendState::Stopped);
+                return;
+            }
+            drop(_pool);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Overwrite the launch-time fields of `eff` with those of `from`.
+fn keep_launch_fields(eff: &mut crate::config::Model, from: &crate::config::Model) {
+    eff.tier = from.tier;
+    eff.driver = from.driver;
+    eff.upstream_model = from.upstream_model.clone();
+    eff.command = from.command.clone();
+    eff.args = from.args.clone();
+    eff.env = from.env.clone();
+    eff.port = from.port;
+    eff.gpus = from.gpus.clone();
+    eff.reserved_vram_mib = from.reserved_vram_mib.clone();
+    eff.min_free_mib = from.min_free_mib.clone();
+    eff.host_ram_mib = from.host_ram_mib;
+    eff.health_path = from.health_path.clone();
+    eff.ready_json = from.ready_json.clone();
+    eff.base_url = from.base_url.clone();
+    eff.api_key_env = from.api_key_env.clone();
+}

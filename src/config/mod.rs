@@ -5,6 +5,11 @@ use std::path::Path;
 
 mod validate;
 
+pub mod diff;
+pub mod files;
+pub mod handle;
+pub use handle::ConfigHandle;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub server: Server,
@@ -17,7 +22,7 @@ pub struct Config {
     pub aliases: BTreeMap<String, Alias>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Server {
     pub listen: String,
     pub admin_listen: String,
@@ -45,6 +50,9 @@ pub struct Server {
     pub log_level: String,
     #[serde(default = "d_drain")]
     pub shutdown_drain_s: u64,
+    /// Timestamped `<file>.bak-<ms>` copies kept by the config API (apply/rollback); older ones are deleted.
+    #[serde(default = "d_backups")]
+    pub config_backups_keep: usize,
     #[serde(default)]
     pub api_keys: Vec<ApiKey>,
     /// Name of an env var holding the admin bearer token. When set and non-empty, `/admin/*` requires it.
@@ -69,7 +77,7 @@ pub enum CompatAuth {
     Bearer,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct ApiKey {
     pub name: String,
     /// Plaintext key read from this env var, or...
@@ -80,7 +88,7 @@ pub struct ApiKey {
     pub allowed_aliases: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Hardware {
     pub backend: MonitorKind,
     #[serde(default)]
@@ -100,13 +108,13 @@ pub enum MonitorKind {
     Mock,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct GpuCfg {
     pub id: String,
     pub uuid: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct SchedulerCfg {
     #[serde(default = "d_ready")]
     pub swap_ready_timeout_s: u64,
@@ -205,7 +213,7 @@ pub enum DriverKind {
     Container,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub tier: Tier,
@@ -285,7 +293,7 @@ pub struct Model {
     pub helper_socket: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "strategy", rename_all = "snake_case")]
 pub enum Alias {
     Active {
@@ -348,6 +356,9 @@ fn d_ws_idle() -> u64 {
 }
 fn d_max_upload() -> u64 {
     2 * 1024 * 1024 * 1024
+}
+fn d_backups() -> usize {
+    20
 }
 fn d_log() -> String {
     "info".into()

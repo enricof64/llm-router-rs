@@ -7,7 +7,7 @@ pub mod stream;
 pub mod upload;
 pub mod ws;
 
-use crate::config::{Config, Priority};
+use crate::config::{Config, ConfigHandle, Priority};
 use crate::drivers::Endpoint;
 use crate::metrics::{Metrics, Trace};
 use crate::resolver::{ResolveError, Resolver, RouteCtx, apply_defaults};
@@ -28,24 +28,27 @@ use std::time::Duration;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub cfg: Arc<Config>,
+    /// The scheduler's config handle (shared: a reload is visible to every listener). Take `cfg.current()` once per request.
+    pub cfg: ConfigHandle,
     pub sched: Arc<Scheduler>,
-    pub resolver: Arc<Resolver>,
     pub http: reqwest::Client,
     /// Same handle as `sched.metrics`.
     pub metrics: Metrics,
 }
 
 impl AppState {
-    pub fn new(cfg: Arc<Config>, sched: Arc<Scheduler>) -> Self {
+    /// `_cfg` is accepted for call-site compatibility; the scheduler's handle is the single source of truth so that a
+    /// hot reload reaches the gateway too. The resolver is built per request from the request's snapshot.
+    pub fn new(_cfg: impl Into<ConfigHandle>, sched: Arc<Scheduler>) -> Self {
         // No total timeout: streams can be long. Connect timeout only (per-phase timeouts: ARCHITECTURE §19 rule 3).
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().unwrap();
-        Self { resolver: Arc::new(Resolver::new(cfg.clone())), cfg, metrics: sched.metrics.clone(), sched, http }
+        Self { cfg: sched.cfg.clone(), metrics: sched.metrics.clone(), sched, http }
     }
 }
 
 pub fn public_router(st: AppState) -> Router {
-    let limit = st.cfg.server.max_retryable_body_bytes.max(64 * 1024 * 1024) as usize;
+    let boot = st.cfg.current();
+    let limit = boot.server.max_retryable_body_bytes.max(64 * 1024 * 1024) as usize;
     let mut r = Router::new()
         .route("/v1/chat/completions", post(|s, h, b| json_route(s, h, b, "/chat/completions")))
         .route("/v1/completions", post(|s, h, b| json_route(s, h, b, "/completions")))
@@ -53,15 +56,12 @@ pub fn public_router(st: AppState) -> Router {
         .route("/v1/embeddings", post(|s, h, b| json_route(s, h, b, "/embeddings")))
         .route("/v1/rerank", post(|s, h, b| json_route(s, h, b, "/rerank")))
         .route("/v1/audio/speech", post(|s, h, b| json_route(s, h, b, "/audio/speech")))
-        .route(
-            "/v1/audio/transcriptions",
-            post(upload::transcriptions).layer(DefaultBodyLimit::max(st.cfg.server.max_upload_bytes as usize)),
-        )
+        .route("/v1/audio/transcriptions", post(upload::transcriptions).layer(DefaultBodyLimit::max(boot.server.max_upload_bytes as usize)))
         .merge(ws::routes())
         .route("/v1/models", get(models))
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .layer(DefaultBodyLimit::max(limit));
-    if st.cfg.server.metrics_public {
+    if boot.server.metrics_public {
         r = r.route("/metrics", get(|State(st): State<AppState>| async move { metrics_response(&st) }));
     }
     r.layer(axum::middleware::from_fn_with_state(st.clone(), request_id)).with_state(st)
@@ -155,7 +155,8 @@ fn estimate_tokens(v: &Value) -> u64 {
 }
 
 async fn models(State(st): State<AppState>) -> Json<Value> {
-    let mut ids: Vec<&String> = st.cfg.aliases.keys().chain(st.cfg.models.iter().filter(|(_, m)| m.listed).map(|(n, _)| n)).collect();
+    let cfg = st.cfg.current();
+    let mut ids: Vec<&String> = cfg.aliases.keys().chain(cfg.models.iter().filter(|(_, m)| m.listed).map(|(n, _)| n)).collect();
     ids.sort();
     ids.dedup();
     Json(
@@ -199,9 +200,9 @@ enum Prep {
 }
 
 /// Make `cand` Hot, admit (slot reservation for ride aliases), and return what is needed to call it.
-async fn prepare(st: &AppState, cand: &str, prio: Priority, ride: bool, req: &str) -> Result<Attempt, Prep> {
+async fn prepare(st: &AppState, cfg: &Config, cand: &str, prio: Priority, ride: bool, req: &str) -> Result<Attempt, Prep> {
     let t0 = std::time::Instant::now();
-    match st.sched.acquire_for(cand, prio, ride, Duration::from_millis(ride_wait_ms(&st.cfg)), req).await {
+    match st.sched.acquire_for(cand, prio, ride, Duration::from_millis(ride_wait_ms(cfg)), req).await {
         Ok((guard, swap_ms)) => {
             let b = st.sched.backend(cand).unwrap();
             Ok(Attempt {
@@ -210,8 +211,8 @@ async fn prepare(st: &AppState, cand: &str, prio: Priority, ride: bool, req: &st
                 guard,
                 queue_ms: t0.elapsed().as_millis() as u64,
                 fallback: false,
-                ep: b.driver.endpoint(),
-                upstream_model: b.cfg.upstream_model.clone(),
+                ep: b.driver().endpoint(),
+                upstream_model: b.cfg().upstream_model.clone(),
             })
         }
         Err(crate::scheduler::SchedError::NotHot) => Err(Prep::Retry),
@@ -266,17 +267,19 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
     let Some(model) = v.get("model").and_then(|m| m.as_str()).map(str::to_string) else {
         return err(StatusCode::BAD_REQUEST, "missing_model", "request has no `model`");
     };
+    // Config snapshot for the whole life of this request: a reload only affects later requests.
+    let cfg = st.cfg.current();
     let prio = priority(&headers);
-    let mut tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&st.cfg, &model), prio.label());
-    if let Some(r) = authorize(&st.cfg, &headers, &model) {
+    let mut tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
+    if let Some(r) = authorize(&cfg, &headers, &model) {
         return fail(tr, r);
     }
     let est = estimate_tokens(&v);
     let act = st.sched.begin_request(prio);
     if stream::wants_stream(path, &v) {
-        return stream::route(st, headers, v, path, model, prio, est, act, tr).await;
+        return stream::route(st, cfg, headers, v, path, model, prio, est, act, tr).await;
     }
-    match dispatch(&st, &headers, &v, path, &model, prio, est).await {
+    match dispatch(&st, &cfg, &headers, &v, path, &model, prio, est).await {
         Ok((up, att, alias)) => {
             tr.set_alias(&alias);
             finish(up, att, &alias, act, tr)
@@ -287,8 +290,10 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
 
 /// Resolve, make a candidate Hot and send the request; fallback only before any response byte. Returns the upstream response
 /// (status line received) with its admission guard, or the error response to give the client.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch(
     st: &AppState,
+    cfg: &Arc<Config>,
     headers: &HeaderMap,
     v: &Value,
     path: &'static str,
@@ -298,7 +303,7 @@ async fn dispatch(
 ) -> Result<(reqwest::Response, Attempt, String), Response> {
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     for _round in 0..3 {
-        let resolved = match st.resolver.resolve(model, &RouteCtx { est_tokens: est }, &*st.sched) {
+        let resolved = match Resolver::new(cfg.clone()).resolve(model, &RouteCtx { est_tokens: est }, &*st.sched) {
             Ok(r) => r,
             Err(e) => return Err(resolve_err(e)),
         };
@@ -311,7 +316,7 @@ async fn dispatch(
         let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
         let n = cands.len();
         for (i, cand) in cands.into_iter().enumerate() {
-            let mut att = match prepare(st, &cand, prio, resolved.ride, req_id(headers)).await {
+            let mut att = match prepare(st, cfg, &cand, prio, resolved.ride, req_id(headers)).await {
                 Ok(a) => a,
                 Err(Prep::Retry) => {
                     retry = true;
@@ -358,6 +363,7 @@ struct Field {
 }
 
 pub(crate) async fn transcriptions_buffered(st: AppState, headers: HeaderMap, mut mp: Multipart) -> Response {
+    let cfg = st.cfg.current();
     let mut fields = Vec::new();
     let mut total = 0u64;
     while let Ok(Some(f)) = mp.next_field().await {
@@ -366,7 +372,7 @@ pub(crate) async fn transcriptions_buffered(st: AppState, headers: HeaderMap, mu
         let content_type = f.content_type().map(str::to_string);
         let Ok(data) = f.bytes().await else { return err(StatusCode::BAD_REQUEST, "bad_multipart", "unreadable field") };
         total += data.len() as u64;
-        if total > st.cfg.server.max_retryable_body_bytes {
+        if total > cfg.server.max_retryable_body_bytes {
             // Phase 3: pure streaming above the threshold. Until then, refuse instead of silently buffering.
             return err(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -380,11 +386,11 @@ pub(crate) async fn transcriptions_buffered(st: AppState, headers: HeaderMap, mu
         return err(StatusCode::BAD_REQUEST, "missing_model", "multipart has no `model` field");
     };
     let prio = priority(&headers);
-    let tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&st.cfg, &model), prio.label());
-    if let Some(r) = authorize(&st.cfg, &headers, &model) {
+    let tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
+    if let Some(r) = authorize(&cfg, &headers, &model) {
         return fail(tr, r);
     }
-    let resolved = match st.resolver.resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
+    let resolved = match Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
         Ok(r) => r,
         Err(e) => return fail(tr, resolve_err(e)),
     };
@@ -392,7 +398,7 @@ pub(crate) async fn transcriptions_buffered(st: AppState, headers: HeaderMap, mu
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
     for (ci, cand) in cands.into_iter().enumerate() {
-        let mut att = match prepare(&st, &cand, prio, false, req_id(&headers)).await {
+        let mut att = match prepare(&st, &cfg, &cand, prio, false, req_id(&headers)).await {
             Ok(a) => a,
             Err(Prep::Fail(r)) => {
                 last = r;

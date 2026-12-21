@@ -18,7 +18,7 @@ impl Scheduler {
     pub fn start_housekeeping(self: &Arc<Self>) {
         let s = self.clone();
         let mut stop = self.hk_stop.subscribe();
-        let period = Duration::from_millis(self.cfg.scheduler.housekeeping_ms.max(1));
+        let period = Duration::from_millis(self.cfg.current().scheduler.housekeeping_ms.max(1));
         let h = tokio::spawn(async move {
             let mut iv = tokio::time::interval(period);
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -43,24 +43,25 @@ impl Scheduler {
     }
 
     fn pool_quiet(&self) -> bool {
-        let busy = self.backends.values().any(|b| {
-            b.cfg.tier == Tier::GpuExclusive
+        let busy = self.all_backends().iter().any(|b| {
+            b.cfg().tier == Tier::GpuExclusive
                 && matches!(b.state(), BackendState::Starting | BackendState::Hot | BackendState::Draining | BackendState::Stopping)
         });
         !busy && self.txns.lock().unwrap().is_empty()
     }
 
     async fn park_idle_models(self: &Arc<Self>) {
-        let home = self.cfg.scheduler.home_model.as_deref();
-        let mut names: Vec<&String> = self.backends.keys().collect();
-        names.sort();
-        for n in names {
-            let b = &self.backends[n];
+        let cfg = self.cfg.current();
+        let home = cfg.scheduler.home_model.as_deref();
+        let mut all = self.all_backends();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        for b in all {
+            let n = &b.name;
             // The home model is what the pool falls back to: parking it would only make the restore start it again.
-            if b.cfg.tier != Tier::GpuExclusive || b.cfg.ttl_idle_s == 0 || Some(n.as_str()) == home {
+            if b.cfg().tier != Tier::GpuExclusive || b.cfg().ttl_idle_s == 0 || Some(n.as_str()) == home {
                 continue;
             }
-            let ttl = Duration::from_secs(b.cfg.ttl_idle_s);
+            let ttl = Duration::from_secs(b.cfg().ttl_idle_s);
             if b.state() != BackendState::Hot || b.in_flight() != 0 || b.last_activity.lock().unwrap().elapsed() <= ttl {
                 continue;
             }
@@ -72,8 +73,8 @@ impl Scheduler {
             if !b.try_begin_park(ttl) {
                 continue;
             }
-            tracing::info!(model = %b.name, idle_s = b.cfg.ttl_idle_s, "idle TTL reached, parking");
-            self.park_victim(b).await;
+            tracing::info!(model = %b.name, idle_s = b.cfg().ttl_idle_s, "idle TTL reached, parking");
+            self.park_victim(&b).await;
         }
     }
 
@@ -91,8 +92,8 @@ impl Scheduler {
             self.recompute_reserve();
         }
         // 2. the home model, as a background transaction.
-        let Some(home) = self.cfg.scheduler.home_model.clone() else { return };
-        let Some(hb) = self.backends.get(&home) else { return };
+        let Some(home) = self.cfg.current().scheduler.home_model.clone() else { return };
+        let Some(hb) = self.backend(&home) else { return };
         if hb.state() == BackendState::Hot || self.interactive_busy() || !self.pool_quiet() {
             return;
         }
@@ -121,7 +122,7 @@ impl Scheduler {
             Err(_) if self.shutting_down.load(Ordering::SeqCst) => {}
             Err(e) => {
                 bo.0 = bo.0.saturating_add(1);
-                let base = Duration::from_millis(self.cfg.scheduler.restart_backoff_ms.max(1));
+                let base = Duration::from_millis(self.cfg.current().scheduler.restart_backoff_ms.max(1));
                 let delay = base.saturating_mul(1u32 << bo.0.min(16)).min(MAX_HOME_BACKOFF);
                 bo.1 = Some(Instant::now() + delay);
                 tracing::warn!(model = %home, failures = bo.0, retry_in_ms = delay.as_millis() as u64, "home restore failed: {e}");

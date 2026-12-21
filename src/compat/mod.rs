@@ -34,8 +34,9 @@ fn jerr(status: StatusCode, kind: &str, msg: impl ToString) -> Response {
 
 /// `compat_auth = "bearer"`: a configured key with the `*` alias is required. `"none"` lets everything through.
 async fn auth(State(st): State<AppState>, req: Request, next: Next) -> Response {
-    if st.cfg.server.compat_auth == CompatAuth::Bearer {
-        if let Some(r) = crate::gateway::authorize(&st.cfg, req.headers(), "*") {
+    let cfg = st.cfg.current();
+    if cfg.server.compat_auth == CompatAuth::Bearer {
+        if let Some(r) = crate::gateway::authorize(&cfg, req.headers(), "*") {
             return r;
         }
     }
@@ -59,16 +60,17 @@ fn engine_root(base_url: &str) -> String {
 
 async fn running(State(st): State<AppState>) -> Json<Value> {
     let mut out = vec![];
-    for (name, b) in &st.sched.backends {
+    for b in st.sched.all_backends() {
+        let name = &b.name;
         let s = b.state();
-        if b.cfg.tier == Tier::Remote || s == BackendState::Stopped {
+        if b.cfg().tier == Tier::Remote || s == BackendState::Stopped {
             continue;
         }
         out.push(json!({
             "model": name,
             "state": state_name(s),
-            "proxy": engine_root(&b.driver.endpoint().base_url),
-            "ttl": b.cfg.ttl_idle_s,
+            "proxy": engine_root(&b.driver().endpoint().base_url),
+            "ttl": b.cfg().ttl_idle_s,
         }));
     }
     out.sort_by(|a, b| a["model"].as_str().cmp(&b["model"].as_str()));
@@ -113,7 +115,7 @@ impl<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin> Stream for Guarded
 
 /// Transparent proxy to the engine root. Never starts a model; holds an in-flight guard until the body is done.
 async fn upstream(State(st): State<AppState>, Path((model, path)): Path<(String, String)>, req: Request) -> Response {
-    let Some(b) = st.sched.backend(&model).cloned() else {
+    let Some(b) = st.sched.backend(&model) else {
         return jerr(StatusCode::NOT_FOUND, "model_not_found", format!("unknown model {model}"));
     };
     let guard = match b.try_admit(false) {
@@ -121,7 +123,7 @@ async fn upstream(State(st): State<AppState>, Path((model, path)): Path<(String,
         _ => return jerr(StatusCode::SERVICE_UNAVAILABLE, "not_ready", format!("{model} is not running")),
     };
     let act = st.sched.begin_request(crate::config::Priority::Interactive);
-    let ep = b.driver.endpoint();
+    let ep = b.driver().endpoint();
     let mut url = format!("{}/{}", engine_root(&ep.base_url), path);
     if let Some(q) = req.uri().query() {
         url.push('?');

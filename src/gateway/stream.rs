@@ -77,6 +77,7 @@ async fn error_message(r: Response) -> String {
 #[allow(clippy::too_many_arguments)]
 pub async fn route(
     st: AppState,
+    cfg: std::sync::Arc<crate::config::Config>,
     headers: axum::http::HeaderMap,
     v: Value,
     path: &'static str,
@@ -87,24 +88,24 @@ pub async fn route(
     mut tr: Trace,
 ) -> Response {
     tr.set_stream();
-    let resolved = match st.resolver.resolve(&model, &RouteCtx { est_tokens: est }, &*st.sched) {
+    let resolved = match crate::resolver::Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: est }, &*st.sched) {
         Ok(r) => r,
         Err(e) => return fail_trace(tr, resolve_err(e)),
     };
-    let idle = Duration::from_secs(st.cfg.server.stream_idle_timeout_s.max(1));
+    let idle = Duration::from_secs(cfg.server.stream_idle_timeout_s.max(1));
     let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(16);
     // Fast path: the primary is Hot and (for ride aliases, which never swap) has a free slot. Nothing to wait for.
     let fast = st
         .sched
         .backend(&resolved.backend)
-        .is_some_and(|b| b.state() == BackendState::Hot && (!resolved.ride || b.in_flight() < b.cfg.max_concurrency as usize));
+        .is_some_and(|b| b.state() == BackendState::Hot && (!resolved.ride || b.in_flight() < b.cfg().max_concurrency as usize));
     if fast {
-        return match dispatch(&st, &headers, &v, path, &model, prio, est).await {
+        return match dispatch(&st, &cfg, &headers, &v, path, &model, prio, est).await {
             Ok((up, att, alias)) => fast_response(up, att, &alias, act, tx, rx, idle, tr),
             Err(r) => fail_trace(tr, r),
         };
     }
-    let interval = Duration::from_millis(st.cfg.server.keepalive_interval_ms.max(1));
+    let interval = Duration::from_millis(cfg.server.keepalive_interval_ms.max(1));
     let primary = resolved.backend.clone();
     let alias = resolved.alias.clone();
     let span = tracing::Span::current();
@@ -112,7 +113,7 @@ pub async fn route(
         async move {
             let _act = act;
             let mut tr = tr;
-            let disp = dispatch(&st, &headers, &v, path, &model, prio, est);
+            let disp = dispatch(&st, &cfg, &headers, &v, path, &model, prio, est);
             tokio::pin!(disp);
             let mut tick = tokio::time::interval(interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
