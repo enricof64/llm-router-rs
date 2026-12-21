@@ -207,6 +207,17 @@ pub struct BackendStatus {
     pub last_error: Option<String>,
 }
 
+/// What starting a backend would do right now (see `Scheduler::plan_preview`).
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanPreview {
+    pub state: BackendState,
+    pub suppressed: bool,
+    pub needs_start: bool,
+    pub victims: Vec<String>,
+    pub dependencies_to_start: Vec<String>,
+    pub restores: Vec<String>,
+}
+
 impl Scheduler {
     pub fn new(
         cfg: Arc<Config>,
@@ -232,6 +243,10 @@ impl Scheduler {
             last_swap_ms: AtomicU64::new(0),
             swap_count: AtomicU64::new(0),
         })
+    }
+
+    pub fn is_suppressed(&self, n: &str) -> bool {
+        self.backends.get(n).map(|b| b.suppressed.load(Ordering::SeqCst)).unwrap_or(false)
     }
 
     pub fn backend(&self, n: &str) -> Option<&Arc<Backend>> {
@@ -388,25 +403,7 @@ impl Scheduler {
         let drain_to = Duration::from_secs(self.cfg.scheduler.drain_timeout_s);
 
         // ---- plan: who must leave
-        let mut victims: Vec<Arc<Backend>> = Vec::new();
-        if target.cfg.tier == Tier::GpuExclusive {
-            for b in self.backends.values() {
-                if b.name != name && b.cfg.tier == Tier::GpuExclusive && !matches!(b.state(), BackendState::Stopped | BackendState::Failed)
-                {
-                    victims.push(b.clone());
-                }
-            }
-            if target.cfg.evict_all && target.cfg.allow_evict_resident {
-                for b in self.backends.values() {
-                    if b.cfg.tier == Tier::GpuResident
-                        && b.name != name
-                        && !matches!(b.state(), BackendState::Stopped | BackendState::Failed)
-                    {
-                        victims.push(b.clone());
-                    }
-                }
-            }
-        }
+        let victims = self.select_victims(&target);
         // ---- drain every victim first (I2: nothing stops with work in flight)
         for v in &victims {
             if !v.drain(drain_to).await {
@@ -460,6 +457,77 @@ impl Scheduler {
             }
         }
         res
+    }
+
+    /// Victim selection shared by `run_txn` and `plan_preview`: which running backends must leave for `target` to start.
+    fn select_victims(&self, target: &Arc<Backend>) -> Vec<Arc<Backend>> {
+        let mut victims: Vec<Arc<Backend>> = Vec::new();
+        if target.cfg.tier == Tier::GpuExclusive {
+            for b in self.backends.values() {
+                if b.name != target.name
+                    && b.cfg.tier == Tier::GpuExclusive
+                    && !matches!(b.state(), BackendState::Stopped | BackendState::Failed)
+                {
+                    victims.push(b.clone());
+                }
+            }
+            if target.cfg.evict_all && target.cfg.allow_evict_resident {
+                for b in self.backends.values() {
+                    if b.cfg.tier == Tier::GpuResident
+                        && b.name != target.name
+                        && !matches!(b.state(), BackendState::Stopped | BackendState::Failed)
+                    {
+                        victims.push(b.clone());
+                    }
+                }
+            }
+        }
+        victims
+    }
+
+    /// Pure dry-run of what `ensure_hot(name)` would do right now. No side effects, never starts or stops anything.
+    pub fn plan_preview(&self, name: &str) -> Option<PlanPreview> {
+        let target = self.backends.get(name)?;
+        let state = target.state();
+        let suppressed = target.suppressed.load(Ordering::SeqCst);
+        if state == BackendState::Hot {
+            return Some(PlanPreview {
+                state,
+                suppressed,
+                needs_start: false,
+                victims: vec![],
+                dependencies_to_start: vec![],
+                restores: vec![],
+            });
+        }
+        let victims = self.select_victims(target);
+        let mut victim_names: Vec<String> = victims.iter().map(|v| v.name.clone()).collect();
+        victim_names.sort();
+        // Mirrors run_txn: dependencies are started when not Hot (victims are about to stop) and not suppressed
+        // (a resident evicted by this very transaction is suppressed afterwards).
+        let evicted_now = |d: &str| {
+            let b = &self.backends[d];
+            victims.iter().any(|v| v.name == d) && b.cfg.tier == Tier::GpuResident
+        };
+        let dependencies_to_start: Vec<String> = target
+            .cfg
+            .depends_on
+            .iter()
+            .filter(|d| {
+                let b = &self.backends[*d];
+                let will_be_hot = b.state() == BackendState::Hot && !victims.iter().any(|v| &v.name == *d);
+                !will_be_hot && !b.suppressed.load(Ordering::SeqCst) && !evicted_now(d)
+            })
+            .cloned()
+            .collect();
+        let evicted = self.evicted.lock().unwrap().clone();
+        let left_evict_all = victims.iter().any(|v| v.cfg.evict_all);
+        let restores = if !target.cfg.evict_all && (left_evict_all || !evicted.is_empty()) { evicted } else { Vec::new() };
+        Some(PlanPreview { state, suppressed, needs_start: true, victims: victim_names, dependencies_to_start, restores })
+    }
+
+    pub fn interactive_busy(&self) -> bool {
+        self.interactive_active.load(Ordering::SeqCst) > 0 || self.interactive_pending.load(Ordering::SeqCst) > 0
     }
 
     /// Engines release VRAM ~2 s after exit: poll real free memory (as the old wrapper scripts did) before giving up.
@@ -695,5 +763,84 @@ impl crate::resolver::PoolView for Scheduler {
     }
     fn hot_exclusive(&self) -> Vec<String> {
         Scheduler::hot_exclusive(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drivers::mock::{EventLog, MockDriver};
+    use crate::hardware::MockMonitor;
+
+    const CFG: &str = r#"
+[server]
+listen="x"
+admin_listen="y"
+[hardware]
+backend="mock"
+[models.res]
+tier="gpu_resident"
+driver="process"
+command="x"
+port=1
+upstream_model="r"
+autostart = true
+[models.a]
+tier="gpu_exclusive"
+driver="process"
+command="x"
+port=2
+upstream_model="a"
+depends_on = ["res"]
+[models.b]
+tier="gpu_exclusive"
+driver="process"
+command="x"
+port=3
+upstream_model="b"
+[models.big]
+tier="gpu_exclusive"
+driver="process"
+command="x"
+port=4
+upstream_model="big"
+evict_all = true
+allow_evict_resident = true
+"#;
+
+    async fn sched() -> (Arc<Scheduler>, EventLog) {
+        let cfg = Arc::new(Config::parse(CFG).unwrap());
+        let log: EventLog = Arc::new(Mutex::new(vec![]));
+        let drivers = cfg
+            .models
+            .keys()
+            .map(|n| (n.clone(), Arc::new(MockDriver::new(n, "http://127.0.0.1:1/v1", log.clone())) as Arc<dyn RuntimeDriver>))
+            .collect();
+        let s = Scheduler::new(cfg, Arc::new(MockMonitor::new(vec![], 1 << 20)), drivers, Arc::new(Default::default()));
+        s.boot().await;
+        (s, log)
+    }
+
+    #[tokio::test]
+    async fn preview_mirrors_victim_selection_without_acting() {
+        let (s, log) = sched().await;
+        let before = log.lock().unwrap().len();
+        let p = s.plan_preview("a").unwrap();
+        assert!(p.needs_start && p.victims.is_empty() && p.dependencies_to_start.is_empty());
+        s.start_model("a").await.unwrap();
+        let after_start = log.lock().unwrap().len();
+        assert!(after_start > before);
+
+        let p = s.plan_preview("b").unwrap();
+        assert_eq!(p.victims, vec!["a"]);
+        let p = s.plan_preview("a").unwrap();
+        assert!(!p.needs_start && p.victims.is_empty());
+        let p = s.plan_preview("big").unwrap();
+        assert_eq!(p.victims, vec!["a", "res"]);
+        assert!(p.dependencies_to_start.is_empty());
+        assert!(s.plan_preview("nope").is_none());
+        // previews never touch the pool
+        assert_eq!(log.lock().unwrap().len(), after_start);
+        assert_eq!(s.backends["a"].state(), BackendState::Hot);
     }
 }

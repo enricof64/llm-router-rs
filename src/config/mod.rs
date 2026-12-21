@@ -34,6 +34,8 @@ pub struct Server {
     pub shutdown_drain_s: u64,
     #[serde(default)]
     pub api_keys: Vec<ApiKey>,
+    /// Name of an env var holding the admin bearer token. When set and non-empty, `/admin/*` requires it.
+    pub admin_token_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]

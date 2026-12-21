@@ -423,7 +423,7 @@ killed silently mid-session — and picks up the new config at its next swap or 
 (token header, same-origin), destructive actions (stop, delete, evict-all) need confirmation and are refused while an interactive stream
 is in flight unless forced. UI is a thin client over the admin API — everything it does is also scriptable.
 
-**Phasing**: Phase 3 ships Dashboard + Models (read/actions) + test-route (covers most operational value). Phase 4 (config editor, audit log, traffic history, keys UI) starts only after 1–2 weeks of real production use, so the UI is not rewritten while the `config.toml` schema settles; benchmarks last. The admin API and state/metrics it needs are designed in Phase 2 so the UI is not a retrofit.
+**Phasing**: Phase 3 ships Dashboard + Models (read/actions) + test-route (covers most operational value). **Status: UI v1 done** (`src/admin/`: `/ui` single embedded HTML page, no build step, no external assets; `/admin/api/{status,aliases,models/{name}/start|stop,route-test}`; optional `server.admin_token_env` bearer auth on the API, the static `/ui` shell stays loadable so the page can take the token). Not yet: the editor, keys, traffic, operations pages and the model actions beyond start/stop (sleep/checkpoint/restart, log tail). Phase 4 (config editor, audit log, traffic history, keys UI) starts only after 1–2 weeks of real production use, so the UI is not rewritten while the `config.toml` schema settles; benchmarks last. The admin API and state/metrics it needs are designed in Phase 2 so the UI is not a retrofit.
 
 ---
 
@@ -465,9 +465,9 @@ Done and tested against mock engines: config validation; `HardwareMonitor` (mock
 group kill, log forwarding, `ready_json`), `RemoteHttpDriver`, `MockDriver`; scheduler (singleflight transactions, `try_admit` with slot reservation,
 drain, `evict_all` + ordered restore, failure restore, VRAM polling + RAM checks, background gating, crash supervision with auto-restart of residents);
 resolver (active/ride/affinity/pinned/spillover, defaults/profiles, `cpu_fallback`); gateway (streaming JSON proxy, fallback before first byte, buffered
-multipart STT up to a threshold, auth by key/hash, `/v1/models`, `/admin/status`); `/v1/responses` guard; `litellm-import`; compat listener
+multipart STT up to a threshold, auth by key/hash, `/v1/models`, `/admin/status`); `/v1/responses` guard; `litellm-import`; **management UI v1** (dashboard, model start/stop with confirm, resolver test-route dry run via `Scheduler::plan_preview`, optional admin bearer token). Phase 4 UI (config editor, keys, traffic, ops) is not started.; compat listener
 (`src/compat`: `/running`, `/health`, `/api/models/unload/{m}`, `/unload`, streaming `/upstream/{m}/*` that never starts a model; `compat_auth` none|bearer).
 
 **Not yet:** SSE keep-alive during swaps (§19 rule 4), WebSocket proxy, pure-streaming multipart above the threshold, CapyFlash /
-CudaCheckpoint / sleep park strategies, idle TTL + home-model auto-restore, management UI, metrics, config hot-reload, host helper for external containers.
+CudaCheckpoint / sleep park strategies, idle TTL + home-model auto-restore, metrics, config hot-reload, host helper for external containers.
 
