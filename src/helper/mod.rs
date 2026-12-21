@@ -204,21 +204,41 @@ async fn stop(
     inspect(&st, &alias, rule).await.map(Json)
 }
 
-/// Bind the socket (removing a stale file), set mode 0660 and the optional group.
+/// Bind the socket without ever exposing it with wider permissions than the final 0660: it is created inside a
+/// private 0700 directory next to the target (unreachable by anyone else), chmod/chown-ed there, then renamed into place.
 pub fn bind(path: &std::path::Path, group: Option<&str>) -> anyhow::Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
-    let l = tokio::net::UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
-    if let Some(g) = group {
-        let gr = nix::unistd::Group::from_name(g)?.ok_or_else(|| anyhow::anyhow!("unknown group {g}"))?;
-        nix::unistd::chown(path, None, Some(gr.gid))?;
-    }
-    Ok(l)
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let tmp_dir = parent.join(format!(".vrh-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::DirBuilder::new().mode(0o700).create(&tmp_dir)?;
+    let result = (|| -> anyhow::Result<tokio::net::UnixListener> {
+        let tmp_sock = tmp_dir.join("s");
+        let l = tokio::net::UnixListener::bind(&tmp_sock)?;
+        std::fs::set_permissions(&tmp_sock, std::fs::Permissions::from_mode(0o660))?;
+        if let Some(g) = group {
+            let gr = nix::unistd::Group::from_name(g)?.ok_or_else(|| anyhow::anyhow!("unknown group {g}"))?;
+            nix::unistd::chown(&tmp_sock, None, Some(gr.gid))?;
+        }
+        std::fs::rename(&tmp_sock, path)?; // atomically replaces a stale socket file
+        Ok(l)
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
 }
 
 pub async fn serve(st: Arc<HelperState>, listener: tokio::net::UnixListener) -> std::io::Result<()> {
     axum::serve(listener, router(st)).await
+}
+
+/// Serve until `shutdown` resolves, finish in-flight requests, then remove the socket file.
+pub async fn serve_until(
+    st: Arc<HelperState>,
+    listener: tokio::net::UnixListener,
+    socket: &std::path::Path,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let r = axum::serve(listener, router(st)).with_graceful_shutdown(shutdown).await;
+    let _ = std::fs::remove_file(socket);
+    r
 }

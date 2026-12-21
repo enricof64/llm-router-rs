@@ -130,3 +130,96 @@ fn config_rejects_unsafe_names() {
     assert!(HelperConfig::parse("[containers.speech]\nname = \"speech_1.v2-x\"\n").is_ok());
     assert!(HelperConfig::parse("default_stop_timeout_s = 90\n").is_err());
 }
+
+#[tokio::test]
+async fn socket_is_never_wider_than_0660_while_binding() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    let f = Fake::new();
+    let sock = f.socket();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let widest = std::sync::Arc::new(AtomicU32::new(0));
+    let (s2, w2, p2) = (stop.clone(), widest.clone(), f.dir.clone());
+    // Watch the whole directory tree (final path and the private staging dir) while binding repeatedly.
+    let watcher = std::thread::spawn(move || {
+        while !s2.load(Ordering::SeqCst) {
+            let seen = vec![p2.join("h.sock")];
+            if let Ok(rd) = std::fs::read_dir(&p2) {
+                for e in rd.flatten() {
+                    if e.file_name().to_string_lossy().starts_with(".vrh-bind") {
+                        // the staging dir itself must stay private
+                        if let Ok(m) = std::fs::metadata(e.path()) {
+                            w2.fetch_max(m.permissions().mode() & 0o777 & !0o700, Ordering::SeqCst);
+                        }
+                        // the socket inside is only reachable through that 0700 dir, so its own mode is irrelevant
+                    }
+                }
+            }
+            for p in seen {
+                if let Ok(m) = std::fs::symlink_metadata(&p) {
+                    w2.fetch_max(m.permissions().mode() & 0o777, Ordering::SeqCst);
+                }
+            }
+        }
+    });
+    for _ in 0..200 {
+        let l = vram_router::helper::bind(&sock, None).unwrap();
+        drop(l);
+    }
+    stop.store(true, Ordering::SeqCst);
+    watcher.join().unwrap();
+    assert_eq!(widest.load(Ordering::SeqCst) & !0o660, 0, "observed mode {:o}", widest.load(Ordering::SeqCst));
+    assert!(
+        !std::fs::read_dir(&f.dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".vrh-bind")),
+        "staging dir left behind"
+    );
+}
+
+#[tokio::test]
+async fn serve_until_removes_socket_on_shutdown() {
+    let f = Fake::new();
+    let cfg = vram_router::helper::HelperConfig::parse(&f.helper_toml(&[("speech", "speech-engine")], "")).unwrap();
+    let l = vram_router::helper::bind(&f.socket(), None).unwrap();
+    let st = vram_router::helper::HelperState::new(cfg, None);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let sock = f.socket();
+    let h = tokio::spawn(async move {
+        vram_router::helper::serve_until(st, l, &sock, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    f.set_state("speech-engine", "running|");
+    assert_eq!(request(&f.socket(), "GET", "/v1/containers/speech", None, T).await.unwrap().status, 200);
+    tx.send(()).unwrap();
+    h.await.unwrap().unwrap();
+    assert!(!f.socket().exists());
+}
+
+#[tokio::test]
+async fn binary_exits_cleanly_on_sigterm_and_removes_socket() {
+    let f = Fake::new();
+    let cfg = f.dir.join("helper.toml");
+    std::fs::write(&cfg, f.helper_toml(&[("speech", "speech-engine")], "")).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vram-router-helper"))
+        .args(["--config", cfg.to_str().unwrap(), "--socket", f.socket().to_str().unwrap()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    f.set_state("speech-engine", "running|");
+    // wait until it answers
+    let mut up = false;
+    for _ in 0..200 {
+        if request(&f.socket(), "GET", "/v1/containers/speech", None, T).await.is_ok_and(|r| r.status == 200) {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(up, "helper binary did not come up");
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(child.id() as i32), nix::sys::signal::Signal::SIGTERM).unwrap();
+    let st = tokio::task::spawn_blocking(move || child.wait().unwrap()).await.unwrap();
+    assert!(st.success(), "exit status {st:?}");
+    assert!(!f.socket().exists(), "socket file left behind");
+}

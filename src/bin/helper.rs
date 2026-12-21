@@ -1,6 +1,6 @@
 //! `vram-router-helper`: host-side container helper (see src/helper/mod.rs and ARCHITECTURE §16).
 use clap::Parser;
-use vram_router::helper::{HelperConfig, HelperState, bind, serve};
+use vram_router::helper::{HelperConfig, HelperState, bind, serve_until};
 
 #[derive(Parser)]
 #[command(version, about = "Restricted host helper: start/stop/status for an allow-list of containers")]
@@ -35,10 +35,14 @@ async fn main() -> anyhow::Result<()> {
     let listener = bind(&socket, cfg.socket_group.as_deref())?;
     tracing::info!(socket = %socket.display(), containers = cfg.containers.len(), "vram-router-helper up");
     let st = HelperState::new(cfg, token);
-    tokio::select! {
-        r = serve(st, listener) => r?,
-        _ = tokio::signal::ctrl_c() => {}
-    }
-    let _ = std::fs::remove_file(&socket);
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        tracing::info!("shutting down");
+    };
+    serve_until(st, listener, &socket, shutdown).await?;
     Ok(())
 }

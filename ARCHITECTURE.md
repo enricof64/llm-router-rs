@@ -430,6 +430,8 @@ RuntimeDirectory=vram-router
 WantedBy=multi-user.target
 ```
 
+The helper creates the socket in a private 0700 staging directory beside it and renames it into place, so it is never reachable with a wider mode than 0660; it shuts down gracefully on SIGTERM/Ctrl-C and removes the socket file.
+
 Without systemd: `VRAM_HELPER_TOKEN=change-me nohup vram-router-helper -c /etc/vram-router/helper.toml -s /run/vram-router/helper.sock &`.
 Mount `-v /run/vram-router/helper.sock:/run/vram-router/helper.sock` (the single socket file, not the directory with the Docker socket) into the router
 container. Whoever can write the socket can start/stop the allow-listed containers and nothing else; the helper itself runs with docker access, so
