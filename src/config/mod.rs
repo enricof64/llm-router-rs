@@ -222,6 +222,9 @@ pub struct Model {
     pub port: Option<u16>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// List this model on `/v1/models` (aliases are always listed). Imported aliases keep their internal targets unlisted.
+    #[serde(default = "d_true")]
+    pub listed: bool,
     pub health_path: Option<String>,
     #[serde(default)]
     pub gpus: Vec<String>,
@@ -372,6 +375,9 @@ fn d_housekeeping() -> u64 {
 }
 fn d_vram_wait() -> u64 {
     15
+}
+fn d_true() -> bool {
+    true
 }
 fn d_one() -> u32 {
     1

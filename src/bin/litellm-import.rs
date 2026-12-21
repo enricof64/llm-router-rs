@@ -77,6 +77,7 @@ fn main() -> anyhow::Result<()> {
             m.insert("driver".into(), "remote_http".into());
             m.insert("base_url".into(), base.trim_end_matches('/').into());
             m.insert("upstream_model".into(), upstream.clone().into());
+            m.insert("listed".into(), false.into());
             models.entry(id.clone()).or_insert(toml::Value::Table(m));
             id
         };

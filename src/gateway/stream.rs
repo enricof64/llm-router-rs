@@ -32,8 +32,9 @@ fn body_of(rx: tokio::sync::mpsc::Receiver<Chunk>) -> Body {
 }
 
 /// Forward upstream chunks unchanged until the upstream ends, goes silent for `idle`, fails, or the client leaves.
-async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration, tr: &mut Trace) {
-    let mut s = up.bytes_stream();
+async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration, tr: &mut Trace, rw: (&str, &str)) {
+    let ct = up.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let mut s = super::rewrite::wrap(Box::pin(up.bytes_stream()), ct.as_deref(), rw.0, rw.1);
     loop {
         let next = tokio::select! {
             _ = tx.closed() => return,
@@ -133,7 +134,7 @@ pub async fn route(
                     tr.set_backend(&att.backend, att.queue_ms, att.swap_ms, att.fallback);
                     tr.set_status(up.status().as_u16());
                     let _guard = att.guard;
-                    pipe(up, &tx, idle, &mut tr).await;
+                    pipe(up, &tx, idle, &mut tr, (&att.upstream_model, &alias)).await;
                 }
                 Ok((up, att, alias)) => {
                     tr.set_alias(&alias);
@@ -200,10 +201,11 @@ fn fast_response(
         .header("x-swap-duration-ms", a.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
     let span = tracing::Span::current();
+    let (up_model, alias_owned) = (a.upstream_model.clone(), alias.to_string());
     tokio::spawn(tracing::Instrument::instrument(
         async move {
             let _g = (a.guard, act);
-            pipe(up, &tx, idle, &mut tr).await;
+            pipe(up, &tx, idle, &mut tr, (&up_model, &alias_owned)).await;
         },
         span,
     ));

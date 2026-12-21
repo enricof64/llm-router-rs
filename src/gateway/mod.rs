@@ -2,6 +2,7 @@
 //! before the first response byte. Multipart audio is buffered up to `max_retryable_body_bytes` (replayable on fallback) and
 //! streamed above it (`upload`, no retry); WebSocket proxying lives in `ws`.
 pub mod guards;
+pub mod rewrite;
 pub mod stream;
 pub mod upload;
 pub mod ws;
@@ -154,7 +155,7 @@ fn estimate_tokens(v: &Value) -> u64 {
 }
 
 async fn models(State(st): State<AppState>) -> Json<Value> {
-    let mut ids: Vec<&String> = st.cfg.aliases.keys().chain(st.cfg.models.keys()).collect();
+    let mut ids: Vec<&String> = st.cfg.aliases.keys().chain(st.cfg.models.iter().filter(|(_, m)| m.listed).map(|(n, _)| n)).collect();
     ids.sort();
     ids.dedup();
     Json(
@@ -251,7 +252,9 @@ fn finish(up: reqwest::Response, a: Attempt, alias: &str, act: ActivityGuard, mu
         .header("x-resolved-model", HeaderValue::from_str(&a.backend).unwrap())
         .header("x-swap-duration-ms", a.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
-    let body = Body::from_stream(GuardedStream { inner: Box::pin(up.bytes_stream()), _g: (a.guard, act), tr });
+    let ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let inner = rewrite::wrap(Box::pin(up.bytes_stream()), ct.as_deref(), &a.upstream_model, alias);
+    let body = Body::from_stream(GuardedStream { inner, _g: (a.guard, act), tr });
     rb.body(body).unwrap()
 }
 
