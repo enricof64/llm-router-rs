@@ -3,92 +3,360 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>vram-router</title>
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--fg:#1b1f24;--mute:#667085;--line:#dfe3e8;--acc:#2f6fed;--ok:#1a7f45;--warn:#a15c00;--bad:#c4262e;--bar:#e8ebf0;--used:#2f6fed;--rsv:#f0b429}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1216;--card:#171b21;--fg:#e6e9ee;--mute:#8b95a5;--line:#2a313b;--acc:#6f9bff;--ok:#4cc38a;--warn:#f0b429;--bad:#ff6b73;--bar:#242a33;--used:#6f9bff;--rsv:#c48a12}}
+/* ===== design tokens: dark first (warm graphite), light variant below =================================== */
+:root{
+  color-scheme:dark;
+  --bg:#171513;--bg2:#1e1b18;--surf:#252220;--surf2:#2e2a26;--line:#3b362f;--line2:#4d463d;
+  --fg:#f0e9de;--mute:#aaa192;--faint:#9b9285;
+  --acc:#f2a93b;--acc-fg:#1b1204;--acc-soft:rgba(242,169,59,.15);
+  /* state signals: the same map everywhere */
+  --st-hot:#7bd88a;--st-start:#f5d54a;--st-drain:#ff8a5c;--st-park:#7fb2ff;--st-fail:#ff7470;--st-stop:#a39a8d;
+  --ok:var(--st-hot);--warn:var(--st-start);--bad:var(--st-fail);
+  --hatch:rgba(0,0,0,.38);--shadow:0 8px 28px rgba(0,0,0,.45);--shadow-s:0 1px 0 rgba(255,255,255,.04) inset,0 1px 2px rgba(0,0,0,.35);
+  --glow:rgba(242,169,59,.07);--scrim:rgba(8,6,4,.62);--field:#1b1917;
+  /* spacing (8px scale), type, radii, z-index, fonts */
+  --sp-1:4px;--sp-2:8px;--sp-3:12px;--sp-4:16px;--sp-5:24px;--sp-6:32px;
+  --fs-xs:11px;--fs-sm:12px;--fs-md:14px;--fs-lg:16px;--fs-xl:20px;--fs-2xl:30px;
+  --r-1:4px;--r-2:8px;--r-3:12px;
+  --z-bar:20;--z-side:30;--z-scrim:35;--z-drawer:40;--z-toast:60;
+  --f-head:"Bahnschrift","DIN Alternate","Avenir Next Condensed","Arial Narrow",system-ui,sans-serif;
+  --f-body:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
+  --f-mono:ui-monospace,"SF Mono","Cascadia Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:light){:root:not([data-theme=dark]){
+  color-scheme:light;
+  --bg:#efe9de;--bg2:#e7e0d3;--surf:#fbf8f2;--surf2:#f2ece0;--line:#d8cfbf;--line2:#bfb4a0;
+  --fg:#241f19;--mute:#625a4e;--faint:#6a6154;
+  --acc:#9a5800;--acc-fg:#ffffff;--acc-soft:rgba(154,88,0,.10);
+  --st-hot:#13702e;--st-start:#7d5f00;--st-drain:#b2400d;--st-park:#1d58b3;--st-fail:#b3231c;--st-stop:#6a6256;
+  --hatch:rgba(255,255,255,.55);--shadow:0 8px 28px rgba(60,40,10,.22);--shadow-s:0 1px 0 rgba(255,255,255,.7) inset,0 1px 2px rgba(60,40,10,.12);
+  --glow:rgba(154,88,0,.06);--scrim:rgba(40,30,15,.45);--field:#fffdf8;
+}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2}
-header h1{font-size:16px;margin:0}
-nav{display:flex;gap:4px;flex:1}
-nav button{background:none;border:0;color:var(--mute);padding:6px 12px;border-radius:6px;font:inherit;cursor:pointer}
-nav button[aria-selected=true]{background:var(--bg);color:var(--fg);font-weight:600}
-.tok{display:flex;gap:6px;align-items:center;color:var(--mute);font-size:12px}
-input,select,button.btn{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
-main{padding:16px;max-width:1100px;margin:0 auto}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
-.card h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute);margin:0 0 10px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
-.bar{display:flex;height:16px;border-radius:8px;overflow:hidden;background:var(--bar);margin:6px 0}
-.bar i{display:block;height:100%}
-.bar .u{background:var(--used)}.bar .r{background:var(--rsv)}
-.legend{color:var(--mute);font-size:12px;display:flex;flex-wrap:wrap;gap:4px 12px}
-table{width:100%;border-collapse:collapse}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-th{color:var(--mute);font-weight:500;font-size:12px}
+html{scroll-padding-top:72px}
+body{margin:0;color:var(--fg);font:var(--fs-md)/1.45 var(--f-body);background-color:var(--bg);
+  background-image:radial-gradient(1200px 520px at 85% -10%,var(--glow),transparent 70%),repeating-linear-gradient(135deg,rgba(128,118,100,.045) 0 1px,transparent 1px 7px);
+  background-attachment:fixed}
+.num,.mono,code,td.n,th.n,.tnum{font-family:var(--f-mono);font-variant-numeric:tabular-nums}
+.num{font-size:.94em}
+td.n{white-space:nowrap}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:var(--r-1)}
+[hidden]{display:none!important}
+a{color:inherit}
+.mute{color:var(--mute)}.faint{color:var(--faint)}.err{color:var(--bad)}.ok{color:var(--ok)}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.lbl{font:600 var(--fs-xs)/1.2 var(--f-body);letter-spacing:.14em;text-transform:uppercase;color:var(--mute)}
+
+/* ===== shell ================================================================================================= */
+.app{display:grid;grid-template-columns:236px minmax(0,1fr);min-height:100vh}
+.side{position:sticky;top:0;height:100vh;overflow:auto;background:linear-gradient(180deg,var(--bg2),var(--bg));border-right:1px solid var(--line);padding:var(--sp-4) var(--sp-3);z-index:var(--z-side);display:flex;flex-direction:column;gap:var(--sp-4)}
+.brand{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-1) var(--sp-2) var(--sp-2)}
+.brand b{font:700 var(--fs-xl)/1 var(--f-head);letter-spacing:.06em;text-transform:uppercase}
+.brand small{display:block;font:var(--fs-xs)/1.2 var(--f-mono);color:var(--mute);letter-spacing:.08em;margin-top:3px}
+.mark{width:26px;height:26px;border-radius:7px;border:2px solid var(--acc);position:relative;flex:none;box-shadow:0 0 14px var(--acc-soft)}
+.mark::before,.mark::after{content:"";position:absolute;left:4px;right:4px;height:3px;border-radius:2px;background:var(--acc)}
+.mark::before{top:5px}.mark::after{bottom:5px;right:11px;opacity:.6}
+.grp{display:flex;flex-direction:column;gap:2px}
+.grp .lbl{padding:0 var(--sp-2) var(--sp-1)}
+.nav{display:flex;flex-direction:column;gap:var(--sp-4)}
+.nav a{display:flex;align-items:center;gap:var(--sp-2);padding:6px var(--sp-2);border-radius:var(--r-2);color:var(--mute);text-decoration:none;font-weight:500;border:1px solid transparent}
+.nav a:hover{color:var(--fg);background:var(--surf)}
+.nav a[aria-selected=true]{color:var(--fg);background:var(--surf);border-color:var(--line);box-shadow:inset 3px 0 0 var(--acc)}
+.nav a .cnt{margin-left:auto;font:var(--fs-xs)/1 var(--f-mono);color:var(--faint)}
+.side .foot{margin-top:auto;font:var(--fs-xs)/1.4 var(--f-mono);color:var(--faint);padding:0 var(--sp-2)}
+.col{min-width:0;display:flex;flex-direction:column}
+.bar-top{position:sticky;top:0;z-index:var(--z-bar);display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-2) var(--sp-3);padding:var(--sp-2) var(--sp-4);background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.bar-top h1{font:700 var(--fs-xl)/1 var(--f-head);letter-spacing:.05em;text-transform:uppercase;margin:0 var(--sp-2) 0 0}
+.chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex:1;min-width:0}
+.sc{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:99px;background:var(--surf);border:1px solid var(--line);font-size:var(--fs-sm);white-space:nowrap;color:var(--fg);text-decoration:none;max-width:100%}
+.sc .k{font:600 var(--fs-xs)/1 var(--f-body);letter-spacing:.12em;text-transform:uppercase;color:var(--mute)}
+a.sc:hover{border-color:var(--line2)}
+.sc.warn{border-color:var(--st-start);color:var(--st-start)}.sc.warn .k{color:inherit}
+.sc.swap{border-color:var(--st-drain);color:var(--st-drain)}
+.sc.err{border-color:var(--st-fail);color:var(--st-fail)}
+.stamp{font:var(--fs-xs)/1 var(--f-mono);color:var(--mute);white-space:nowrap}
+#burger{display:none}
+main{padding:var(--sp-5) var(--sp-4) 96px;width:100%;max-width:1240px;margin:0 auto}
+.page{display:none}.page.on{display:block}
+.page.on>*{animation:rise .42s cubic-bezier(.2,.7,.2,1) both}
+.page.on>*:nth-child(2){animation-delay:.05s}.page.on>*:nth-child(3){animation-delay:.1s}.page.on>*:nth-child(4){animation-delay:.15s}.page.on>*:nth-child(n+5){animation-delay:.2s}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 var(--c,var(--acc))}50%{box-shadow:0 0 0 5px transparent}}
+.phead{display:flex;flex-wrap:wrap;gap:var(--sp-2) var(--sp-4);align-items:end;justify-content:space-between;margin:0 0 var(--sp-4)}
+.phead h2{font:700 var(--fs-2xl)/1 var(--f-head);letter-spacing:.03em;text-transform:uppercase;margin:0}
+.phead p{margin:var(--sp-1) 0 0;color:var(--mute);max-width:70ch}
+
+/* ===== surfaces ============================================================================================== */
+.card{background:var(--surf);border:1px solid var(--line);border-radius:var(--r-3);padding:var(--sp-4);margin-bottom:var(--sp-4);box-shadow:var(--shadow-s)}
+.card>h3,.card .ch{font:600 var(--fs-xs)/1.2 var(--f-body);letter-spacing:.14em;text-transform:uppercase;color:var(--mute);margin:0 0 var(--sp-3);display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
+.card>h3 .r,.ch .r{margin-left:auto;text-transform:none;letter-spacing:0;font-weight:400}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:var(--sp-4)}
+.grid2>.card{margin-bottom:0}
+.stack>*+*{margin-top:var(--sp-4)}
+.empty{padding:var(--sp-5) var(--sp-3);text-align:center;color:var(--mute);border:1px dashed var(--line2);border-radius:var(--r-2)}
+.banner{padding:var(--sp-2) var(--sp-3);border-radius:var(--r-2);margin:0 0 var(--sp-3);border:1px solid var(--st-fail);color:var(--st-fail);background:color-mix(in srgb,var(--st-fail) 10%,transparent)}
+.warnbox{padding:var(--sp-2) var(--sp-3);border-radius:var(--r-2);margin:var(--sp-2) 0;border:1px solid var(--st-start);color:var(--st-start);background:color-mix(in srgb,var(--st-start) 9%,transparent)}
+.note{padding:var(--sp-2) var(--sp-3);border-radius:var(--r-2);margin:var(--sp-2) 0;border:1px solid var(--line2);color:var(--mute);background:var(--surf2)}
+
+/* ===== controls ============================================================================================== */
+input,select,textarea,button{font:inherit;color:var(--fg)}
+input[type=text],input[type=password],input[type=number],input[type=search],select,textarea{background:var(--field);border:1px solid var(--line2);border-radius:var(--r-2);padding:6px 9px;min-width:0}
+input::placeholder{color:var(--faint)}
+.btn{display:inline-flex;align-items:center;gap:6px;cursor:pointer;background:var(--surf2);border:1px solid var(--line2);border-radius:var(--r-2);padding:6px 12px;font-weight:500;white-space:nowrap;box-shadow:var(--shadow-s)}
+.btn:hover{border-color:var(--acc)}
+.btn:disabled{opacity:.45;cursor:not-allowed;border-color:var(--line2)}
+.btn.primary{background:var(--acc);border-color:var(--acc);color:var(--acc-fg);font-weight:700}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.warn{border-color:var(--st-start);color:var(--st-start)}
+.btn.danger{border-color:var(--st-fail);color:var(--st-fail)}
+.btn.ghost{background:transparent;box-shadow:none}
+.btn.sm{padding:3px 9px;font-size:var(--fs-sm)}
+.actions{display:flex;flex-wrap:wrap;gap:var(--sp-2);align-items:center;margin:var(--sp-2) 0}
+.tools{display:flex;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3);align-items:center;margin-bottom:var(--sp-3)}
+.fchip{cursor:pointer;border:1px solid var(--line2);background:transparent;border-radius:99px;padding:3px 11px;font-size:var(--fs-sm);color:var(--mute)}
+.fchip[aria-pressed=true]{background:var(--acc-soft);color:var(--fg);border-color:var(--acc)}
+.fchip .n{font-family:var(--f-mono);margin-left:5px;color:var(--faint)}
+label.lab{display:flex;flex-direction:column;gap:3px;font-size:var(--fs-sm);color:var(--mute)}
+label.chk{display:flex;flex-direction:row;align-items:center;gap:6px;font-size:var(--fs-sm);color:var(--fg)}
+.fgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:var(--sp-3)}
+.fgrid .wide{grid-column:1/-1}
+form.row{display:flex;flex-wrap:wrap;gap:var(--sp-3);align-items:end}
+textarea{font:var(--fs-sm)/1.45 var(--f-mono);width:100%}
+
+/* ===== tables ================================================================================================ */
 .tw{overflow-x:auto}
-.badge{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;border:1px solid var(--line);white-space:nowrap}
-.b-Hot{color:var(--ok);border-color:var(--ok)}
-.b-Starting,.b-Draining,.b-Stopping{color:var(--warn);border-color:var(--warn)}
-.b-Failed{color:var(--bad);border-color:var(--bad)}
-.b-Checkpointed,.b-Sleeping,.b-Unloaded{color:var(--acc);border-color:var(--acc)}
-.b-Stopped{color:var(--mute)}
-.b-stale{color:var(--warn);border-color:var(--warn)}.b-removed{color:var(--bad);border-color:var(--bad)}.b-info{color:var(--acc);border-color:var(--acc)}
-.mute{color:var(--mute)}.err{color:var(--bad)}.ok{color:var(--ok)}
-code{font:12px ui-monospace,Menlo,Consolas,monospace;background:var(--bg);padding:1px 5px;border-radius:4px}
-button.btn{cursor:pointer}button.btn:hover{border-color:var(--acc)}button.btn:disabled{opacity:.45;cursor:not-allowed}
-button.danger{color:var(--bad)}
-button.primary{background:var(--acc);color:#fff;border-color:var(--acc)}
-form.row{display:flex;flex-wrap:wrap;gap:10px;align-items:end}
-form.row label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--mute)}
-.banner{padding:8px 12px;border-radius:8px;margin-bottom:12px;border:1px solid var(--bad);color:var(--bad)}
-.kv{display:grid;grid-template-columns:max-content 1fr;gap:3px 12px;margin:0}.kv dt{color:var(--mute)}.kv dd{margin:0;word-break:break-word}
-details{margin-bottom:10px}summary{cursor:pointer;font-weight:600}
-dialog{border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--fg);max-width:min(720px,94vw);width:94vw}
-dialog#dlg{max-width:520px;width:auto}
-textarea{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px;width:100%}
-textarea.editor{min-height:420px;white-space:pre;overflow:auto;tab-size:2}
-.mono{font:12px ui-monospace,Menlo,Consolas,monospace}
-.diff .add{color:var(--ok)}.diff .del{color:var(--bad)}.diff .chg{color:var(--warn)}
-.diff div{font:12px ui-monospace,Menlo,Consolas,monospace;padding:1px 0;word-break:break-word}
-.fgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}
-.fgrid label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--mute)}
-.fgrid label.wide{grid-column:1/-1}
-.fgrid label.chk{flex-direction:row;align-items:center;gap:6px}
-.warnbox{padding:8px 12px;border-radius:8px;margin:8px 0;border:1px solid var(--warn);color:var(--warn)}
-.actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+.tw.tall{max-height:calc(100vh - 190px);overflow:auto;border:1px solid var(--line);border-radius:var(--r-2)}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:7px var(--sp-3);border-bottom:1px solid var(--line);vertical-align:middle}
+th{position:sticky;top:0;z-index:2;background:var(--surf2);font:600 var(--fs-xs)/1.2 var(--f-body);letter-spacing:.12em;text-transform:uppercase;color:var(--mute);white-space:nowrap}
+tbody tr:last-child td{border-bottom:0}
+tr.click{cursor:pointer}
+tr.click:hover td{background:var(--acc-soft)}
+tr.click:focus-visible{outline-offset:-2px}
+tr.gh td{background:var(--bg2);padding:6px var(--sp-3)}
+tr.gh button{all:unset;cursor:pointer;display:flex;align-items:center;gap:var(--sp-2);width:100%;font:600 var(--fs-xs)/1.2 var(--f-body);letter-spacing:.14em;text-transform:uppercase;color:var(--mute)}
+tr.gh button:focus-visible{outline:2px solid var(--acc)}
+tr.gh .car{display:inline-block;transition:transform .15s;font-size:10px}
+tr.gh.closed .car{transform:rotate(-90deg)}
+.sub{display:block;font-size:var(--fs-sm);color:var(--mute);max-width:46ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.only-s{display:none}
+.sub.err{color:var(--st-fail)}
+table.compact th,table.compact td{padding:3px var(--sp-3);font-size:var(--fs-sm)}
+td.wrap{white-space:normal}
+
+/* ===== signals: state badges, chips, LEDs ================================================================== */
+.badge{--c:var(--st-stop);display:inline-flex;align-items:center;gap:6px;padding:1px 9px 1px 7px;border-radius:99px;font:600 var(--fs-xs)/1.6 var(--f-body);letter-spacing:.08em;text-transform:uppercase;border:1px solid var(--c);color:var(--c);background:color-mix(in srgb,var(--c) 11%,transparent);white-space:nowrap}
+.badge::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--c);flex:none}
+.badge.b-Starting::before,.badge.b-Draining::before,.badge.b-Stopping::before{animation:pulse 1.4s infinite}
+.badge.plain::before{display:none}.badge.plain{padding-left:9px}
+.badge.b-strat{--c:var(--mute)}
+.badge.b-ok{--c:var(--st-hot)}.badge.b-warn{--c:var(--st-start)}
+.chip{display:inline-block;padding:0 7px;border-radius:var(--r-1);border:1px solid var(--line2);font:var(--fs-xs)/1.7 var(--f-mono);color:var(--mute);white-space:nowrap;margin:1px 3px 1px 0;background:var(--surf2)}
+.chip.stale{border-color:var(--st-start);color:var(--st-start)}.chip.removed{border-color:var(--st-fail);color:var(--st-fail)}
+.chip.link{cursor:pointer;color:var(--fg)}.chip.link:hover{border-color:var(--acc)}
+button.chip{font-family:var(--f-mono);cursor:pointer;color:var(--fg)}
+.led{--c:var(--st-stop);width:9px;height:9px;border-radius:50%;background:var(--c);display:inline-block;flex:none}
+.led.on{box-shadow:0 0 6px var(--c)}
+.led.pulse{animation:pulse 1.6s infinite}
+.led.b-Hot,.led.b-Starting,.led.b-Draining,.led.b-Stopping,.led.b-Failed,.led.b-Sleeping,.led.b-Unloaded,.led.b-Checkpointed{background:var(--c)}
+.pips{display:inline-flex;gap:4px;vertical-align:middle}
+.pip{width:10px;height:14px;border-radius:2px;background:var(--bg);border:1px solid var(--line2)}
+.pip.lit{background:var(--st-hot);border-color:var(--st-hot);box-shadow:0 0 7px var(--st-hot);animation:pulse 1.8s infinite;--c:var(--st-hot)}
+.sd{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:6px;background:var(--st-stop)}
+.sd.s2{background:var(--st-hot)}.sd.s4{background:var(--st-start)}.sd.s5{background:var(--st-fail)}.sd.sc4{background:var(--st-park)}
+.fb{display:inline-block;padding:0 6px;border-radius:var(--r-1);border:1px solid var(--st-drain);color:var(--st-drain);font:600 var(--fs-xs)/1.6 var(--f-body);letter-spacing:.06em}
+
+/* ===== GPU lanes, RAM bar, phases ========================================================================== */
+.lane{margin-bottom:var(--sp-5)}
+.lane:last-child{margin-bottom:0}
+.lane-h{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--sp-1) var(--sp-3);margin-bottom:var(--sp-2)}
+.lane-h b{font:700 var(--fs-lg)/1 var(--f-head);letter-spacing:.06em;text-transform:uppercase}
+.lane-h .r{margin-left:auto;font:var(--fs-sm)/1 var(--f-mono);color:var(--mute)}
+.track{position:relative;display:flex;height:38px;border-radius:var(--r-2);overflow:hidden;background:var(--bg);border:1px solid var(--line2);box-shadow:inset 0 2px 6px rgba(0,0,0,.28)}
+.track .seg{height:100%;display:flex;align-items:center;padding:0 7px;font:600 var(--fs-xs)/1 var(--f-mono);overflow:hidden;white-space:nowrap;min-width:0;color:var(--bg)}
+.seg.res{background:repeating-linear-gradient(135deg,var(--st-hot) 0 5px,color-mix(in srgb,var(--st-hot) 40%,var(--hatch)) 5px 10px);color:var(--bg)}
+.seg.use{background:var(--st-hot);color:var(--bg)}
+.seg.oth{background:var(--st-stop);color:var(--bg)}
+.seg.free{background:transparent;color:var(--mute)}
+.seg.mar{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--acc) 50%,transparent) 0 3px,transparent 3px 7px);color:var(--acc);box-shadow:inset 0 0 0 1px var(--acc)}
+.seg .sl{display:block;overflow:hidden;text-overflow:ellipsis;max-width:100%;background:color-mix(in srgb,var(--bg) 82%,transparent);color:var(--fg);padding:2px 6px;border-radius:3px}
+.seg.mar .sl{color:var(--acc)}
+.ticks{position:absolute;inset:0;pointer-events:none}
+.ticks i{position:absolute;top:0;bottom:0;width:1px;background:rgba(255,255,255,.22);mix-blend-mode:normal}
+.ticks i:nth-child(odd){top:auto;height:9px}
+.axis{position:relative;height:16px;margin-top:3px;font:var(--fs-xs)/16px var(--f-mono);color:var(--faint)}
+.axis span{position:absolute;transform:translateX(-50%)}
+.axis span:first-child{transform:none}
+.legend{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-4);margin-top:var(--sp-2);font-size:var(--fs-sm);color:var(--mute)}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.legend i{width:14px;height:10px;border-radius:2px;display:inline-block;border:1px solid transparent}
+.legend i.res{background:repeating-linear-gradient(135deg,var(--st-hot) 0 3px,color-mix(in srgb,var(--st-hot) 40%,var(--hatch)) 3px 6px)}
+.legend i.use{background:var(--st-hot)}.legend i.oth{background:var(--st-stop)}
+.legend i.free{border-color:var(--line2);background:var(--bg)}.legend i.mar{border-color:var(--acc);background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--acc) 55%,transparent) 0 2px,transparent 2px 5px)}
+.legend i.park{background:var(--st-park)}
+.tight{color:var(--st-start)}
+.ram-track{position:relative;display:flex;height:22px;border-radius:var(--r-2);overflow:hidden;background:var(--bg);border:1px solid var(--line2)}
+.ram-track .seg{height:100%}
+.ram-track .held{background:repeating-linear-gradient(135deg,var(--st-park) 0 5px,color-mix(in srgb,var(--st-park) 40%,var(--hatch)) 5px 10px)}
+.ram-track .avail{background:color-mix(in srgb,var(--st-hot) 55%,var(--bg))}
+.budget{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--acc)}
+.pbar{display:flex;height:10px;border-radius:5px;overflow:hidden;background:var(--bg);gap:1px;min-width:120px}
+.pbar i{display:block;height:100%}
+.pbar .p-drain{background:var(--st-drain)}.pbar .p-park{background:var(--st-park)}.pbar .p-start{background:var(--st-start)}
+.pbar .p-total{background:var(--st-hot)}
+.kv{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:5px var(--sp-4);margin:0}
+.kv dt{color:var(--mute);font-size:var(--fs-sm)}.kv dd{margin:0;word-break:break-word}
+
+/* ===== overview extras ====================================================================================== */
+.hot-name{font:700 var(--fs-2xl)/1 var(--f-head);letter-spacing:.02em;display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap}
+.hot-blk+.hot-blk{margin-top:var(--sp-5);padding-top:var(--sp-4);border-top:1px solid var(--line)}
+.hot-meta{display:flex;flex-wrap:wrap;gap:var(--sp-2) var(--sp-5);margin-top:var(--sp-3)}
+.hot-meta div{display:flex;flex-direction:column;gap:3px}
+.rbadges{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
+.rb{--c:var(--st-stop);display:inline-flex;align-items:center;gap:7px;padding:4px 10px;border-radius:var(--r-2);background:var(--surf2);border:1px solid var(--line);border-left:3px solid var(--c);cursor:pointer;font:var(--fs-sm)/1.2 var(--f-mono)}
+.rb:hover{border-color:var(--c)}
+.rb.b-Hot,.rb.b-Starting,.rb.b-Draining,.rb.b-Stopping,.rb.b-Failed,.rb.b-Sleeping,.rb.b-Unloaded,.rb.b-Checkpointed{border-left-color:var(--c)}
+.tl{list-style:none;margin:0;padding:0 0 0 var(--sp-4);border-left:2px solid var(--line)}
+.tl li{position:relative;padding:0 0 var(--sp-3) var(--sp-3)}
+.tl li::before{content:"";position:absolute;left:-23px;top:5px;width:10px;height:10px;border-radius:50%;background:var(--c,var(--st-stop));border:2px solid var(--surf)}
+.tl .t{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-3);align-items:baseline}
+.tl .d{color:var(--mute);font-size:var(--fs-sm);margin-top:2px;word-break:break-word}
+.k-swap{--c:var(--acc)}.k-crash,.k-swap_failed,.k-fail{--c:var(--st-fail)}.k-restart{--c:var(--st-drain)}.k-park_fallback{--c:var(--st-park)}.k-other{--c:var(--st-stop)}
+.kind{display:inline-block;padding:0 8px;border-radius:var(--r-1);border:1px solid var(--c,var(--st-stop));color:var(--c,var(--st-stop));font:600 var(--fs-xs)/1.7 var(--f-body);letter-spacing:.1em;text-transform:uppercase}
+.evt{max-width:560px;margin-top:6px}
+.evleg{display:flex;gap:var(--sp-3);font:var(--fs-xs)/1.4 var(--f-mono);color:var(--mute);margin-top:3px;flex-wrap:wrap}
+.evleg i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px}
+
+/* ===== drawer ================================================================================================ */
+#scrim{position:fixed;inset:0;background:var(--scrim);z-index:var(--z-scrim)}
+#drawer{position:fixed;top:0;right:0;bottom:0;width:min(560px,100vw);background:var(--bg2);border-left:1px solid var(--line2);box-shadow:var(--shadow);z-index:var(--z-drawer);display:flex;flex-direction:column;animation:slide .22s cubic-bezier(.2,.7,.2,1)}
+@keyframes slide{from{transform:translateX(24px);opacity:0}to{transform:none;opacity:1}}
+#drawer:focus{outline:0}
+#drawer>header{display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);border-bottom:1px solid var(--line);flex-wrap:wrap}
+#drawer>header h2{font:700 var(--fs-xl)/1.1 var(--f-head);letter-spacing:.03em;margin:0;word-break:break-all;flex:1;min-width:0}
+#dr-body{overflow:auto;padding:var(--sp-4);flex:1}
+#dr-body h4{font:600 var(--fs-xs)/1.2 var(--f-body);letter-spacing:.14em;text-transform:uppercase;color:var(--mute);margin:var(--sp-5) 0 var(--sp-2)}
+#dr-body h4:first-child{margin-top:0}
+
+/* ===== dialogs, toasts ===================================================================================== */
+dialog{border:1px solid var(--line2);border-radius:var(--r-3);background:var(--bg2);color:var(--fg);padding:var(--sp-4);max-width:min(740px,94vw);width:94vw;box-shadow:var(--shadow)}
+dialog#dlg,dialog#sess{max-width:520px}
+dialog::backdrop{background:var(--scrim)}
+dialog h2{font:700 var(--fs-xl)/1.1 var(--f-head);letter-spacing:.03em;text-transform:uppercase;margin:0 0 var(--sp-3)}
 #dlg-msg{white-space:pre-wrap;word-break:break-word}
-.keybox{width:100%;font:13px ui-monospace,Menlo,Consolas,monospace}
-dialog::backdrop{background:rgba(0,0,0,.4)}
-.verdict{font-size:16px;font-weight:600}
-@media (max-width:560px){main{padding:10px}header{padding:8px 10px}.hide-s{display:none}}
+.keybox{width:100%;font:var(--fs-md) var(--f-mono)}
+#toasts{position:fixed;right:var(--sp-4);bottom:var(--sp-4);display:flex;flex-direction:column;gap:var(--sp-2);z-index:var(--z-toast);max-width:min(440px,calc(100vw - 32px))}
+.toast{padding:var(--sp-2) var(--sp-3);border-radius:var(--r-2);background:var(--surf2);border:1px solid var(--line2);border-left:4px solid var(--st-hot);box-shadow:var(--shadow);animation:rise .25s both;word-break:break-word}
+.toast.bad{border-left-color:var(--st-fail)}
+.verdict{font:700 var(--fs-xl)/1 var(--f-head);text-transform:uppercase;letter-spacing:.04em}
+.diff .add{color:var(--st-hot)}.diff .del{color:var(--st-fail)}.diff .chg{color:var(--st-start)}
+.diff div{font:var(--fs-sm)/1.5 var(--f-mono);padding:1px 0;word-break:break-word}
+
+/* ===== config =============================================================================================== */
+.frame{border:1px solid var(--line);border-radius:var(--r-2);background:var(--field);overflow:hidden}
+.frame-h{display:flex;align-items:center;gap:var(--sp-3);padding:6px var(--sp-3);background:var(--surf2);border-bottom:1px solid var(--line);font:var(--fs-sm)/1.2 var(--f-mono);color:var(--mute)}
+.frame-h .r{margin-left:auto}
+textarea.editor{display:block;border:0;border-radius:0;min-height:460px;white-space:pre;overflow:auto;tab-size:2;background:transparent;box-shadow:none}
+textarea.editor:focus-visible{outline-offset:-2px}
+.sticky-bar{position:sticky;bottom:0;z-index:5;display:flex;flex-wrap:wrap;gap:var(--sp-2);align-items:center;margin:var(--sp-3) calc(var(--sp-4) * -1) calc(var(--sp-4) * -1);padding:var(--sp-3) var(--sp-4);background:color-mix(in srgb,var(--surf) 94%,transparent);backdrop-filter:blur(6px);border-top:1px solid var(--line);border-radius:0 0 var(--r-3) var(--r-3)}
+.history{margin-top:var(--sp-6);border-top:2px solid var(--line2);padding-top:var(--sp-4)}
+
+/* the one state map: declared after every component so it wins over their defaults */
+.b-Hot{--c:var(--st-hot)}.b-Starting{--c:var(--st-start)}.b-Draining,.b-Stopping{--c:var(--st-drain)}
+.b-Checkpointed,.b-Sleeping,.b-Unloaded{--c:var(--st-park)}.b-Failed{--c:var(--st-fail)}.b-Stopped{--c:var(--st-stop)}
+
+/* ===== responsive =========================================================================================== */
+@media (max-width:860px){
+  .app{grid-template-columns:minmax(0,1fr)}
+  .side{position:fixed;left:0;top:0;bottom:0;width:272px;transform:translateX(-102%);transition:transform .2s;box-shadow:var(--shadow);height:auto}
+  body.nav-open .side{transform:none}
+  #burger{display:inline-flex}
+  main{padding:var(--sp-4) var(--sp-3) 96px}
+}
+@media (max-width:560px){
+  .bar-top{padding:var(--sp-2) var(--sp-3);gap:var(--sp-2)}
+  .bar-top h1{flex:1;font-size:var(--fs-lg);margin:0}
+  .chips{order:9;flex:1 1 100%;flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px;scrollbar-width:none}
+  .chips .sc{flex:none}
+  .stamp{display:none}
+  .hide-s{display:none}
+  .only-s{display:block}
+  .sub{white-space:normal;max-width:30ch}
+  .phead h2{font-size:var(--fs-xl)}
+  .grid2{grid-template-columns:minmax(0,1fr)}
+  th,td{padding:7px var(--sp-2)}
+  .hot-name{font-size:var(--fs-xl)}
+  .tw.tall{max-height:70vh}
+  #toasts{left:var(--sp-3);right:var(--sp-3);bottom:var(--sp-3);max-width:none}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation:none!important;transition:none!important}
+}
 </style>
 </head>
 <body>
-<header>
-  <h1>vram-router</h1>
-  <nav role="tablist" id="tabs"></nav>
-  <label class="tok">token <input id="token" type="password" size="14" autocomplete="off" placeholder="admin token"></label>
-  <label class="tok">actor <input id="actor" type="text" size="8" autocomplete="off" placeholder="admin" maxlength="64"></label>
-  <span class="mute" id="stamp"></span>
-</header>
-<div id="banner"></div>
-<main id="main"></main>
+<div class="app">
+  <aside class="side" id="side" aria-label="Navigation">
+    <div class="brand"><span class="mark" aria-hidden="true"></span><div><b>vram-router</b><small id="ver">management</small></div></div>
+    <nav class="nav" id="nav" aria-label="Main"></nav>
+    <div class="foot" id="foot"></div>
+  </aside>
+  <div class="col">
+    <header class="bar-top" id="statusbar">
+      <button class="btn sm ghost" id="burger" aria-label="Open navigation" aria-expanded="false" aria-controls="side">Menu</button>
+      <h1 id="ptitle">Overview</h1>
+      <div class="chips" id="chips" role="status" aria-live="off"></div>
+      <span class="stamp" id="stamp"></span>
+      <button class="btn sm" id="sessbtn" aria-haspopup="dialog">Session</button>
+    </header>
+    <main id="main">
+      <div id="banner" role="alert"></div>
+    </main>
+  </div>
+</div>
+<div id="scrim" hidden></div>
+<aside id="drawer" role="dialog" aria-modal="false" aria-labelledby="dr-title" tabindex="-1" hidden>
+  <header><h2 id="dr-title"></h2><span id="dr-badge"></span><button class="btn sm" id="dr-close" aria-label="Close details">Close</button></header>
+  <div id="dr-body"></div>
+</aside>
+<div id="toasts" role="status" aria-live="polite"></div>
 <dialog id="edlg"></dialog>
-<dialog id="dlg"><form method="dialog"><p id="dlg-msg"></p><p style="text-align:right"><button class="btn" value="no">Cancel</button> <button class="btn primary" value="yes">Confirm</button></p></form></dialog>
+<dialog id="dlg"><form method="dialog"><p id="dlg-msg"></p><div class="actions" style="justify-content:flex-end"><button class="btn" value="no">Cancel</button><button class="btn primary" value="yes">Confirm</button></div></form></dialog>
+<dialog id="sess" aria-labelledby="sess-h"><form method="dialog">
+  <h2 id="sess-h">Session</h2>
+  <p class="mute">Kept in this browser tab only (sessionStorage). The actor is a free-text label sent as x-admin-actor for the audit log; it is not an authenticated identity.</p>
+  <div class="fgrid">
+    <label class="lab">admin token<input id="token" type="password" autocomplete="off" placeholder="admin token"></label>
+    <label class="lab">actor<input id="actor" type="text" autocomplete="off" placeholder="admin" maxlength="64"></label>
+  </div>
+  <div class="actions" style="justify-content:flex-end"><button class="btn primary" value="ok">Done</button></div>
+</form></dialog>
 <script>
 "use strict";
+window.addEventListener("error", function (e) { try { console.log("JSERR " + e.message); } catch (x) { /* none */ } });
 /* ===== 1. state and helpers ================================================================================ */
+var NAV = [
+  ["Overview", [["overview", "Overview"]]],
+  ["Routing", [["aliases", "Aliases"], ["models", "Models"], ["test", "Test route"]]],
+  ["Activity", [["traffic", "Traffic"], ["events", "Events"]]],
+  ["Admin", [["config", "Config"], ["keys", "Keys"], ["maintenance", "Maintenance"]]]
+];
+var HREF = {overview: "#/overview", aliases: "#/aliases", models: "#/models", test: "#/test", traffic: "#/traffic", events: "#/events", config: "#/config", keys: "#/keys", maintenance: "#/maintenance"};
+var TITLES = {overview: "Overview", aliases: "Aliases", models: "Models", test: "Test route", traffic: "Traffic", events: "Events", config: "Config", keys: "Keys", maintenance: "Maintenance and audit"};
 var state = {
-  tab: "dashboard", status: null, aliases: null, error: null, notice: null, test: null, testErr: null, busy: {}, rendered: null,
-  cfg: {text: "", orig: "", loaded: false, report: null, applied: null, err: null, history: [], busy: false},
-  keys: null, traffic: [], tf: {alias: "", cls: "", fb: false, auto: true}, events: null, audit: null, maint: null
+  route: "overview", arg: "", status: null, aliases: null, error: null, stamp: 0, loading: false,
+  keys: null, events: null, audit: null, maint: null, traffic: [],
+  tf: {alias: "", cls: "", fb: false, auto: true, compact: false},
+  cfg: {text: "", orig: "", loaded: false, report: null, applied: null, err: null, history: [], busy: false, draft: null},
+  busy: {}, drawer: null, routeNow: {}, test: null, testErr: null, testAlias: "",
+  am: {q: "", strat: ""}, mm: {q: ""}, collapsed: {remote: true}
 };
-var TABS = [["dashboard", "Dashboard"], ["models", "Models"], ["config", "Config"], ["keys", "Keys"], ["traffic", "Traffic"], ["ops", "Operations"], ["test", "Test route"]];
-/* tabs holding user input are built once and only updated afterwards, so the 2 s refresh never wipes what is typed */
-var STICKY = {config: true, test: true, traffic: true, ops: true};
 var PARKED = ["Unloaded", "Checkpointed", "Sleeping"];
+var TRANSIENT = ["Starting", "Draining", "Stopping"];
+var TIERS = [["gpu_resident", "GPU resident"], ["gpu_exclusive", "GPU exclusive"], ["always_on_cpu", "Always on (CPU)"], ["remote", "Remote"]];
 
 function h(tag, attrs) {
   var el = document.createElement(tag);
@@ -113,11 +381,9 @@ function $(id) { return document.getElementById(id); }
 function mib(n) { return n == null ? "n/a" : n >= 1024 ? (n / 1024).toFixed(1) + " GiB" : n + " MiB"; }
 function js(v) { return JSON.stringify(v); }
 function csv(s) { return String(s || "").split(",").map(function (x) { return x.trim(); }).filter(Boolean); }
-function none(v) { return v == null || v === "" || (Array.isArray(v) && !v.length) ? "none" : v; }
-function kvText(o) {
-  var k = Object.keys(o || {});
-  return k.length ? k.map(function (x) { return x + "=" + o[x]; }).join(", ") : "none";
-}
+function list(v) { return Array.isArray(v) ? v.join(", ") : String(v == null ? "" : v); }
+function isEmpty(v) { return v == null || v === "" || (Array.isArray(v) && !v.length) || (typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length); }
+function kvText(o) { return Object.keys(o || {}).map(function (x) { return x + "=" + o[x]; }).join(", "); }
 function canon(v) {
   if (Array.isArray(v)) return v.map(canon);
   if (v && typeof v === "object") { var o = {}; Object.keys(v).sort().forEach(function (k) { o[k] = canon(v[k]); }); return o; }
@@ -127,7 +393,15 @@ function same(a, b) { return js(canon(a)) === js(canon(b)); }
 function fmtTime(ms) { return ms ? new Date(ms).toLocaleTimeString() : "never"; }
 function fmtDate(ms) { return ms ? new Date(ms).toLocaleString() : "n/a"; }
 function ms(n) { return n == null ? "-" : n + " ms"; }
-
+function rel(t) {
+  if (!t) return "never";
+  var d = Math.max(0, Date.now() - t) / 1000;
+  if (d < 5) return "just now";
+  if (d < 60) return Math.floor(d) + "s ago";
+  if (d < 3600) return Math.floor(d / 60) + "m ago";
+  if (d < 86400) return Math.floor(d / 3600) + "h ago";
+  return Math.floor(d / 86400) + "d ago";
+}
 function token() { try { return sessionStorage.getItem("vr_token") || ""; } catch (e) { return ""; } }
 function actor() { try { return sessionStorage.getItem("vr_actor") || ""; } catch (e) { return ""; } }
 /* JSON in/out by default; opts.text sends a raw TOML body, opts.raw returns the response text */
@@ -143,7 +417,7 @@ async function api(path, opts) {
   var raw = await r.text();
   var body = raw;
   if (!opts.raw) { try { body = raw ? JSON.parse(raw) : null; } catch (e) { body = null; } }
-  if (r.status === 401) throw new Error("unauthorized: enter the admin token above");
+  if (r.status === 401) { var u = new Error("unauthorized: open Session and enter the admin token"); u.status = 401; throw u; }
   if (!r.ok) {
     var b = (typeof body === "object" && body) || {};
     var e2 = new Error(b.error || (b.errors && b.errors.join("; ")) || ("HTTP " + r.status));
@@ -152,22 +426,36 @@ async function api(path, opts) {
   }
   return body;
 }
-
 function badge(s) { return h("span", {class: "badge b-" + s}, s); }
-function stateBadges(b, info) {
-  var out = [badge(b.state)];
-  if (b.config_stale) out.push(" ", h("span", {class: "badge b-stale", title: "running with an older launch config; the new one applies at the next start"}, "config_stale"));
-  if (b.removed) out.push(" ", h("span", {class: "badge b-removed", title: "removed from the config; stops once idle"}, "removed"));
-  if (b.suppressed) out.push(" ", h("span", {class: "badge b-Draining", title: "evicted by an exclusive model"}, "suppressed"));
+function chip(text, cls, title) { return h("span", {class: "chip " + (cls || ""), title: title || null}, text); }
+function chips(arr) { return (arr || []).map(function (x) { return chip(x); }); }
+function kvDl(rows) {
+  var dl = h("dl", {class: "kv"});
+  rows.forEach(function (p) { if (p) { dl.appendChild(h("dt", null, p[0])); dl.appendChild(h("dd", null, p[1])); } });
+  return dl;
+}
+function lbl(text) { return h("span", {class: "lbl"}, text); }
+function empty(text) { return h("div", {class: "empty"}, text); }
+function pips(inflight, max) {
+  var n = Math.min(Math.max(max || 1, 1), 16), els = [];
+  for (var i = 0; i < n; i++) els.push(h("span", {class: "pip" + (i < inflight ? " lit" : "")}));
+  return h("span", {class: "pips", role: "img", "aria-label": inflight + " of " + (max || 1) + " slots busy"}, els);
+}
+function flagChips(b, info) {
+  var out = [];
+  if (b.config_stale) out.push(chip("stale", "stale", "config_stale: running with an older launch config; the new one applies at the next start"));
+  if (b.removed) out.push(chip("removed", "removed", "removed from the config; stops once idle"));
+  if (info && info.rideable) out.push(chip("rideable", "", "ride aliases may use it without ever swapping"));
+  if (info && info.listed === false) out.push(chip("unlisted", "", "hidden from /v1/models"));
+  if (b.suppressed) out.push(chip("suppressed", "", "evicted by an exclusive model; comes back when it leaves"));
   return out;
 }
+function backendMap() { var m = {}; ((state.status || {}).backends || []).forEach(function (b) { m[b.name] = b; }); return m; }
 
-/* ===== 2. dialogs ========================================================================================== */
+/* ===== 2. dialogs and toasts =============================================================================== */
 function confirmDo(msg, fn) {
-  var dlg = $("dlg");
-  var box = $("dlg-msg");
-  clear(box);
-  add(box, msg);
+  var dlg = $("dlg"), box = $("dlg-msg");
+  clear(box); add(box, msg);
   if (typeof dlg.showModal !== "function") { if (window.confirm(box.textContent)) fn(); return; }
   dlg.returnValue = "";
   dlg.onclose = function () { if (dlg.returnValue === "yes") fn(); };
@@ -175,14 +463,18 @@ function confirmDo(msg, fn) {
 }
 function openDialog(content) {
   var d = $("edlg");
-  clear(d);
-  add(d, content);
+  clear(d); add(d, content);
   if (!d.open) { if (typeof d.showModal === "function") d.showModal(); else d.setAttribute("open", ""); }
   return d;
 }
 function closeDialog() { var d = $("edlg"); if (d.open && d.close) d.close(); else d.removeAttribute("open"); clear(d); }
+function notify(ok, text) {
+  var t = h("div", {class: "toast" + (ok ? "" : " bad")}, text);
+  $("toasts").appendChild(t);
+  setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, ok ? 6000 : 12000);
+}
 
-/* ===== 3. diff rendering ==================================================================================== */
+/* ===== 3. diff rendering =================================================================================== */
 function diffLines(d) {
   var out = [];
   if (!d) return out;
@@ -211,48 +503,150 @@ function reportNode(rep) {
   var lines = diffLines(rep.diff);
   lines.forEach(function (x) { box.appendChild(h("div", {class: x[0]}, x[1])); });
   if (!lines.length && !(rep.errors || []).length) box.appendChild(h("div", {class: "mute"}, "no changes"));
-  if (rep.restart_required && rep.restart_required.length) {
-    box.appendChild(h("div", {class: "chg"}, "restart_required: " + rep.restart_required.join(", ") + " (only read at startup)"));
-  }
-  if (rep.config_stale && rep.config_stale.length) {
-    box.appendChild(h("div", {class: "chg"}, "config_stale: " + rep.config_stale.join(", ") + " (running backends keep their old launch config until the next start)"));
-  }
+  if (rep.restart_required && rep.restart_required.length) box.appendChild(h("div", {class: "chg"}, "restart_required: " + rep.restart_required.join(", ") + " (only read at startup)"));
+  if (rep.config_stale && rep.config_stale.length) box.appendChild(h("div", {class: "chg"}, "config_stale: " + rep.config_stale.join(", ") + " (running backends keep their old launch config until the next start)"));
   if (rep.models_added && rep.models_added.length) box.appendChild(h("div", {class: "add"}, "models added: " + rep.models_added.join(", ")));
   if (rep.models_removed && rep.models_removed.length) box.appendChild(h("div", {class: "del"}, "models removed (stop once idle): " + rep.models_removed.join(", ")));
   if (rep.backup) box.appendChild(h("div", {class: "mute"}, "previous file saved as " + rep.backup));
   return box;
 }
 
-/* ===== 4. data loading ====================================================================================== */
+/* ===== 4. data loading ===================================================================================== */
+var STAMPS = {}, SOFTERR = {};
+/* secondary resources: fetched at most every ttl ms (0 = every refresh); only an auth failure aborts the cycle */
+async function soft(key, ttl, fn) {
+  var now = Date.now();
+  if (STAMPS[key] && ttl > 0 && now - STAMPS[key] < ttl) return;
+  STAMPS[key] = now;
+  try { await fn(); delete SOFTERR[key]; } catch (e) { if (e.status === 401) throw e; SOFTERR[key] = e.message; }
+}
 async function refresh() {
+  if (state.loading) return;
+  state.loading = true;
   try {
     state.status = await api("/admin/api/status");
     state.aliases = (await api("/admin/api/aliases")).aliases;
-    if (state.tab === "keys") state.keys = await api("/admin/api/keys");
-    if (state.tab === "traffic" && state.tf.auto) await loadTraffic();
-    if (state.tab === "ops") await loadOps();
+    var r = state.route;
+    await soft("keys", r === "keys" ? 0 : 10000, async function () { state.keys = await api("/admin/api/keys"); });
+    var live = r === "overview" || r === "events" || r === "maintenance";
+    await soft("events", live ? 0 : 8000, async function () { state.events = (await api("/admin/api/events?limit=100")).events; });
+    await soft("maint", live ? 0 : 8000, async function () { state.maint = await api("/admin/api/maintenance"); });
+    if (r === "maintenance") await soft("audit", 0, async function () { state.audit = (await api("/admin/api/audit?limit=50")).entries; });
+    if (r === "traffic" && state.tf.auto) await soft("traffic", 0, loadTraffic);
     state.error = null;
-    $("stamp").textContent = new Date().toLocaleTimeString();
+    state.stamp = Date.now();
   } catch (e) { state.error = e.message; }
+  state.loading = false;
   render();
 }
 async function loadTraffic() { state.traffic = (await api("/admin/api/traffic?limit=300")).requests; }
-async function loadOps() {
-  var r = await Promise.all([api("/admin/api/events?limit=100"), api("/admin/api/audit?limit=50"), api("/admin/api/maintenance")]);
-  state.events = r[0].events; state.audit = r[1].entries; state.maint = r[2];
-}
-function notify(ok, text) { state.notice = {ok: ok, text: text}; }
 
-/* ===== 5. dashboard ========================================================================================= */
-function gpuCard(g, reserve) {
-  var total = g.total_mib || 1, used = g.used_mib, free = g.free_mib;
-  var rsv = Math.min(reserve || 0, Math.max(free, 0));
-  return h("div", {class: "card"},
-    h("h2", null, "GPU " + g.index + " ", h("span", {class: "mute"}, g.uuid)),
-    h("div", {class: "bar", title: "used / reserved / free"},
-      h("i", {class: "u", style: "width:" + (100 * used / total) + "%"}),
-      h("i", {class: "r", style: "width:" + (100 * rsv / total) + "%"})),
-    h("div", {class: "legend"}, h("span", null, "used " + mib(used)), h("span", null, "reserved " + mib(rsv)), h("span", null, "free " + mib(free)), h("span", null, "total " + mib(g.total_mib))));
+/* ===== 5. status bar and navigation ======================================================================== */
+function hotModels() {
+  var s = state.status || {}, out = [];
+  (s.backends || []).forEach(function (b) { if (b.tier === "gpu_exclusive" && b.state === "Hot") out.push(b); });
+  return out;
+}
+function statusChip(k, v, cls, href, title) {
+  var inner = [h("span", {class: "k"}, k), v];
+  return href ? h("a", {class: "sc " + (cls || ""), href: href, title: title || null}, inner) : h("span", {class: "sc " + (cls || ""), title: title || null}, inner);
+}
+function renderBar() {
+  var s = state.status, box = clear($("chips"));
+  $("ptitle").textContent = TITLES[state.route] || "Overview";
+  document.title = (TITLES[state.route] || "") + " - vram-router";
+  $("stamp").textContent = state.stamp ? "refreshed " + new Date(state.stamp).toLocaleTimeString() : "";
+  if (!s) return;
+  var hot = hotModels(), models = s.models || {};
+  if (hot.length) {
+    var b = hot[0], mx = (models[b.name] || {}).max_concurrency || 1;
+    box.appendChild(statusChip("hot", [h("span", {class: "led on b-Hot" + (b.in_flight ? " pulse" : "")}), " ", h("strong", null, b.name), " ", h("span", {class: "num"}, b.in_flight + "/" + mx)], "", "#/models/" + encodeURIComponent(b.name), "hot exclusive model: in-flight / slots"));
+  } else box.appendChild(statusChip("hot", h("span", {class: "mute"}, "none"), ""));
+  var tr = (s.backends || []).filter(function (x) { return TRANSIENT.indexOf(x.state) >= 0; });
+  if (tr.length) box.appendChild(statusChip("swap", [h("span", {class: "led on pulse b-Draining"}), " ", tr.map(function (x) { return x.name + " " + x.state.toLowerCase(); }).join(", ")], "swap", "#/events", "a start/stop/drain is in progress"));
+  var mt = state.maint;
+  if (mt) box.appendChild(statusChip("maint", mt.on ? "ON" : "off", mt.on ? "warn" : "", "#/maintenance", "maintenance mode"));
+  var k = state.keys;
+  if (k) box.appendChild(statusChip("auth", k.auth_enabled ? "on" : "off", k.auth_enabled ? "" : "warn", "#/keys", k.auth_enabled ? "gateway authentication is on" : "no keys configured: the gateway is open"));
+  var stale = (s.backends || []).filter(function (x) { return x.config_stale; }).length;
+  var rr = ((s.config || {}).restart_required || []).length;
+  if (stale) box.appendChild(statusChip("stale", h("span", {class: "num"}, String(stale)), "warn", "#/models", "backends running with an older launch config (config_stale)"));
+  if (rr) box.appendChild(statusChip("restart", h("span", {class: "num"}, String(rr)), "warn", "#/config", "config items that are only read at startup (restart_required)"));
+}
+function renderNav() {
+  var nav = clear($("nav"));
+  var s = state.status;
+  var counts = {aliases: s && state.aliases ? state.aliases.length : null, models: s ? (s.backends || []).length : null};
+  NAV.forEach(function (g) {
+    var id = "g-" + g[0];
+    var box = h("div", {class: "grp", role: "tablist", "aria-orientation": "vertical", "aria-labelledby": id}, h("span", {class: "lbl", id: id}, g[0]));
+    g[1].forEach(function (it) {
+      var sel = state.route === it[0];
+      box.appendChild(h("a", {href: HREF[it[0]], role: "tab", "aria-selected": String(sel), "aria-current": sel ? "page" : null},
+        it[1] + (it[0] === "maintenance" ? " + audit" : ""), counts[it[0]] != null ? h("span", {class: "cnt"}, String(counts[it[0]])) : null));
+    });
+    nav.appendChild(box);
+  });
+  var f = $("foot");
+  if (s) f.textContent = (s.swap_count || 0) + " swaps, last " + (s.swap_count ? s.last_swap_ms + " ms" : "n/a");
+}
+function setNav(open) {
+  document.body.classList.toggle("nav-open", open);
+  $("burger").setAttribute("aria-expanded", String(open));
+  if (open) { $("scrim").hidden = false; } else if (!state.drawer) { $("scrim").hidden = true; }
+}
+
+/* ===== 6. overview ========================================================================================= */
+function gpuIndexOf(key, allKeys) {
+  var m = /(\d+)$/.exec(key);
+  if (m) return Number(m[1]);
+  return allKeys.indexOf(key);
+}
+function laneNode(g, s) {
+  var total = g.total_mib || 1, used = Math.max(0, g.used_mib || 0), free = Math.max(0, g.free_mib || 0);
+  var models = s.models || {}, bm = backendMap();
+  var keys = {};
+  Object.keys(models).forEach(function (n) { Object.keys(models[n].reserved_vram_mib || {}).forEach(function (k) { keys[k] = 1; }); });
+  var allKeys = Object.keys(keys).sort();
+  var resident = 0, resNames = [], hotName = null;
+  Object.keys(models).forEach(function (n) {
+    var m = models[n], rv = m.reserved_vram_mib || {};
+    Object.keys(rv).forEach(function (k) {
+      if (gpuIndexOf(k, allKeys) !== g.index) return;
+      if (m.tier === "gpu_resident") { resident += rv[k]; resNames.push(n); }
+    });
+  });
+  hotModels().forEach(function (b) { hotName = hotName ? hotName + " + " + b.name : b.name; });
+  resident = Math.min(resident, used);
+  var rest = used - resident;
+  var margin = Math.min(s.vram_reserve_mib || 0, free), freeSeg = free - margin;
+  function pct(v) { return (100 * v / total).toFixed(2) + "%"; }
+  function seg(cls, v, label, title) {
+    if (v <= 0) return null;
+    var wide = 100 * v / total > 11;
+    return h("div", {class: "seg " + cls, style: "width:" + pct(v), title: title + ": " + mib(v)}, wide ? h("span", {class: "sl"}, label) : "");
+  }
+  var tick = [], axis = [];
+  for (var t = 0; t <= total; t += 4096) {
+    if (t > 0) tick.push(h("i", {style: "left:" + pct(t)}));
+    axis.push(h("span", {style: "left:" + pct(t)}, String(t / 1024)));
+  }
+  var tightNote = free < (s.vram_reserve_mib || 0);
+  return h("div", {class: "lane"},
+    h("div", {class: "lane-h"}, h("b", null, "GPU " + g.index), h("span", {class: "mute mono"}, g.uuid || ""),
+      h("span", {class: "r"}, h("span", {class: "num"}, mib(used)), " / ", h("span", {class: "num"}, mib(total)), " used", tightNote ? h("span", {class: "tight"}, " - tight") : null)),
+    h("div", {class: "track", role: "img", "aria-label": "GPU " + g.index + ": " + mib(used) + " used, " + mib(free) + " free of " + mib(total)},
+      seg("res", resident, "resident", "resident reserve (" + resNames.join(", ") + ")"),
+      seg(hotName ? "use" : "oth", rest, hotName || "other used", hotName ? "hot " + hotName + " and other used" : "used by other processes"),
+      seg("free", freeSeg, "free", "free"),
+      seg("mar", margin, "margin", "safety margin (vram_reserve_mib)"),
+      h("div", {class: "ticks"}, tick)),
+    h("div", {class: "axis"}, axis, h("span", {style: "right:0;left:auto;transform:none"}, "GiB")),
+    h("div", {class: "legend"},
+      h("span", null, h("i", {class: "res"}), "resident ", h("b", {class: "num"}, mib(resident))),
+      h("span", {title: "used minus resident reserves: the hot model plus any other process on the card"}, h("i", {class: hotName ? "use" : "oth"}), (hotName ? hotName + " + other" : "other used") + " ", h("b", {class: "num"}, mib(rest))),
+      h("span", null, h("i", {class: "free"}), "free ", h("b", {class: "num"}, mib(freeSeg))),
+      h("span", null, h("i", {class: "mar"}), "margin ", h("b", {class: "num"}, mib(margin) + (tightNote ? " of " + mib(s.vram_reserve_mib) : "")))));
 }
 /* RAM that parked backends (unloaded / checkpointed / sleeping) still hold in the host, estimated from each model's host_ram_mib */
 function parkedRam(s) {
@@ -262,36 +656,93 @@ function parkedRam(s) {
   });
   return {mib: total, names: names};
 }
-function renderDashboard(root) {
+function ramNode(s) {
+  var pr = parkedRam(s), avail = s.mem_available_mib || 0, budget = s.mem_budget_mib || 0;
+  var scale = Math.max(avail + pr.mib, budget, 1);
+  function pct(v) { return (100 * v / scale).toFixed(2) + "%"; }
+  return h("div", null,
+    h("div", {class: "ram-track", role: "img", "aria-label": "host RAM: " + mib(avail) + " available, budget " + mib(budget) + ", parked held " + mib(pr.mib)},
+      h("div", {class: "seg held", style: "width:" + pct(pr.mib), title: "held by parked backends (estimate): " + mib(pr.mib)}),
+      h("div", {class: "seg avail", style: "width:" + pct(avail), title: "available: " + mib(avail)}),
+      h("div", {class: "budget", style: "left:" + pct(budget), title: "budget " + mib(budget)})),
+    h("div", {class: "legend"},
+      h("span", null, h("i", {class: "park"}), "parked held (est.) ", h("b", {class: "num"}, mib(pr.mib))),
+      h("span", null, h("i", {class: "use"}), "available ", h("b", {class: "num"}, mib(avail))),
+      h("span", null, h("i", {class: "mar"}), "budget ", h("b", {class: "num"}, mib(budget)))),
+    pr.names.length ? h("p", {class: "mute", style: "margin:8px 0 0;font-size:12px"}, "held by: " + pr.names.join(", ")) : null);
+}
+function eventKindClass(e) {
+  if (e.kind === "swap" || e.kind === "restart" || e.kind === "park_fallback" || e.kind === "crash" || e.kind === "swap_failed") return "k-" + e.kind;
+  return e.ok === false ? "k-fail" : "k-other";
+}
+function phaseBar(e) {
+  var p = e.phases_ms;
+  if (!p) return null;
+  var keys = ["drain", "park", "start"].filter(function (k) { return p[k] != null; });
+  var tot = keys.reduce(function (a, k) { return a + p[k]; }, 0);
+  if (!tot) return null;
+  return h("div", {class: "evt"},
+    h("div", {class: "pbar", role: "img", "aria-label": "phases: " + phasesText(p)}, keys.map(function (k) { return h("i", {class: "p-" + k, style: "width:" + Math.max(2, 100 * p[k] / tot).toFixed(1) + "%", title: k + " " + p[k] + " ms"}); })),
+    h("div", {class: "evleg"}, keys.map(function (k) { return h("span", null, h("i", {class: "p-" + k, style: "background:var(--st-" + (k === "drain" ? "drain" : k === "park" ? "park" : "start") + ")"}), k + " ", h("b", null, p[k] + " ms")); })));
+}
+function phasesText(p) { return p ? Object.keys(p).map(function (k) { return k + " " + p[k] + " ms"; }).join(", ") : ""; }
+function eventItem(e, full) {
+  return h("li", {class: eventKindClass(e)},
+    h("div", {class: "t"}, h("span", {class: "kind"}, e.kind), e.model ? h("strong", null, e.model) : null,
+      e.from && e.from !== "none" ? h("span", {class: "mute"}, "from " + e.from) : null,
+      e.total_ms != null ? h("span", {class: "num mute"}, e.total_ms + " ms") : null,
+      h("span", {class: "mute num", title: fmtDate(e.time_ms)}, rel(e.time_ms))),
+    e.detail ? h("div", {class: "d" + (e.ok === false ? " err" : "")}, e.detail) : null,
+    full ? phaseBar(e) : null);
+}
+function buildOverview(root) {
+  root.appendChild(h("div", {id: "ov-warn"}));
+  root.appendChild(h("section", {class: "card"}, h("h3", null, "GPU lanes", h("span", {class: "r mute"}, "VRAM per card, 4 GiB ticks")), h("div", {id: "ov-lanes"})));
+  root.appendChild(h("div", {class: "grid2"},
+    h("section", {class: "card"}, h("h3", null, "Hot now"), h("div", {id: "ov-hot"})),
+    h("section", {class: "card"}, h("h3", null, "Host RAM"), h("div", {id: "ov-ram"}))));
+  root.appendChild(h("section", {class: "card", style: "margin-top:16px"}, h("h3", null, "Resident and always-on", h("span", {class: "r"}, h("a", {href: "#/models"}, "all models"))), h("div", {id: "ov-res"})));
+  root.appendChild(h("section", {class: "card"}, h("h3", null, "Latest events", h("span", {class: "r"}, h("a", {href: "#/events"}, "timeline"))), h("div", {id: "ov-ev"})));
+}
+function updateOverview() {
   var s = state.status;
-  var gpus = s.gpus || [];
-  var pr = parkedRam(s);
   var rr = (s.config || {}).restart_required || [];
-  if (rr.length) root.appendChild(h("div", {class: "warnbox"}, "restart_required: " + rr.join(", ") + " changed in the config but is only read at startup."));
-  root.appendChild(h("div", {class: "grid"},
-    gpus.length ? gpus.map(function (g) { return gpuCard(g, s.vram_reserve_mib); }) : h("div", {class: "card mute"}, "no GPU data"),
-    h("div", {class: "card"}, h("h2", null, "Host RAM"),
-      h("dl", {class: "kv"},
-        h("dt", null, "available"), h("dd", null, mib(s.mem_available_mib)),
-        h("dt", null, "budget"), h("dd", null, mib(s.mem_budget_mib)),
-        h("dt", null, "VRAM reserve"), h("dd", null, mib(s.vram_reserve_mib)),
-        h("dt", null, "parked RAM held (est.)"), h("dd", null, pr.names.length ? mib(pr.mib) + " (" + pr.names.join(", ") + ")" : "none parked"),
-        h("dt", null, "last swap"), h("dd", null, s.swap_count ? s.last_swap_ms + " ms" : "none yet"),
-        h("dt", null, "swaps"), h("dd", null, String(s.swap_count))))));
-  var rows = (s.backends || []).map(function (b) {
-    var info = (s.models || {})[b.name] || {};
-    return h("tr", null,
-      h("td", null, h("strong", null, b.name)), h("td", {class: "hide-s"}, b.tier), h("td", null, stateBadges(b, info)),
-      h("td", null, String(b.in_flight)), h("td", {class: "hide-s"}, none(info.capabilities).toString().split(",").join(", ")),
-      h("td", {class: "err"}, b.last_error || ""));
+  var w = clear($("ov-warn"));
+  if (rr.length) w.appendChild(h("div", {class: "warnbox"}, "restart_required: " + rr.join(", ") + " changed in the config but is only read at startup."));
+  var lanes = clear($("ov-lanes"));
+  (s.gpus || []).forEach(function (g) { lanes.appendChild(laneNode(g, s)); });
+  if (!(s.gpus || []).length) lanes.appendChild(empty("No GPU data reported."));
+  var hot = clear($("ov-hot")), hm = hotModels(), models = s.models || {};
+  if (!hm.length) hot.appendChild(empty("No exclusive model is hot. The next request starts one."));
+  hm.forEach(function (b) {
+    var m = models[b.name] || {};
+    hot.appendChild(h("div", {class: "hot-blk"},
+      h("div", {class: "hot-name"}, h("a", {href: "#/models/" + encodeURIComponent(b.name), style: "text-decoration:none"}, b.name), badge(b.state), flagChips(b, m)),
+      h("div", {class: "hot-meta"},
+        h("div", null, lbl("slots"), h("span", null, pips(b.in_flight, m.max_concurrency), " ", h("span", {class: "num"}, b.in_flight + "/" + (m.max_concurrency || 1)))),
+        h("div", null, lbl("park"), h("span", {class: "num"}, m.park ? m.park + (m.park_verified ? "" : " (unverified)") : "default")),
+        h("div", null, lbl("idle ttl"), h("span", {class: "num"}, m.ttl_idle_s ? m.ttl_idle_s + " s" : "off")),
+        m.host_ram_mib ? h("div", null, lbl("host ram"), h("span", {class: "num"}, mib(m.host_ram_mib))) : null)));
   });
-  root.appendChild(h("div", {class: "card"}, h("h2", null, "Backends"), h("div", {class: "tw"},
-    h("table", null, h("thead", null, h("tr", null, ["name", "tier", "state", "in-flight", "capabilities", "last error"].map(function (x, i) { return h("th", {class: i === 1 || i === 4 ? "hide-s" : ""}, x); }))), h("tbody", null, rows)))));
+  clear($("ov-ram")).appendChild(ramNode(s));
+  var res = clear($("ov-res"));
+  var bs = (s.backends || []).filter(function (b) { return b.tier === "gpu_resident" || b.tier === "always_on_cpu"; });
+  var remotes = (s.backends || []).filter(function (b) { return b.tier === "remote"; }).length;
+  var wrap = h("div", {class: "rbadges"}, bs.map(function (b) {
+    return h("button", {class: "rb b-" + b.state, style: "color:inherit", title: b.name + ": " + b.state + (b.last_error ? " - " + b.last_error : ""), onclick: function () { openDrawer("model", b.name); }},
+      h("span", {class: "led on b-" + b.state}), b.name, b.in_flight ? h("span", {class: "num mute"}, "x" + b.in_flight) : null);
+  }));
+  if (bs.length) res.appendChild(wrap); else res.appendChild(empty("No resident backends configured."));
+  if (remotes) res.appendChild(h("p", {class: "mute", style: "margin:12px 0 0;font-size:12px"}, "+ " + remotes + " remote backend" + (remotes > 1 ? "s" : "") + " (see Models)"));
+  var ev = clear($("ov-ev"));
+  var le = (state.events || []).slice(0, 5);
+  if (le.length) ev.appendChild(h("ul", {class: "tl"}, le.map(function (e) { return eventItem(e, false); })));
+  else ev.appendChild(empty("No events yet: swaps, crashes and restarts show up here."));
 }
 
-/* ===== 6. models and aliases (with structured edit forms) =================================================== */
+/* ===== 7. models =========================================================================================== */
 async function act(name, what) {
-  state.busy[name] = true; state.notice = null; render();
+  state.busy[name] = true; render();
   try {
     var r = await api("/admin/api/models/" + encodeURIComponent(name) + "/" + what, {method: "POST"});
     notify(true, what + " " + name + ": ok, state " + r.state + (r.waited_ms != null ? " (" + r.waited_ms + " ms)" : ""));
@@ -301,58 +752,214 @@ async function act(name, what) {
   delete state.busy[name];
   await refresh();
 }
-
-function modelCard(b, info) {
-  info = info || {};
-  var remote = b.tier === "remote", busy = !!state.busy[b.name];
-  var transient = ["Starting", "Draining", "Stopping"].indexOf(b.state) >= 0;
-  var hint = "";
-  if (remote) hint = "remote backend: cannot be started or stopped here";
-  else if (b.suppressed) hint = "suppressed: evicted by an exclusive model; it comes back when that model leaves";
-  else if (b.state === "Draining") hint = "draining: waiting for in-flight requests to finish";
-  else if (b.in_flight > 0 && b.state === "Hot") hint = "stop will drain " + b.in_flight + " in-flight request(s) first and is refused (409) on timeout";
-  var kv = [
-    ["tier", b.tier], ["capabilities", none(info.capabilities).toString().split(",").join(", ")], ["slots", String(info.max_concurrency)],
-    ["rideable", info.rideable ? "yes" : "no"], ["ttl idle", info.ttl_idle_s ? info.ttl_idle_s + " s" : "off"], ["park", (info.park || "default") + (info.park && !info.park_verified ? " (not verified: stop is used)" : "")],
-    ["host RAM", info.host_ram_mib ? mib(info.host_ram_mib) : "none"],
-    ["depends on", none(info.depends_on).toString().split(",").join(", ")], ["VRAM reserved", kvText(info.reserved_vram_mib)],
-    ["min free", kvText(info.min_free_mib)], ["profiles", none(info.profiles).toString().split(",").join(", ")],
-    ["listed", info.listed === false ? "no" : "yes"]
-  ];
-  var dl = h("dl", {class: "kv"});
-  kv.forEach(function (p) { dl.appendChild(h("dt", null, p[0])); dl.appendChild(h("dd", null, p[1])); });
-  return h("div", {class: "card"},
-    h("h2", null, b.name, " ", stateBadges(b, info)),
-    dl,
-    b.last_error ? h("p", {class: "err"}, "last error: " + b.last_error) : null,
-    hint ? h("p", {class: "mute"}, hint) : null,
-    h("p", {class: "actions"},
-      h("button", {class: "btn", disabled: remote || busy || transient || b.state === "Hot",
-        onclick: function () { confirmDo("Start " + b.name + "? Running exclusive models may be stopped to make room.", function () { act(b.name, "start"); }); }}, "Start"),
-      h("button", {class: "btn danger", disabled: remote || busy || transient || b.state === "Stopped",
-        onclick: function () { confirmDo("Stop " + b.name + "? In-flight requests are drained first.", function () { act(b.name, "stop"); }); }}, "Stop"),
-      h("button", {class: "btn", onclick: function () { modelForm(b.name, info); }}, "Edit"),
-      h("button", {class: "btn danger", onclick: function () { deleteWithPreview("/admin/api/config/models/" + encodeURIComponent(b.name), "Delete model " + b.name); }}, "Delete")));
+function buildModels(root) {
+  var q = h("input", {type: "search", placeholder: "filter models", "aria-label": "filter models", value: state.mm.q, size: "18"});
+  q.addEventListener("input", function () { state.mm.q = q.value; updateModels(); });
+  root.appendChild(h("div", {class: "tools"}, q, h("span", {class: "mute", id: "mm-count"}), h("span", {class: "mute hide-s"}, "Click a row for details, start/stop and the edit form.")));
+  root.appendChild(h("div", {class: "card", style: "padding:0"}, h("div", {class: "tw tall", style: "border:0"},
+    h("table", {id: "mm-table"},
+      h("thead", null, h("tr", null, [["model", ""], ["state", ""], ["slots", "n"], ["park", "hide-s"], ["ttl", "hide-s n"], ["flags", "hide-s"]].map(function (x) { return h("th", {class: x[1]}, x[0]); }))),
+      h("tbody", {id: "mm-body"})))));
 }
-
-function renderModels(root) {
-  var s = state.status;
-  if (state.notice) root.appendChild(h("div", {class: state.notice.ok ? "card ok" : "banner"}, state.notice.text));
-  root.appendChild(h("div", {class: "grid"}, (s.backends || []).map(function (b) { return modelCard(b, (s.models || {})[b.name]); })));
-  var rows = (state.aliases || []).map(function (a) {
-    return h("tr", null, h("td", null, h("strong", null, a.name)), h("td", null, a.strategy + (a.mode ? " (" + a.mode + ")" : "")),
-      h("td", null, none(a.targets).toString().split(",").join(", ")), h("td", null, none(a.fallbacks).toString().split(",").join(", ")),
-      h("td", null, h("code", null, kvText(a.defaults))),
-      h("td", {class: "actions"},
-        h("button", {class: "btn", onclick: function () { aliasForm(a); }}, "Edit"),
-        h("button", {class: "btn danger", onclick: function () { deleteWithPreview("/admin/api/config/aliases/" + encodeURIComponent(a.name), "Delete alias " + a.name); }}, "Delete")));
+function modelRow(b, info) {
+  var tr = h("tr", {class: "click", tabindex: "0", role: "button", "aria-label": "details for " + b.name});
+  var open = function () { openDrawer("model", b.name); };
+  tr.addEventListener("click", open);
+  tr.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } });
+  tr.appendChild(h("td", null, h("strong", null, b.name), h("span", {class: "only-s"}, flagChips(b, info)), b.last_error ? h("span", {class: "sub err", title: b.last_error}, b.last_error) : null));
+  tr.appendChild(h("td", null, badge(b.state)));
+  tr.appendChild(h("td", {class: "n"}, b.in_flight + "/" + (info.max_concurrency || 1)));
+  tr.appendChild(h("td", {class: "hide-s mute"}, info.park ? info.park + (info.park_verified ? "" : "*") : "-"));
+  tr.appendChild(h("td", {class: "hide-s n mute"}, info.ttl_idle_s ? info.ttl_idle_s + "s" : "-"));
+  tr.appendChild(h("td", {class: "wrap hide-s"}, flagChips(b, info)));
+  return tr;
+}
+function updateModels() {
+  var s = state.status, body = $("mm-body");
+  if (!body) return;
+  clear(body);
+  var q = state.mm.q.trim().toLowerCase(), shown = 0, models = s.models || {};
+  TIERS.forEach(function (t) {
+    var rows = (s.backends || []).filter(function (b) { return b.tier === t[0] && (!q || (b.name + " " + list((models[b.name] || {}).capabilities)).toLowerCase().indexOf(q) >= 0); });
+    if (!rows.length) return;
+    var closed = !!state.collapsed[t[0]] && !q;
+    var head = h("tr", {class: "gh" + (closed ? " closed" : "")}, h("td", {colspan: 6}, h("button", {"aria-expanded": String(!closed), onclick: function () { state.collapsed[t[0]] = !state.collapsed[t[0]]; updateModels(); }},
+      h("span", {class: "car"}, "▼"), t[1], h("span", {class: "mono faint"}, String(rows.length)))));
+    body.appendChild(head);
+    if (!closed) rows.forEach(function (b) { body.appendChild(modelRow(b, models[b.name] || {})); });
+    shown += rows.length;
   });
-  root.appendChild(h("div", {class: "card"}, h("h2", null, "Aliases"),
-    h("p", null, h("button", {class: "btn primary", onclick: function () { aliasForm(null); }}, "New alias")),
-    h("div", {class: "tw"},
-      h("table", null, h("thead", null, h("tr", null, ["alias", "strategy", "targets", "fallbacks", "defaults", ""].map(function (x) { return h("th", null, x); }))), h("tbody", null, rows)))));
+  if (!shown) body.appendChild(h("tr", null, h("td", {colspan: 6}, empty(q ? "No model matches this filter." : "No models configured."))));
+  $("mm-count").textContent = shown + " of " + (s.backends || []).length;
 }
 
+/* ===== 8. aliases ========================================================================================== */
+var STRATS = ["pinned", "active", "affinity", "spillover"];
+function buildAliases(root) {
+  var q = h("input", {type: "search", placeholder: "search aliases or targets", "aria-label": "search aliases", value: state.am.q, size: "26"});
+  q.addEventListener("input", function () { state.am.q = q.value; updateAliases(); });
+  root.appendChild(h("div", {class: "tools"}, q, h("span", {id: "am-chips", style: "display:contents"}), h("span", {class: "mute", id: "am-count"}),
+    h("button", {class: "btn primary", style: "margin-left:auto", onclick: function () { aliasForm(null); }}, "New alias")));
+  root.appendChild(h("div", {class: "card", style: "padding:0"}, h("div", {class: "tw tall", style: "border:0"},
+    h("table", null, h("thead", null, h("tr", null, [["alias", ""], ["strategy", ""], ["targets", ""], ["fallbacks", "hide-s"], ["defaults", "hide-s"]].map(function (x) { return h("th", {class: x[1]}, x[0]); }))),
+      h("tbody", {id: "am-body"})))));
+}
+function updateAliases() {
+  var all = state.aliases || [], body = $("am-body");
+  if (!body) return;
+  var q = state.am.q.trim().toLowerCase();
+  var counts = {};
+  all.forEach(function (a) { counts[a.strategy] = (counts[a.strategy] || 0) + 1; });
+  var ch = clear($("am-chips"));
+  [["", "all", all.length]].concat(STRATS.filter(function (x) { return counts[x]; }).map(function (x) { return [x, x, counts[x]]; })).forEach(function (c) {
+    ch.appendChild(h("button", {class: "fchip", "aria-pressed": String(state.am.strat === c[0]), onclick: function () { state.am.strat = c[0]; updateAliases(); }}, c[1], h("span", {class: "n"}, String(c[2]))));
+  });
+  var rows = all.filter(function (a) {
+    if (state.am.strat && a.strategy !== state.am.strat) return false;
+    if (q && (a.name + " " + list(a.targets) + " " + list(a.fallbacks)).toLowerCase().indexOf(q) < 0) return false;
+    return true;
+  });
+  clear(body);
+  rows.forEach(function (a) {
+    var tr = h("tr", {class: "click", tabindex: "0", role: "button", "aria-label": "details for alias " + a.name});
+    var open = function () { openDrawer("alias", a.name); };
+    tr.addEventListener("click", open);
+    tr.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } });
+    var tg = (a.targets || []).slice();
+    if (a.strategy === "active") tg = [a.mode === "ride" ? "ride the hot model" : "follows the hot model"];
+    tr.appendChild(h("td", null, h("strong", null, a.name)));
+    tr.appendChild(h("td", null, h("span", {class: "badge plain b-strat"}, a.strategy + (a.mode ? " / " + a.mode : ""))));
+    tr.appendChild(h("td", {class: "wrap"}, a.strategy === "active" ? h("span", {class: "mute"}, tg[0]) : chips(tg)));
+    tr.appendChild(h("td", {class: "hide-s wrap"}, chips(a.fallbacks)));
+    tr.appendChild(h("td", {class: "hide-s wrap"}, Object.keys(a.defaults || {}).map(function (k) { return chip(k + "=" + a.defaults[k]); }), a.defaults_profile ? chip("profile " + a.defaults_profile) : null));
+    body.appendChild(tr);
+  });
+  if (!rows.length) body.appendChild(h("tr", null, h("td", {colspan: 5}, empty(all.length ? "No alias matches these filters." : "No aliases configured. Create the first one."))));
+  $("am-count").textContent = rows.length + " of " + all.length;
+}
+
+/* ===== 9. drawer ============================================================================================ */
+var drawerSig = "";
+function openDrawer(kind, name) {
+  state.drawer = {kind: kind, name: name};
+  drawerSig = "";
+  $("drawer").hidden = false; $("scrim").hidden = false;
+  renderDrawer();
+  $("drawer").focus();
+}
+function closeDrawer() {
+  if (!state.drawer) return;
+  state.drawer = null;
+  $("drawer").hidden = true;
+  if (!document.body.classList.contains("nav-open")) $("scrim").hidden = true;
+}
+async function routeNow(name) {
+  state.routeNow[name] = {pending: true};
+  drawerSig = ""; renderDrawer();
+  try {
+    state.routeNow[name] = {res: await api("/admin/api/route-test", {method: "POST", body: {alias: name, priority: "interactive", est_tokens: 0}}), at: Date.now()};
+  } catch (e) { state.routeNow[name] = {err: e.message, at: Date.now()}; }
+  drawerSig = ""; renderDrawer();
+}
+function renderDrawer() {
+  var d = state.drawer;
+  if (!d || !state.status) return;
+  var s = state.status, models = s.models || {}, bm = backendMap();
+  var sig;
+  if (d.kind === "model") sig = js([bm[d.name], models[d.name], !!state.busy[d.name]]);
+  else sig = js([(state.aliases || []).filter(function (a) { return a.name === d.name; }), state.routeNow[d.name]]);
+  if (sig === drawerSig) return;
+  drawerSig = sig;
+  var body = clear($("dr-body")), title = $("dr-title"), bd = clear($("dr-badge"));
+  title.textContent = d.name;
+  if (d.kind === "model") drawerModel(body, bd, d.name, bm[d.name], models[d.name] || {});
+  else drawerAlias(body, bd, d.name);
+}
+function drawerModel(body, bd, name, b, info) {
+  if (!b) { body.appendChild(empty("This model is no longer in the config.")); return; }
+  bd.appendChild(badge(b.state));
+  var remote = b.tier === "remote", busy = !!state.busy[name], transient = TRANSIENT.indexOf(b.state) >= 0;
+  var hint = "";
+  if (remote) hint = "Remote backend: it cannot be started or stopped here.";
+  else if (b.suppressed) hint = "Suppressed: evicted by an exclusive model; it comes back when that model leaves.";
+  else if (b.state === "Draining") hint = "Draining: waiting for in-flight requests to finish.";
+  else if (b.in_flight > 0 && b.state === "Hot") hint = "Stop drains " + b.in_flight + " in-flight request(s) first and is refused (409) on timeout.";
+  body.appendChild(h("div", {class: "actions"},
+    h("button", {class: "btn primary", disabled: remote || busy || transient || b.state === "Hot",
+      onclick: function () { confirmDo("Start " + name + "? Running exclusive models may be stopped to make room.", function () { act(name, "start"); }); }}, "Start"),
+    h("button", {class: "btn warn", disabled: remote || busy || transient || b.state === "Stopped",
+      onclick: function () { confirmDo("Stop " + name + "? In-flight requests are drained first.", function () { act(name, "stop"); }); }}, "Stop"),
+    h("button", {class: "btn", onclick: function () { modelForm(name, info); }}, "Edit"),
+    h("button", {class: "btn danger", onclick: function () { deleteWithPreview("/admin/api/config/models/" + encodeURIComponent(name), "Delete model " + name); }}, "Delete")));
+  if (hint) body.appendChild(h("p", {class: "mute", style: "margin:4px 0 0"}, hint));
+  if (b.last_error) body.appendChild(h("div", {class: "banner", style: "margin-top:12px"}, "last error: " + b.last_error));
+  var fl = flagChips(b, info);
+  body.appendChild(h("h4", null, "Status"));
+  body.appendChild(kvDl([
+    ["tier", b.tier], ["state", badge(b.state)],
+    ["slots", h("span", null, pips(b.in_flight, info.max_concurrency), " ", h("span", {class: "num"}, b.in_flight + "/" + (info.max_concurrency || 1)))],
+    fl.length ? ["flags", fl] : null]));
+  body.appendChild(h("h4", null, "Configuration"));
+  body.appendChild(kvDl([
+    isEmpty(info.upstream_model) ? null : ["upstream", h("code", null, info.upstream_model)],
+    isEmpty(info.capabilities) ? null : ["capabilities", chips(info.capabilities)],
+    info.park ? ["park", info.park + (info.park_verified ? " (verified)" : " (not verified: stop is used)")] : null,
+    info.ttl_idle_s ? ["idle ttl", info.ttl_idle_s + " s"] : null,
+    info.host_ram_mib ? ["host RAM", mib(info.host_ram_mib)] : null,
+    isEmpty(info.reserved_vram_mib) ? null : ["VRAM reserved", kvText(info.reserved_vram_mib)],
+    isEmpty(info.min_free_mib) ? null : ["min free", kvText(info.min_free_mib)],
+    isEmpty(info.depends_on) ? null : ["depends on", (info.depends_on || []).map(function (n) { return h("button", {class: "chip link", onclick: function () { openDrawer("model", n); }}, n); })],
+    isEmpty(info.profiles) ? null : ["profiles", chips(info.profiles)],
+    info.cpu_fallback ? ["cpu fallback", info.cpu_fallback] : null,
+    info.evict_all ? ["evict_all", "yes: stops every resident while running"] : null]));
+  var using = (state.aliases || []).filter(function (a) { return (a.targets || []).indexOf(name) >= 0 || (a.fallbacks || []).indexOf(name) >= 0 || a.preferred === name; });
+  if (using.length) {
+    body.appendChild(h("h4", null, "Used by aliases"));
+    body.appendChild(h("div", null, using.map(function (a) { return h("button", {class: "chip link", onclick: function () { openDrawer("alias", a.name); }}, a.name); })));
+  }
+}
+function routeNowNode(name) {
+  var r = state.routeNow[name];
+  if (!r) return h("p", {class: "mute", style: "margin:0"}, "Computed on demand with the route-test dry run; nothing is started.");
+  if (r.pending) return h("p", {class: "mute", style: "margin:0"}, "resolving...");
+  if (r.err) return h("div", {class: "banner"}, r.err);
+  var t = r.res, rv = t.resolved || {};
+  var cls = t.verdict === "reject" ? "err" : t.verdict === "serve_now" ? "ok" : "";
+  return h("div", null,
+    h("div", {class: "verdict " + cls}, t.verdict + " ", h("span", {class: "num mute", style: "font-size:13px"}, "HTTP " + t.http_status)),
+    kvDl([rv.backend ? ["backend", h("span", null, h("button", {class: "chip link", onclick: function () { openDrawer("model", rv.backend); }}, rv.backend), " ", rv.state ? badge(rv.state) : null)] : null,
+      isEmpty(rv.fallbacks) ? null : ["fallbacks", chips(rv.fallbacks)],
+      t.would_swap ? ["would swap", "yes" + (isEmpty(t.would_stop) ? "" : ", stopping " + list(t.would_stop))] : null,
+      rv.ride ? ["ride", "yes (never swaps)"] : null]),
+    isEmpty(t.reasons) ? null : h("ul", {style: "margin:8px 0 0;padding-left:18px;color:var(--mute)"}, t.reasons.map(function (x) { return h("li", null, x); })),
+    h("p", {class: "faint", style: "margin:6px 0 0;font-size:12px"}, "resolved " + rel(r.at)));
+}
+function drawerAlias(body, bd, name) {
+  var a = (state.aliases || []).filter(function (x) { return x.name === name; })[0];
+  if (!a) { body.appendChild(empty("This alias is no longer in the config.")); return; }
+  bd.appendChild(h("span", {class: "badge plain b-strat"}, a.strategy + (a.mode ? " / " + a.mode : "")));
+  body.appendChild(h("div", {class: "actions"},
+    h("button", {class: "btn primary", onclick: function () { aliasForm(a); }}, "Edit"),
+    h("button", {class: "btn", onclick: function () { state.testAlias = name; closeDrawer(); location.hash = "#/test"; }}, "Open in Test route"),
+    h("button", {class: "btn danger", onclick: function () { deleteWithPreview("/admin/api/config/aliases/" + encodeURIComponent(name), "Delete alias " + name); }}, "Delete")));
+  function links(arr) { return arr.map(function (n) { return h("button", {class: "chip link", onclick: function () { openDrawer("model", n); }}, n); }); }
+  body.appendChild(h("h4", null, "Definition"));
+  body.appendChild(kvDl([
+    ["strategy", a.strategy],
+    a.mode ? ["mode", a.mode] : null,
+    isEmpty(a.targets) ? null : ["targets", links(a.targets)],
+    isEmpty(a.fallbacks) ? null : ["fallbacks", links(a.fallbacks)],
+    a.preferred ? ["preferred", links([a.preferred])] : null,
+    a.defaults_profile ? ["defaults profile", a.defaults_profile] : null,
+    a.overflow_context_tokens != null ? ["overflow above", h("span", {class: "num"}, a.overflow_context_tokens + " tokens")] : null,
+    a.queue_timeout_ms != null ? ["queue timeout", h("span", {class: "num"}, a.queue_timeout_ms + " ms")] : null,
+    isEmpty(a.defaults) ? null : ["defaults", h("code", null, js(a.defaults))]]));
+  body.appendChild(h("h4", null, "Routes to now"));
+  body.appendChild(h("div", {class: "actions", style: "margin-top:0"}, h("button", {class: "btn", onclick: function () { routeNow(name); }}, state.routeNow[name] ? "Re-resolve" : "Resolve now")));
+  body.appendChild(routeNowNode(name));
+}
+
+/* ===== 10. structured edit forms (dry-run diff before apply) ================================================= */
 /* A form dialog with a diff-before-apply step: "Preview" sends the request with dry_run=1 and shows the validator report and
    the diff; "Apply" only unlocks after a preview without errors, and any later edit of the form locks it again. */
 function formDialog(title, intro, formNode, buildReq, done) {
@@ -393,24 +1000,23 @@ function formDialog(title, intro, formNode, buildReq, done) {
 async function deleteWithPreview(path, label) {
   try {
     var rep = await api(path + "?dry_run=1", {method: "DELETE"});
-    if (!rep.ok) { notify(false, label + " refused by the validator: " + (rep.errors || []).join("; ")); render(); return; }
+    if (!rep.ok) { notify(false, label + " refused by the validator: " + (rep.errors || []).join("; ")); return; }
     confirmDo(label + "?\n\n" + diffText(rep), async function () {
-      try { await api(path, {method: "DELETE"}); notify(true, label + ": done"); } catch (e) { notify(false, label + " failed: " + e.message); }
-      state.keys = null;
+      try { await api(path, {method: "DELETE"}); notify(true, label + ": done"); closeDrawer(); } catch (e) { notify(false, label + " failed: " + e.message); }
+      STAMPS = {};
       await refresh();
     });
-  } catch (e) { notify(false, label + " failed: " + e.message); render(); }
+  } catch (e) { notify(false, label + " failed: " + e.message); }
 }
-function lab(text, input, cls) { return h("label", {class: cls || ""}, text, input); }
+function lab(text, input, cls) { return h("label", {class: "lab " + (cls || "")}, text, input); }
 function chk(text, checked) {
   var i = h("input", {type: "checkbox", checked: !!checked});
   return {box: h("label", {class: "chk"}, i, text), input: i};
 }
-
 function aliasForm(a) {
   var isNew = !a; a = a || {strategy: "pinned", targets: [], fallbacks: [], defaults: {}};
   var name = h("input", {type: "text", value: a.name || "", disabled: !isNew, placeholder: "alias name"});
-  var strat = h("select", null, ["pinned", "active", "affinity", "spillover"].map(function (x) { return h("option", {value: x, selected: x === a.strategy}, x); }));
+  var strat = h("select", null, STRATS.map(function (x) { return h("option", {value: x, selected: x === a.strategy}, x); }));
   var targets = h("input", {type: "text", value: (a.targets || []).join(", ")});
   var fallbacks = h("input", {type: "text", value: (a.fallbacks || []).join(", ")});
   var preferred = h("input", {type: "text", value: a.preferred || ""});
@@ -456,10 +1062,9 @@ function aliasForm(a) {
     if (show.indexOf("qTo") >= 0 && qTo.value !== "") b.queue_timeout_ms = Number(qTo.value);
     return {path: "/admin/api/config/aliases/" + encodeURIComponent(nm), method: "PUT", body: b};
   }, function (rep) {
-    closeDialog(); notify(true, "alias saved" + (a.name ? ": " + a.name : "") + " (" + diffLines(rep.diff).length + " change(s) applied, backup " + (rep.backup || "none") + ")"); refresh();
+    closeDialog(); notify(true, "alias saved" + (a.name ? ": " + a.name : "") + " (" + diffLines(rep.diff).length + " change(s) applied, backup " + (rep.backup || "none") + ")"); drawerSig = ""; refresh();
   });
 }
-
 function numMap(text, what) {
   var o = {};
   String(text || "").split(/[\n,]/).map(function (x) { return x.trim(); }).filter(Boolean).forEach(function (l) {
@@ -471,7 +1076,6 @@ function numMap(text, what) {
   return o;
 }
 function numMapText(o) { return Object.keys(o || {}).map(function (k) { return k + "=" + o[k]; }).join("\n"); }
-
 function modelForm(name, info) {
   info = info || {};
   var f = {};
@@ -497,7 +1101,7 @@ function modelForm(name, info) {
     lab("env (KEY=VALUE per line; secret-looking names are redacted and cannot be changed here)", f.env, "wide"),
     lab("min_free_mib (gpu=MiB per line)", f.min_free_mib), lab("reserved_vram_mib (gpu=MiB per line)", f.reserved_vram_mib),
     lab("profiles (JSON: name -> request parameters)", f.profiles, "wide"));
-  formDialog("Edit model " + name, "Only the fields you change are sent. Tier, driver, command and port are launch settings: edit them in the Config tab.", form, function () {
+  formDialog("Edit model " + name, "Only the fields you change are sent. Tier, driver, command and port are launch settings: edit them in the Config page.", form, function () {
     var b = {};
     function put(k, v, old) { if (!same(v, old)) b[k] = v; }
     put("upstream_model", f.upstream_model.value.trim(), info.upstream_model);
@@ -526,11 +1130,114 @@ function modelForm(name, info) {
     if (!Object.keys(b).length) throw new Error("nothing changed");
     return {path: "/admin/api/config/models/" + encodeURIComponent(name), method: "PUT", body: b};
   }, function (rep) {
-    closeDialog(); notify(true, "model " + name + " saved (backup " + (rep.backup || "none") + "); config_stale: " + (none(rep.config_stale) === "none" ? "none" : rep.config_stale.join(", "))); refresh();
+    closeDialog(); notify(true, "model " + name + " saved (backup " + (rep.backup || "none") + "); config_stale: " + (isEmpty(rep.config_stale) ? "none" : rep.config_stale.join(", "))); drawerSig = ""; refresh();
   });
 }
 
-/* ===== 7. config tab: full TOML editor, validate, apply, history, rollback ================================== */
+/* ===== 11. traffic ========================================================================================== */
+function statusClass(r) { return r.cancelled ? "cancelled" : Math.floor(r.status / 100) + "xx"; }
+function trafficRows() {
+  var f = state.tf;
+  return (state.traffic || []).filter(function (r) {
+    if (f.alias && (r.alias + " " + r.backend).toLowerCase().indexOf(f.alias.toLowerCase()) < 0) return false;
+    if (f.cls && statusClass(r) !== f.cls) return false;
+    if (f.fb && !r.fallback_used) return false;
+    return true;
+  });
+}
+function buildTraffic(root) {
+  var f = state.tf;
+  var alias = h("input", {type: "search", value: f.alias, placeholder: "alias or backend", size: "22", "aria-label": "filter by alias or backend"});
+  alias.addEventListener("input", function () { f.alias = alias.value; updateTraffic(); });
+  var cls = h("select", {"aria-label": "status class"}, [["", "any status"], ["2xx", "2xx"], ["4xx", "4xx"], ["5xx", "5xx"], ["cancelled", "cancelled"], ["0xx", "no status"]].map(function (p) { return h("option", {value: p[0], selected: p[0] === f.cls}, p[1]); }));
+  cls.addEventListener("change", function () { f.cls = cls.value; updateTraffic(); });
+  var fb = chk("fallback only", f.fb);
+  fb.input.addEventListener("change", function () { f.fb = fb.input.checked; updateTraffic(); });
+  var auto = chk("auto-refresh", f.auto);
+  auto.input.addEventListener("change", function () { f.auto = auto.input.checked; if (f.auto) refresh(); });
+  var dens = chk("compact rows", f.compact);
+  dens.input.addEventListener("change", function () { f.compact = dens.input.checked; updateTraffic(); });
+  root.appendChild(h("p", {class: "mute", style: "margin:0 0 12px"}, "Summaries only; prompts and responses are never stored. Filters apply in the browser."));
+  root.appendChild(h("div", {class: "tools"}, alias, cls, fb.box, auto.box, dens.box,
+    h("button", {class: "btn sm", onclick: function () { loadTraffic().then(updateTraffic).catch(function (e) { state.error = e.message; render(); }); }}, "Refresh now"), h("span", {class: "mute", id: "tr-count"})));
+  root.appendChild(h("div", {class: "card", style: "padding:0"}, h("div", {class: "tw tall", style: "border:0"}, h("table", {id: "tr-table"},
+    h("thead", null, h("tr", null, [["time", ""], ["alias > backend", ""], ["status", ""], ["ttfb", "n"], ["queue", "n hide-s"], ["swap", "n hide-s"], ["bytes", "n hide-s"], ["priority", "hide-s"], ["id", "hide-s"]].map(function (x) { return h("th", {class: x[1]}, x[0]); }))),
+    h("tbody", {id: "tr-body"})))));
+  if (!state.traffic.length) loadTraffic().then(updateTraffic).catch(function (e) { state.error = e.message; render(); });
+}
+function updateTraffic() {
+  var body = $("tr-body");
+  if (!body) return;
+  var rows = trafficRows();
+  $("tr-table").className = state.tf.compact ? "compact" : "";
+  clear(body);
+  rows.forEach(function (r) {
+    var sc = statusClass(r);
+    var dot = sc === "2xx" ? "s2" : sc === "5xx" ? "s5" : sc === "4xx" ? "s4" : "sc4";
+    body.appendChild(h("tr", null,
+      h("td", {class: "n mute", title: fmtDate(r.time_ms), style: "white-space:nowrap"}, rel(r.time_ms)),
+      h("td", null, r.alias, h("span", {class: "faint"}, " > "), r.backend, r.fallback_used ? [" ", h("span", {class: "fb", title: "answered by a fallback target"}, "FALLBACK")] : null),
+      h("td", {class: "n", style: "white-space:nowrap"}, h("span", {class: "sd " + dot}), r.cancelled ? "cancelled" : String(r.status)),
+      h("td", {class: "n"}, ms(r.ttfb_ms)),
+      h("td", {class: "n hide-s " + (r.queue_wait_ms > 500 ? "tight" : "mute")}, ms(r.queue_wait_ms)),
+      h("td", {class: "n hide-s " + (r.swap_ms ? "tight" : "mute")}, r.swap_ms ? ms(r.swap_ms) : "-"),
+      h("td", {class: "n hide-s mute"}, String(r.bytes)),
+      h("td", {class: "hide-s mute"}, r.priority),
+      h("td", {class: "hide-s mono faint"}, r.id)));
+  });
+  if (!rows.length) body.appendChild(h("tr", null, h("td", {colspan: 9}, empty(state.traffic.length ? "No request matches these filters." : "No traffic recorded yet."))));
+  var c = $("tr-count");
+  if (c) c.textContent = rows.length + " of " + (state.traffic || []).length;
+}
+
+/* ===== 12. events ========================================================================================== */
+function buildEvents(root) {
+  root.appendChild(h("p", {class: "mute", style: "margin:0 0 12px"}, "Swaps, parks, crashes, restarts and config changes, newest first. Swap bars show where the time went."));
+  root.appendChild(h("div", {class: "card"}, h("div", {id: "ev-list"})));
+}
+function updateEvents() {
+  var box = clear($("ev-list"));
+  var ev = state.events || [];
+  if (!ev.length) { box.appendChild(empty("No events yet: swaps, crashes and restarts show up here.")); return; }
+  box.appendChild(h("ul", {class: "tl"}, ev.map(function (e) { return eventItem(e, true); })));
+}
+
+/* ===== 13. maintenance and audit =========================================================================== */
+async function setMaintenance(on, drain) {
+  try {
+    var r = await api("/admin/api/maintenance", {method: "POST", body: {on: on, drain: !!drain}});
+    notify(true, "maintenance " + (on ? "ON" : "OFF") + (r.drained != null ? (r.drained ? ", drained" : ", drain timed out with " + r.in_flight + " in flight") : ""));
+  } catch (e) { notify(false, "maintenance change failed: " + e.message); }
+  STAMPS = {};
+  await refresh();
+}
+function buildMaintenance(root) {
+  root.appendChild(h("div", {id: "mt-card"}));
+  root.appendChild(h("section", {class: "card"}, h("h3", null, "Audit log"),
+    h("p", {class: "mute", style: "margin-top:0"}, "Every config apply, rollback, structured edit, key change and maintenance toggle. The actor is the free-text label from Session (sent as x-admin-actor); it is not an authenticated identity. No secrets are ever logged."),
+    h("div", {class: "tw tall", id: "mt-audit"})));
+}
+function updateMaintenance() {
+  var mt = state.maint || {};
+  var box = clear($("mt-card"));
+  box.appendChild(h("section", {class: "card"}, h("h3", null, "Maintenance mode"),
+    h("p", {style: "margin-top:0"}, mt.on ? h("span", {class: "badge b-Draining"}, "ON") : h("span", {class: "badge b-Hot"}, "off"), " ", h("span", {class: "mute"}, "in flight "), h("span", {class: "num"}, mt.in_flight == null ? "n/a" : String(mt.in_flight))),
+    h("p", {class: "mute"}, "While on, new background requests are answered 503 (maintenance, Retry-After 30). Interactive requests, /health, /metrics and /v1/models are unaffected and nothing in flight is cancelled. Drain additionally waits (up to scheduler.drain_timeout_s) until nothing is in flight; it never stops a model."),
+    h("div", {class: "actions"},
+      h("button", {class: "btn primary", disabled: !!mt.on, onclick: function () { confirmDo("Refuse new background requests?", function () { setMaintenance(true, false); }); }}, "Turn on"),
+      h("button", {class: "btn warn", onclick: function () { confirmDo("Refuse new background requests and wait for in-flight work to finish?", function () { setMaintenance(true, true); }); }}, "Turn on and drain"),
+      h("button", {class: "btn", disabled: !mt.on, onclick: function () { setMaintenance(false, false); }}, "Turn off"))));
+  var au = clear($("mt-audit"));
+  var rows = (state.audit || []).map(function (a) {
+    var bad = String(a.result).indexOf("rejected") === 0;
+    return h("tr", null, h("td", {class: "mute", title: fmtDate(a.time_ms), style: "white-space:nowrap"}, rel(a.time_ms)), h("td", null, a.actor), h("td", null, h("code", null, a.action)), h("td", {class: "wrap hide-s"}, a.summary),
+      h("td", null, h("span", {class: "badge plain " + (bad ? "b-Failed" : "b-ok")}, a.result)));
+  });
+  au.appendChild(h("table", null, h("thead", null, h("tr", null, [["time", ""], ["actor", ""], ["action", ""], ["summary", "hide-s"], ["result", ""]].map(function (x) { return h("th", {class: x[1]}, x[0]); }))),
+    h("tbody", null, rows.length ? rows : h("tr", null, h("td", {colspan: 5}, empty("No audit entries yet."))))));
+}
+
+/* ===== 14. config ========================================================================================== */
 async function cfgLoad(force) {
   var c = state.cfg;
   try {
@@ -572,8 +1279,7 @@ async function cfgApply() {
 }
 async function cfgRollback(backup) {
   var c = state.cfg;
-  var preview = "The current file is backed up first, then " + backup + " becomes the active config.";
-  confirmDo("Roll back to " + backup + "?\n\n" + preview, async function () {
+  confirmDo("Roll back to " + backup + "?\n\nThe current file is backed up first, then " + backup + " becomes the active config.", async function () {
     c.busy = true; cfgUpdate();
     try {
       c.applied = await api("/admin/api/config/rollback/" + encodeURIComponent(backup), {method: "POST"});
@@ -591,25 +1297,22 @@ function buildConfig(root) {
   ta.addEventListener("input", function () { ta.dataset.dirty = "1"; c.draft = ta.value; cfgCursor(); });
   ta.addEventListener("click", cfgCursor);
   ta.addEventListener("keyup", cfgCursor);
-  root.appendChild(h("div", {class: "card"}, h("h2", null, "config.toml"),
-    h("div", {id: "cfg-markers"}),
-    h("p", {class: "mute"}, "Edits go through the same validator as startup. Validate shows errors and the diff against the active config; Apply asks for confirmation, backs up the old file and reloads without a restart. Comments and formatting are kept exactly as you type them."),
-    ta,
-    h("div", {class: "actions"},
+  root.appendChild(h("div", {id: "cfg-markers"}));
+  root.appendChild(h("section", {class: "card"},
+    h("p", {class: "mute", style: "margin-top:0"}, "Edits go through the same validator as startup. Validate shows errors and the diff against the active config; Apply asks for confirmation, backs up the old file and reloads without a restart. Comments and formatting are kept exactly as you type them."),
+    h("div", {class: "frame"}, h("div", {class: "frame-h"}, h("span", null, "config.toml"), h("span", {class: "r", id: "cfg-cursor"})), ta),
+    h("div", {class: "sticky-bar"},
       h("button", {class: "btn", id: "cfg-validate", onclick: cfgValidate}, "Validate"),
       h("button", {class: "btn primary", id: "cfg-apply", onclick: cfgApply}, "Apply"),
-      h("button", {class: "btn", onclick: function () { confirmDo("Discard your edits and reload the active config text?", function () { cfgLoad(true); }); }}, "Reload text from server"),
-      h("span", {class: "mute mono", id: "cfg-cursor"}))));
+      h("button", {class: "btn ghost", onclick: function () { confirmDo("Discard your edits and reload the active config text?", function () { cfgLoad(true); }); }}, "Reload text from server"))));
   root.appendChild(h("div", {id: "cfg-result"}));
-  root.appendChild(h("div", {class: "card"}, h("h2", null, "History (rollback)"), h("div", {id: "cfg-history"})));
+  root.appendChild(h("section", {class: "history"}, h("h3", {class: "lbl", style: "margin:0 0 12px"}, "History and rollback"), h("div", {class: "card", style: "padding:0"}, h("div", {id: "cfg-history", class: "tw"}))));
   if (!c.loaded) cfgLoad(true); else cfgUpdate();
 }
 function cfgCursor() {
   var ta = $("cfg-text"), el = $("cfg-cursor");
   if (!ta || !el) return;
-  var before = ta.value.slice(0, ta.selectionStart);
-  var line = before.split("\n").length;
-  el.textContent = "line " + line + " of " + ta.value.split("\n").length;
+  el.textContent = "line " + ta.value.slice(0, ta.selectionStart).split("\n").length + " of " + ta.value.split("\n").length;
 }
 function cfgUpdate() {
   var c = state.cfg;
@@ -622,43 +1325,47 @@ function cfgUpdate() {
   clear(mk);
   if (rr.length) mk.appendChild(h("div", {class: "warnbox"}, "restart_required: " + rr.join(", ") + " changed but is only read at startup."));
   if (stale.length) mk.appendChild(h("div", {class: "warnbox"}, "config_stale: " + stale.join(", ") + " run with an older launch config; the new one applies at their next start."));
-  if (removed.length) mk.appendChild(h("div", {class: "warnbox"}, "removed: " + removed.join(", ") + " are no longer in the config and stop once idle."));
+  if (removed.length) mk.appendChild(h("div", {class: "note"}, "removed: " + removed.join(", ") + " are no longer in the config and stop once idle."));
   clear(res);
   if (c.err) res.appendChild(h("div", {class: "banner"}, c.err));
-  if (c.report) res.appendChild(h("div", {class: "card"}, h("h2", null, c.report.ok ? "Validation passed" : "Validation failed"), reportNode(c.report)));
-  if (c.applied) res.appendChild(h("div", {class: "card"}, h("h2", null, "Applied"), reportNode(c.applied)));
+  if (c.report) res.appendChild(h("div", {class: "card"}, h("h3", null, c.report.ok ? "Validation passed" : "Validation failed"), reportNode(c.report)));
+  if (c.applied) res.appendChild(h("div", {class: "card"}, h("h3", null, "Applied"), reportNode(c.applied)));
   clear(hist);
   var rows = (c.history || []).map(function (b) {
-    return h("tr", null, h("td", null, h("code", null, b.name)), h("td", null, fmtDate(b.timestamp_ms)), h("td", {class: "hide-s"}, b.size_bytes + " B"),
-      h("td", null, h("button", {class: "btn", disabled: c.busy, onclick: function () { cfgRollback(b.name); }}, "Rollback")));
+    return h("tr", null, h("td", null, h("code", null, b.name)), h("td", {class: "mute", title: fmtDate(b.timestamp_ms)}, rel(b.timestamp_ms)), h("td", {class: "hide-s n mute"}, b.size_bytes + " B"),
+      h("td", {style: "text-align:right"}, h("button", {class: "btn sm", disabled: c.busy, onclick: function () { cfgRollback(b.name); }}, "Roll back")));
   });
-  hist.appendChild(rows.length ? h("div", {class: "tw"}, h("table", null, h("thead", null, h("tr", null, ["backup", "time", "size", ""].map(function (x) { return h("th", null, x); }))), h("tbody", null, rows)))
-    : h("p", {class: "mute"}, "no backups yet: every apply keeps the previous file here"));
+  hist.appendChild(rows.length ? h("table", null, h("thead", null, h("tr", null, [["backup", ""], ["saved", ""], ["size", "hide-s n"], ["", ""]].map(function (x) { return h("th", {class: x[1]}, x[0]); }))), h("tbody", null, rows))
+    : h("div", {style: "padding:16px"}, empty("No backups yet: every apply keeps the previous file here.")));
   var ap = $("cfg-apply"), va = $("cfg-validate");
   if (ap) ap.disabled = c.busy;
   if (va) va.disabled = c.busy;
   cfgCursor();
 }
 
-/* ===== 8. keys tab ========================================================================================== */
-function renderKeys(root) {
-  if (state.notice) root.appendChild(h("div", {class: state.notice.ok ? "card ok" : "banner"}, state.notice.text));
-  var k = state.keys;
-  if (!k) { root.appendChild(h("p", {class: "mute"}, "loading...")); return; }
-  var rows = (k.keys || []).map(function (x) {
-    return h("tr", null, h("td", null, h("strong", null, x.name)), h("td", null, x.kind), h("td", null, none(x.allowed_aliases).toString().split(",").join(", ")),
-      h("td", null, x.last_seen_ms ? fmtDate(x.last_seen_ms) : "not seen since restart"),
-      h("td", {class: "actions"},
-        h("button", {class: "btn", onclick: function () { keyForm(x); }}, "Edit aliases"),
-        h("button", {class: "btn danger", onclick: function () { deleteWithPreview("/admin/api/keys/" + encodeURIComponent(x.name), "Delete key " + x.name); }}, "Delete")));
-  });
-  root.appendChild(h("div", {class: "card"}, h("h2", null, "API keys"),
-    k.auth_enabled ? h("p", {class: "mute"}, "Gateway authentication is ON: every request needs one of these keys.")
-      : h("p", {class: "warnbox"}, "No keys configured: the gateway is open. Creating the first key turns authentication on for every client."),
+/* ===== 15. keys ============================================================================================ */
+function buildKeys(root) {
+  root.appendChild(h("div", {id: "k-top"}));
+  root.appendChild(h("div", {class: "card", style: "padding:0"}, h("div", {class: "tw", id: "k-table"})));
+}
+function updateKeys() {
+  var k = state.keys, top = clear($("k-top")), tb = clear($("k-table"));
+  if (!k) { top.appendChild(SOFTERR.keys ? h("div", {class: "banner"}, "could not load keys: " + SOFTERR.keys) : h("p", {class: "mute"}, "loading...")); return; }
+  top.appendChild(h("div", null,
+    k.auth_enabled ? h("div", {class: "note"}, "Gateway authentication is ON: every request needs one of these keys.")
+      : h("div", {class: "warnbox"}, "No keys configured: the gateway is open. Creating the first key turns authentication on for every client."),
     h("p", {class: "mute"}, "Only the sha256 of a generated key is stored; keys can never be shown again. last seen is kept in memory and resets on restart."),
-    h("p", null, h("button", {class: "btn primary", onclick: function () { keyCreateForm(); }}, "Create key")),
-    h("div", {class: "tw"}, h("table", null, h("thead", null, h("tr", null, ["name", "kind", "allowed aliases", "last seen", ""].map(function (x) { return h("th", null, x); }))),
-      h("tbody", null, rows.length ? rows : h("tr", null, h("td", {colspan: 5, class: "mute"}, "none")))))));
+    h("div", {class: "actions"}, h("button", {class: "btn primary", onclick: function () { keyCreateForm(); }}, "Create key"))));
+  var rows = (k.keys || []).map(function (x) {
+    return h("tr", null, h("td", null, h("strong", null, x.name)), h("td", null, h("span", {class: "badge plain"}, x.kind)),
+      h("td", {class: "wrap"}, chips(x.allowed_aliases)),
+      h("td", {class: "mute", title: x.last_seen_ms ? fmtDate(x.last_seen_ms) : ""}, x.last_seen_ms ? rel(x.last_seen_ms) : "not seen since restart"),
+      h("td", {style: "white-space:nowrap;text-align:right"},
+        h("button", {class: "btn sm", onclick: function () { keyForm(x); }}, "Edit aliases"), " ",
+        h("button", {class: "btn sm danger", onclick: function () { deleteWithPreview("/admin/api/keys/" + encodeURIComponent(x.name), "Delete key " + x.name); }}, "Delete")));
+  });
+  tb.appendChild(h("table", null, h("thead", null, h("tr", null, [["name", ""], ["kind", "hide-s"], ["allowed aliases", ""], ["last seen", "hide-s"], ["", ""]].map(function (x) { return h("th", {class: x[1]}, x[0]); }))),
+    h("tbody", null, rows.length ? rows : h("tr", null, h("td", {colspan: 5}, empty("No keys yet."))))));
 }
 function aliasChoices(selected) {
   var names = ["*"].concat((state.aliases || []).map(function (a) { return a.name; })).concat(Object.keys((state.status || {}).models || {}));
@@ -669,7 +1376,7 @@ function keyForm(x) {
   var ch = aliasChoices(x.allowed_aliases || []);
   formDialog("Edit key " + x.name, "Which aliases and models this key may call.", ch.node, function () {
     return {path: "/admin/api/keys/" + encodeURIComponent(x.name), method: "PUT", body: {allowed_aliases: ch.values()}};
-  }, function () { closeDialog(); notify(true, "key " + x.name + " updated"); refresh(); });
+  }, function () { closeDialog(); notify(true, "key " + x.name + " updated"); STAMPS = {}; refresh(); });
 }
 function keyCreateForm() {
   var name = h("input", {type: "text", maxlength: "64", placeholder: "e.g. ci-bot"});
@@ -678,7 +1385,7 @@ function keyCreateForm() {
   formDialog("Create API key", "The server generates 32 random bytes and stores only their sha256. The key itself is shown exactly once, right after Apply.", n, function () {
     if (!name.value.trim()) throw new Error("key name is required");
     return {path: "/admin/api/keys", method: "POST", body: {name: name.value.trim(), allowed_aliases: ch.values()}};
-  }, function (rep) { showSecret(name.value.trim(), rep.key); refresh(); });
+  }, function (rep) { showSecret(name.value.trim(), rep.key); STAMPS = {}; refresh(); });
 }
 /* The plaintext lives only in this input; closing the dialog empties it. */
 function showSecret(name, key) {
@@ -699,104 +1406,10 @@ function showSecret(name, key) {
   inp.select();
 }
 
-/* ===== 9. traffic tab ======================================================================================= */
-function statusClass(r) { return r.cancelled ? "cancelled" : Math.floor(r.status / 100) + "xx"; }
-function trafficRows() {
-  var f = state.tf;
-  return (state.traffic || []).filter(function (r) {
-    if (f.alias && (r.alias + " " + r.backend).toLowerCase().indexOf(f.alias.toLowerCase()) < 0) return false;
-    if (f.cls && statusClass(r) !== f.cls) return false;
-    if (f.fb && !r.fallback_used) return false;
-    return true;
-  });
-}
-function buildTraffic(root) {
-  var f = state.tf;
-  var alias = h("input", {type: "text", value: f.alias, placeholder: "alias or backend", size: "16"});
-  alias.addEventListener("input", function () { f.alias = alias.value; trafficUpdate(); });
-  var cls = h("select", null, [["", "any status"], ["2xx", "2xx"], ["4xx", "4xx"], ["5xx", "5xx"], ["cancelled", "cancelled"], ["0xx", "no status"]].map(function (p) { return h("option", {value: p[0], selected: p[0] === f.cls}, p[1]); }));
-  cls.addEventListener("change", function () { f.cls = cls.value; trafficUpdate(); });
-  var fb = chk("fallback only", f.fb);
-  fb.input.addEventListener("change", function () { f.fb = fb.input.checked; trafficUpdate(); });
-  var auto = chk("auto-refresh", f.auto);
-  auto.input.addEventListener("change", function () { f.auto = auto.input.checked; if (f.auto) refresh(); });
-  root.appendChild(h("div", {class: "card"}, h("h2", null, "Recent requests"),
-    h("p", {class: "mute"}, "Summaries only; prompts and responses are never stored. Filters apply in the browser."),
-    h("div", {class: "actions"}, alias, cls, fb.box, auto.box, h("button", {class: "btn", onclick: function () { loadTraffic().then(trafficUpdate).catch(function (e) { state.error = e.message; render(); }); }}, "Refresh now"), h("span", {class: "mute", id: "tr-count"})),
-    h("div", {class: "tw"}, h("table", null,
-      h("thead", null, h("tr", null, ["id", "time", "alias > backend", "priority", "queue", "swap", "ttfb", "status", "bytes", "fb"].map(function (x, i) { return h("th", {class: i === 0 || i === 3 ? "hide-s" : ""}, x); }))),
-      h("tbody", {id: "tr-body"})))));
-  if (!state.traffic.length) loadTraffic().then(trafficUpdate).catch(function (e) { state.error = e.message; render(); }); else trafficUpdate();
-}
-function trafficUpdate() {
-  var body = $("tr-body");
-  if (!body) return;
-  var rows = trafficRows();
-  clear(body);
-  rows.forEach(function (r) {
-    var sc = statusClass(r);
-    body.appendChild(h("tr", null,
-      h("td", {class: "hide-s mono"}, r.id), h("td", null, fmtTime(r.time_ms)), h("td", null, r.alias + " > " + r.backend), h("td", {class: "hide-s"}, r.priority),
-      h("td", null, ms(r.queue_wait_ms)), h("td", null, ms(r.swap_ms)), h("td", null, ms(r.ttfb_ms)),
-      h("td", {class: sc === "2xx" ? "ok" : sc === "5xx" || sc === "4xx" ? "err" : "mute"}, r.cancelled ? "cancelled" : String(r.status)),
-      h("td", null, String(r.bytes)), h("td", null, r.fallback_used ? badge("Draining") : "")));
-  });
-  if (!rows.length) body.appendChild(h("tr", null, h("td", {colspan: 10, class: "mute"}, "no matching requests")));
-  var c = $("tr-count");
-  if (c) c.textContent = rows.length + " of " + (state.traffic || []).length;
-}
-
-/* ===== 10. operations tab =================================================================================== */
-async function setMaintenance(on, drain) {
-  try {
-    var r = await api("/admin/api/maintenance", {method: "POST", body: {on: on, drain: !!drain}});
-    notify(true, "maintenance " + (on ? "ON" : "OFF") + (r.drained != null ? (r.drained ? ", drained" : ", drain timed out with " + r.in_flight + " in flight") : ""));
-  } catch (e) { notify(false, "maintenance change failed: " + e.message); }
-  await loadOps().catch(function () {});
-  opsUpdate();
-}
-function buildOps(root) {
-  root.appendChild(h("div", {id: "ops-maint"}));
-  root.appendChild(h("div", {class: "card"}, h("h2", null, "Events (newest first)"), h("div", {class: "tw", id: "ops-events"})));
-  root.appendChild(h("div", {class: "card"}, h("h2", null, "Audit log"),
-    h("p", {class: "mute"}, "Every config apply, rollback, structured edit, key change and maintenance toggle. The actor is the free-text label from the header field (sent as x-admin-actor); it is not an authenticated identity. No secrets are ever logged."),
-    h("div", {class: "tw", id: "ops-audit"})));
-  if (!state.events) loadOps().then(opsUpdate).catch(function (e) { state.error = e.message; render(); }); else opsUpdate();
-}
-function phasesText(p) { return p ? Object.keys(p).map(function (k) { return k + " " + p[k] + " ms"; }).join(", ") : ""; }
-function opsUpdate() {
-  var m = $("ops-maint"), ev = $("ops-events"), au = $("ops-audit");
-  if (!m || !ev || !au) return;
-  var mt = state.maint || {};
-  clear(m);
-  if (state.notice) m.appendChild(h("div", {class: state.notice.ok ? "card ok" : "banner"}, state.notice.text));
-  m.appendChild(h("div", {class: "card"}, h("h2", null, "Maintenance mode"),
-    h("p", null, mt.on ? h("span", {class: "badge b-Draining"}, "ON") : h("span", {class: "badge b-Hot"}, "off"), " ", h("span", {class: "mute"}, "in flight: " + (mt.in_flight == null ? "n/a" : mt.in_flight))),
-    h("p", {class: "mute"}, "While on, new background requests are answered 503 (maintenance, Retry-After 30). Interactive requests, /health, /metrics and /v1/models are unaffected and nothing in flight is cancelled. Drain additionally waits (up to scheduler.drain_timeout_s) until nothing is in flight; it never stops a model."),
-    h("div", {class: "actions"},
-      h("button", {class: "btn danger", disabled: !!mt.on, onclick: function () { confirmDo("Refuse new background requests?", function () { setMaintenance(true, false); }); }}, "Turn on"),
-      h("button", {class: "btn danger", onclick: function () { confirmDo("Refuse new background requests and wait for in-flight work to finish?", function () { setMaintenance(true, true); }); }}, "Turn on and drain"),
-      h("button", {class: "btn", disabled: !mt.on, onclick: function () { setMaintenance(false, false); }}, "Turn off"))));
-  clear(ev);
-  var erows = (state.events || []).map(function (e) {
-    return h("tr", null, h("td", null, fmtTime(e.time_ms)), h("td", null, h("span", {class: "badge " + (e.ok === false ? "b-Failed" : "b-info")}, e.kind)), h("td", null, e.model || ""),
-      h("td", null, e.total_ms != null ? e.total_ms + " ms" : ""), h("td", {class: "hide-s mono"}, phasesText(e.phases_ms)),
-      h("td", {class: e.ok === false ? "err" : ""}, (e.from && e.from !== "none" ? "from " + e.from + (e.detail ? "; " : "") : "") + (e.detail || "")));
-  });
-  ev.appendChild(h("table", null, h("thead", null, h("tr", null, ["time", "event", "model", "total", "phases", "detail"].map(function (x, i) { return h("th", {class: i === 4 ? "hide-s" : ""}, x); }))),
-    h("tbody", null, erows.length ? erows : h("tr", null, h("td", {colspan: 6, class: "mute"}, "no events yet")))));
-  clear(au);
-  var arows = (state.audit || []).map(function (a) {
-    return h("tr", null, h("td", null, fmtDate(a.time_ms)), h("td", null, a.actor), h("td", null, h("code", null, a.action)), h("td", null, a.summary), h("td", {class: String(a.result).indexOf("rejected") === 0 ? "err" : ""}, a.result));
-  });
-  au.appendChild(h("table", null, h("thead", null, h("tr", null, ["time", "actor", "action", "summary", "result"].map(function (x) { return h("th", null, x); }))),
-    h("tbody", null, arows.length ? arows : h("tr", null, h("td", {colspan: 5, class: "mute"}, "no entries yet")))));
-}
-
-/* ===== 11. test route tab (dry run of the resolver) ========================================================= */
-function renderTest(root) {
-  var aliases = (state.aliases || []).map(function (a) { return a.name; }).concat(Object.keys((state.status || {}).models || {}));
-  var sel = h("select", {id: "t-alias"}, aliases.map(function (a) { return h("option", {value: a}, a); }));
+/* ===== 16. test route (dry run of the resolver) ============================================================ */
+var testSig = "";
+function buildTest(root) {
+  var sel = h("select", {id: "t-alias"});
   var prio = h("select", {id: "t-prio"}, h("option", {value: "interactive"}, "interactive"), h("option", {value: "background"}, "background"));
   var est = h("input", {id: "t-est", type: "number", min: "0", value: "0", style: "width:120px"});
   var form = h("form", {class: "row", onsubmit: async function (ev) {
@@ -806,11 +1419,25 @@ function renderTest(root) {
       state.testErr = null;
     } catch (e) { state.test = null; state.testErr = e.message; }
     renderResult();
-  }}, h("label", null, "alias or model", sel), h("label", null, "priority", prio), h("label", null, "estimated tokens", est),
-    h("button", {class: "btn primary", type: "submit"}, "Resolve (dry run)"));
-  root.appendChild(h("div", {class: "card"}, h("h2", null, "Test route"), h("p", {class: "mute"}, "Dry run of the resolver and scheduler plan. Nothing is started or stopped."), form));
+  }}, lab("alias or model", sel), lab("priority", prio), lab("estimated tokens", est), h("button", {class: "btn primary", type: "submit"}, "Resolve (dry run)"));
+  root.appendChild(h("section", {class: "card"}, h("h3", null, "Dry run of the resolver and scheduler plan"), h("p", {class: "mute", style: "margin-top:0"}, "Nothing is started or stopped."), form));
   root.appendChild(h("div", {id: "t-result"}));
   renderResult();
+}
+function updateTest() {
+  var sel = $("t-alias");
+  if (!sel) return;
+  var names = (state.aliases || []).map(function (a) { return a.name; }), models = Object.keys((state.status || {}).models || {});
+  var sig = js([names, models]);
+  if (sig !== testSig) {
+    var cur = state.testAlias || sel.value;
+    testSig = sig;
+    clear(sel);
+    sel.appendChild(h("optgroup", {label: "aliases"}, names.map(function (n) { return h("option", {value: n}, n); })));
+    sel.appendChild(h("optgroup", {label: "models"}, models.map(function (n) { return h("option", {value: n}, n); })));
+    if (cur) sel.value = cur;
+  }
+  if (state.testAlias) { sel.value = state.testAlias; state.testAlias = ""; }
 }
 function renderResult() {
   var box = $("t-result");
@@ -821,73 +1448,99 @@ function renderResult() {
   if (!t) return;
   var r = t.resolved || {};
   var cls = t.verdict === "reject" ? "err" : t.verdict === "serve_now" ? "ok" : "";
-  var dl = h("dl", {class: "kv"});
-  function row(k, v) { dl.appendChild(h("dt", null, k)); dl.appendChild(h("dd", null, v)); }
-  row("verdict", h("span", {class: "verdict " + cls}, t.verdict + " (HTTP " + t.http_status + ")"));
-  if (r.backend) {
-    row("backend", r.backend); row("backend state", r.state ? badge(r.state) : "n/a");
-    row("fallbacks", none(r.fallbacks).toString().split(",").join(", ")); row("ride", r.ride ? "yes (never swaps)" : "no");
-    row("would start", t.would_start ? "yes" : "no"); row("would swap", t.would_swap ? "yes" : "no");
-    row("would stop", none(t.would_stop).toString().split(",").join(", "));
-    row("start dependencies", none(t.dependencies_to_start).toString().split(",").join(", "));
-    row("restore residents", none(t.restores).toString().split(",").join(", "));
-    row("applied defaults", h("code", null, kvText(r.defaults)));
-  }
-  row("why", h("ul", {style: "margin:0;padding-left:18px"}, (t.reasons || []).map(function (x) { return h("li", null, x); })));
-  box.appendChild(h("div", {class: "card"}, h("h2", null, "Result for " + t.alias), dl));
+  var dl = kvDl([
+    ["verdict", h("span", {class: "verdict " + cls}, t.verdict + " ", h("span", {class: "num mute", style: "font-size:13px"}, "HTTP " + t.http_status))],
+    r.backend ? ["backend", h("span", null, r.backend, " ", r.state ? badge(r.state) : null)] : null,
+    r.backend && !isEmpty(r.fallbacks) ? ["fallbacks", chips(r.fallbacks)] : null,
+    r.ride ? ["ride", "yes (never swaps)"] : null,
+    r.backend ? ["would start", t.would_start ? "yes" : "no"] : null,
+    r.backend ? ["would swap", t.would_swap ? "yes" : "no"] : null,
+    isEmpty(t.would_stop) ? null : ["would stop", chips(t.would_stop)],
+    isEmpty(t.dependencies_to_start) ? null : ["start dependencies", chips(t.dependencies_to_start)],
+    isEmpty(t.restores) ? null : ["restore residents", chips(t.restores)],
+    isEmpty(r.defaults) ? null : ["applied defaults", h("code", null, js(r.defaults))],
+    ["why", h("ul", {style: "margin:0;padding-left:18px"}, (t.reasons || []).map(function (x) { return h("li", null, x); }))]]);
+  box.appendChild(h("section", {class: "card"}, h("h3", null, "Result for " + t.alias), dl));
 }
 
-/* ===== 12. shell: tabs, render loop, init =================================================================== */
-function selectTab(id) {
-  state.tab = id; state.notice = null; state.rendered = null;
-  if (id === "keys") state.keys = null;
-  render();
-  refresh();
+/* ===== 17. router, render loop, init ======================================================================= */
+var PAGES = {
+  overview: {build: buildOverview, update: updateOverview},
+  aliases: {build: buildAliases, update: updateAliases},
+  models: {build: buildModels, update: updateModels},
+  test: {build: buildTest, update: updateTest},
+  traffic: {build: buildTraffic, update: updateTraffic},
+  events: {build: buildEvents, update: updateEvents},
+  config: {build: buildConfig, update: cfgUpdate},
+  keys: {build: buildKeys, update: updateKeys},
+  maintenance: {build: buildMaintenance, update: updateMaintenance}
+};
+var BUILT = {};
+function parseHash() {
+  var m = /^#\/([a-z]+)(?:\/([^?]*))?/.exec(location.hash || "");
+  var r = m && PAGES[m[1]] ? m[1] : "overview";
+  return {route: r, arg: m && m[2] ? decodeURIComponent(m[2]) : ""};
 }
-function renderTabs() {
-  var nav = $("tabs");
-  clear(nav);
-  TABS.forEach(function (t) {
-    nav.appendChild(h("button", {role: "tab", "aria-selected": String(state.tab === t[0]), onclick: function () { selectTab(t[0]); }}, t[1]));
-  });
+function onRoute() {
+  var p = parseHash();
+  var changed = p.route !== state.route;
+  state.route = p.route;
+  setNav(false);
+  if (changed) { STAMPS = {}; window.scrollTo(0, 0); }
+  if (p.arg && (p.route === "models" || p.route === "aliases") && state.status) { openDrawer(p.route === "models" ? "model" : "alias", p.arg); }
+  else if (p.arg) state.pendingArg = p;
+  render();
+  if (changed) refresh();
 }
 function render() {
-  renderTabs();
+  renderBar();
+  renderNav();
   var banner = clear($("banner"));
-  if (state.error) banner.appendChild(h("div", {class: "banner"}, state.error));
-  var root = $("main");
-  if (!state.status) { state.rendered = null; clear(root); root.appendChild(h("p", {class: "mute"}, "loading...")); return; }
-  if (STICKY[state.tab] && state.rendered === state.tab) {
-    /* keep what the user is typing: only refresh the live regions */
-    if (state.tab === "config") cfgUpdate();
-    else if (state.tab === "traffic") trafficUpdate();
-    else if (state.tab === "ops") opsUpdate();
-    return;
+  if (state.error) {
+    banner.appendChild(h("div", {class: "banner"}, state.error, " ", /unauthorized/.test(state.error) ? h("button", {class: "btn sm", onclick: openSession}, "Open Session") : null));
   }
-  clear(root);
-  state.rendered = state.tab;
-  if (state.tab === "dashboard") renderDashboard(root);
-  else if (state.tab === "models") renderModels(root);
-  else if (state.tab === "config") buildConfig(root);
-  else if (state.tab === "keys") renderKeys(root);
-  else if (state.tab === "traffic") buildTraffic(root);
-  else if (state.tab === "ops") buildOps(root);
-  else renderTest(root);
+  if (!state.status) { return; }
+  if (state.pendingArg) {
+    var pa = state.pendingArg; state.pendingArg = null;
+    if (pa.route === state.route) openDrawer(pa.route === "models" ? "model" : "alias", pa.arg);
+  }
+  var root = $("main");
+  Object.keys(PAGES).forEach(function (id) {
+    var pg = BUILT[id];
+    if (id === state.route) {
+      if (!pg) { pg = BUILT[id] = h("div", {class: "page", id: "pg-" + id}); root.appendChild(pg); PAGES[id].build(pg); }
+      if (!pg.classList.contains("on")) pg.classList.add("on");
+      PAGES[id].update();
+    } else if (pg) pg.classList.remove("on");
+  });
+  renderDrawer();
 }
+function openSession() { var d = $("sess"); if (typeof d.showModal === "function") d.showModal(); else d.setAttribute("open", ""); $("token").focus(); }
 
-var tokEl = $("token");
+var tokEl = $("token"), actEl = $("actor");
 tokEl.value = token();
-tokEl.addEventListener("change", function () {
-  try { sessionStorage.setItem("vr_token", tokEl.value); } catch (e) { /* storage unavailable */ }
-  refresh();
-});
-var actEl = $("actor");
 actEl.value = actor();
-actEl.addEventListener("change", function () {
-  try { sessionStorage.setItem("vr_actor", actEl.value); } catch (e) { /* storage unavailable */ }
+tokEl.addEventListener("input", function () { try { sessionStorage.setItem("vr_token", tokEl.value); } catch (e) { /* storage unavailable */ } });
+actEl.addEventListener("input", function () { try { sessionStorage.setItem("vr_actor", actEl.value); } catch (e) { /* storage unavailable */ } });
+$("sess").addEventListener("close", function () { STAMPS = {}; refresh(); });
+$("sessbtn").addEventListener("click", openSession);
+$("burger").addEventListener("click", function () { setNav(!document.body.classList.contains("nav-open")); });
+$("scrim").addEventListener("click", function () { closeDrawer(); setNav(false); });
+$("dr-close").addEventListener("click", closeDrawer);
+document.addEventListener("keydown", function (e) {
+  if (e.key !== "Escape") return;
+  if (document.querySelector("dialog[open]")) return;
+  if (state.drawer) closeDrawer(); else setNav(false);
 });
-refresh();
-setInterval(function () { if (!document.hidden) refresh(); }, 2000);
+window.addEventListener("hashchange", onRoute);
+(function () {
+  var p = parseHash();
+  state.route = p.route;
+  if (p.arg) state.pendingArg = p;
+  renderBar(); renderNav();
+  refresh();
+  setInterval(function () { if (!document.hidden) refresh(); }, 2000);
+})();
 </script>
 </body>
 </html>

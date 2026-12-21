@@ -610,13 +610,15 @@ async fn ui_has_the_new_tabs_and_stays_self_contained() {
     assert!(csp.contains("default-src 'none'") && csp.contains("connect-src 'self'"));
     let html = r.text().await.unwrap();
     for m in [
-        "Dashboard",
+        "Overview",
         "Models",
         "Test route",
         "Config",
         "Keys",
         "Traffic",
-        "Operations",
+        "Maintenance",
+        "Aliases",
+        "Events",
         "/admin/api/config",
         "/admin/api/config/validate",
         "/admin/api/config/apply",
@@ -642,6 +644,27 @@ async fn ui_has_the_new_tabs_and_stays_self_contained() {
         "exactly once",
         "x-admin-actor",
         "monospace",
+        // hash routes, sidebar groups, status bar, design system markers
+        "#/overview",
+        "#/aliases",
+        "#/models",
+        "#/traffic",
+        "#/events",
+        "#/config",
+        "#/keys",
+        "#/maintenance",
+        "#/test",
+        "Routing",
+        "Activity",
+        "statusbar",
+        "role=\"status\"",
+        "aria-selected",
+        "aria-live",
+        "prefers-reduced-motion",
+        "--st-hot",
+        "--st-fail",
+        "tabular-nums",
+        "hashchange",
     ] {
         assert!(html.contains(m), "missing {m}");
     }
