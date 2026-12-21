@@ -465,8 +465,9 @@ Done and tested against mock engines: config validation; `HardwareMonitor` (mock
 group kill, log forwarding, `ready_json`), `RemoteHttpDriver`, `MockDriver`; scheduler (singleflight transactions, `try_admit` with slot reservation,
 drain, `evict_all` + ordered restore, failure restore, VRAM polling + RAM checks, background gating, crash supervision with auto-restart of residents);
 resolver (active/ride/affinity/pinned/spillover, defaults/profiles, `cpu_fallback`); gateway (streaming JSON proxy, fallback before first byte, buffered
-multipart STT up to a threshold, auth by key/hash, `/v1/models`, `/admin/status`); `/v1/responses` guard; `litellm-import`.
+multipart STT up to a threshold, auth by key/hash, `/v1/models`, `/admin/status`); `/v1/responses` guard; `litellm-import`; compat listener
+(`src/compat`: `/running`, `/health`, `/api/models/unload/{m}`, `/unload`, streaming `/upstream/{m}/*` that never starts a model; `compat_auth` none|bearer).
 
-**Not yet:** SSE keep-alive during swaps (§19 rule 4), WebSocket proxy, pure-streaming multipart above the threshold, compat listener, CapyFlash /
+**Not yet:** SSE keep-alive during swaps (§19 rule 4), WebSocket proxy, pure-streaming multipart above the threshold, CapyFlash /
 CudaCheckpoint / sleep park strategies, idle TTL + home-model auto-restore, management UI, metrics, config hot-reload, host helper for external containers.
 

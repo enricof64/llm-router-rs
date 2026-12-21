@@ -3,6 +3,7 @@ use axum::{Json, Router, extract::State, routing::post};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use vram_router::compat::compat_router;
 use vram_router::config::Config;
 use vram_router::drivers::RuntimeDriver;
 use vram_router::drivers::mock::{EventLog, MockDriver};
@@ -56,7 +57,14 @@ pub async fn upstream(m: Mock) -> String {
         }
         Json(serde_json::json!({"text": "hello", "backend": m.name})).into_response()
     }
-    let app = Router::new().route("/v1/chat/completions", post(chat)).route("/v1/audio/transcriptions", post(transcribe)).with_state(m);
+    async fn slots(State(m): State<Mock>) -> Json<serde_json::Value> {
+        Json(serde_json::json!([{"id": 0, "backend": m.name}]))
+    }
+    let app = Router::new()
+        .route("/slots", axum::routing::get(slots))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/audio/transcriptions", post(transcribe))
+        .with_state(m);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -65,6 +73,7 @@ pub async fn upstream(m: Mock) -> String {
 
 pub struct Rig {
     pub url: String,
+    pub compat_url: String,
     pub sched: Arc<Scheduler>,
     pub log: EventLog,
     pub drivers: std::collections::HashMap<String, Arc<MockDriver>>,
@@ -215,9 +224,13 @@ pub async fn rig_full(toml: &str, chunks: usize, delay_ms: u64) -> Rig {
     let st = AppState::new(cfg, sched.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
-    let app = public_router(st);
+    let app = public_router(st.clone());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    Rig { url, sched, log, drivers, mocks, hw, http: reqwest::Client::new() }
+    let cl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let compat_url = format!("http://{}", cl.local_addr().unwrap());
+    let capp = compat_router(st);
+    tokio::spawn(async move { axum::serve(cl, capp).await.unwrap() });
+    Rig { url, compat_url, sched, log, drivers, mocks, hw, http: reqwest::Client::new() }
 }
 
 impl Rig {

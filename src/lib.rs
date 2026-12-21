@@ -1,4 +1,5 @@
 //! vram-router: see ARCHITECTURE.md.
+pub mod compat;
 pub mod config;
 pub mod drivers;
 pub mod gateway;
