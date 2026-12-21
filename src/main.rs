@@ -1,6 +1,6 @@
 use clap::Parser;
 use std::sync::{Arc, atomic::AtomicU64};
-use vram_router::{config::Config, drivers, gateway, hardware, scheduler::Scheduler};
+use vram_router::{compat, config::Config, drivers, gateway, hardware, scheduler::Scheduler};
 
 #[derive(Parser)]
 #[command(version, about = "VRAM-aware model router")]
@@ -25,6 +25,10 @@ async fn main() -> anyhow::Result<()> {
 
     let main_l = tokio::net::TcpListener::bind(&cfg.server.listen).await?;
     let admin_l = tokio::net::TcpListener::bind(&cfg.server.admin_listen).await?;
+    let compat_l = match &cfg.server.compat_listen {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
     tracing::info!(listen = %cfg.server.listen, admin = %cfg.server.admin_listen, "vram-router up");
     let boot = sched.clone();
     tokio::spawn(async move { boot.boot().await });
@@ -34,12 +38,18 @@ async fn main() -> anyhow::Result<()> {
         let _ = rx.wait_for(|v| *v).await;
     };
     let a = axum::serve(main_l, gateway::public_router(st.clone())).with_graceful_shutdown(shutdown(stop_rx.clone()));
-    let b = axum::serve(admin_l, gateway::admin_router(st)).with_graceful_shutdown(shutdown(stop_rx));
+    let b = axum::serve(admin_l, gateway::admin_router(st.clone())).with_graceful_shutdown(shutdown(stop_rx.clone()));
+    let c = async {
+        match compat_l {
+            Some(l) => axum::serve(l, compat::compat_router(st)).with_graceful_shutdown(shutdown(stop_rx)).into_future().await,
+            None => Ok(()),
+        }
+    };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
-        r = async { tokio::try_join!(a.into_future(), b.into_future()) } => { r?; }
+        r = async { tokio::try_join!(a.into_future(), b.into_future(), c) } => { r?; }
     }
     let _ = stop_tx.send(true);
     sched.shutdown().await;

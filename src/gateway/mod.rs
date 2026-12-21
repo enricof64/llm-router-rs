@@ -1,6 +1,6 @@
 //! axum OpenAI-compatible gateway (ARCHITECTURE §6, §19). Responses stream without buffering; fallback/retry happens only
 //! before the first response byte. Phase 2 limits: multipart audio is buffered up to `max_retryable_body_bytes`;
-//! SSE keep-alive during swaps, the compat listener and WebSocket proxying are Phase 3.
+//! SSE keep-alive during swaps and WebSocket proxying are Phase 3.
 pub mod guards;
 
 use crate::config::{Config, Priority};
@@ -73,7 +73,7 @@ fn bearer(h: &HeaderMap) -> Option<String> {
 }
 
 /// None = allowed.
-fn authorize(cfg: &Config, h: &HeaderMap, alias: &str) -> Option<Response> {
+pub(crate) fn authorize(cfg: &Config, h: &HeaderMap, alias: &str) -> Option<Response> {
     if cfg.server.api_keys.is_empty() {
         return None;
     }
