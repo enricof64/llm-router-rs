@@ -250,3 +250,13 @@ impl Rig {
         self.events().iter().filter(|e| e.as_str() == ev).count()
     }
 }
+
+/// Serve the admin router on a random port. `token = Some(..)` turns admin auth on. Returns the base URL.
+pub async fn serve_admin(rig: &Rig, token: Option<&str>) -> String {
+    let st = AppState::new(rig.sched.cfg.clone(), rig.sched.clone());
+    let app = vram_router::admin::router_with_token(st, token.map(String::from));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    url
+}

@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vram-router</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#1b1f24;--mute:#667085;--line:#dfe3e8;--acc:#2f6fed;--ok:#1a7f45;--warn:#a15c00;--bad:#c4262e;--bar:#e8ebf0;--used:#2f6fed;--rsv:#f0b429}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1216;--card:#171b21;--fg:#e6e9ee;--mute:#8b95a5;--line:#2a313b;--acc:#6f9bff;--ok:#4cc38a;--warn:#f0b429;--bad:#ff6b73;--bar:#242a33;--used:#6f9bff;--rsv:#c48a12}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2}
+header h1{font-size:16px;margin:0}
+nav{display:flex;gap:4px;flex:1}
+nav button{background:none;border:0;color:var(--mute);padding:6px 12px;border-radius:6px;font:inherit;cursor:pointer}
+nav button[aria-selected=true]{background:var(--bg);color:var(--fg);font-weight:600}
+.tok{display:flex;gap:6px;align-items:center;color:var(--mute);font-size:12px}
+input,select,button.btn{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:5px 8px}
+main{padding:16px;max-width:1100px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
+.card h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute);margin:0 0 10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
+.bar{display:flex;height:16px;border-radius:8px;overflow:hidden;background:var(--bar);margin:6px 0}
+.bar i{display:block;height:100%}
+.bar .u{background:var(--used)}.bar .r{background:var(--rsv)}
+.legend{color:var(--mute);font-size:12px;display:flex;flex-wrap:wrap;gap:4px 12px}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mute);font-weight:500;font-size:12px}
+.tw{overflow-x:auto}
+.badge{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;border:1px solid var(--line);white-space:nowrap}
+.b-Hot{color:var(--ok);border-color:var(--ok)}
+.b-Starting,.b-Draining,.b-Stopping{color:var(--warn);border-color:var(--warn)}
+.b-Failed{color:var(--bad);border-color:var(--bad)}
+.b-Stopped,.b-Unloaded{color:var(--mute)}
+.mute{color:var(--mute)}.err{color:var(--bad)}.ok{color:var(--ok)}
+code{font:12px ui-monospace,Menlo,Consolas,monospace;background:var(--bg);padding:1px 5px;border-radius:4px}
+button.btn{cursor:pointer}button.btn:hover{border-color:var(--acc)}button.btn:disabled{opacity:.45;cursor:not-allowed}
+button.danger{color:var(--bad)}
+button.primary{background:var(--acc);color:#fff;border-color:var(--acc)}
+form.row{display:flex;flex-wrap:wrap;gap:10px;align-items:end}
+form.row label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--mute)}
+.banner{padding:8px 12px;border-radius:8px;margin-bottom:12px;border:1px solid var(--bad);color:var(--bad)}
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:3px 12px;margin:0}.kv dt{color:var(--mute)}.kv dd{margin:0;word-break:break-word}
+details{margin-bottom:10px}summary{cursor:pointer;font-weight:600}
+dialog{border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--fg);max-width:420px}
+dialog::backdrop{background:rgba(0,0,0,.4)}
+.verdict{font-size:16px;font-weight:600}
+@media (max-width:560px){main{padding:10px}header{padding:8px 10px}.hide-s{display:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>vram-router</h1>
+  <nav role="tablist" id="tabs"></nav>
+  <label class="tok">token <input id="token" type="password" size="14" autocomplete="off" placeholder="admin token"></label>
+  <span class="mute" id="stamp"></span>
+</header>
+<main id="main"></main>
+<dialog id="dlg"><form method="dialog"><p id="dlg-msg"></p><p style="text-align:right"><button class="btn" value="no">Cancel</button> <button class="btn primary" value="yes">Confirm</button></p></form></dialog>
+<script>
+"use strict";
+var state = {tab: "dashboard", status: null, aliases: null, error: null, notice: null, test: null, busy: {}};
+var TABS = [["dashboard", "Dashboard"], ["models", "Models"], ["test", "Test route"]];
+
+function h(tag, attrs) {
+  var el = document.createElement(tag);
+  if (attrs) Object.keys(attrs).forEach(function (k) {
+    if (k === "class") el.className = attrs[k];
+    else if (k.slice(0, 2) === "on") el.addEventListener(k.slice(2), attrs[k]);
+    else if (attrs[k] === true) el.setAttribute(k, "");
+    else if (attrs[k] !== false && attrs[k] != null) el.setAttribute(k, String(attrs[k]));
+  });
+  for (var i = 2; i < arguments.length; i++) add(el, arguments[i]);
+  return el;
+}
+function add(el, c) {
+  if (c == null || c === false) return;
+  if (Array.isArray(c)) c.forEach(function (x) { add(el, x); });
+  else el.appendChild(c.nodeType ? c : document.createTextNode(String(c)));
+}
+function mib(n) { return n == null ? "n/a" : n >= 1024 ? (n / 1024).toFixed(1) + " GiB" : n + " MiB"; }
+function js(v) { return JSON.stringify(v); }
+
+function token() { try { return sessionStorage.getItem("vr_token") || ""; } catch (e) { return ""; } }
+async function api(path, opts) {
+  opts = opts || {};
+  var headers = {"Content-Type": "application/json"};
+  if (token()) headers["Authorization"] = "Bearer " + token();
+  var r = await fetch(path, {method: opts.method || "GET", headers: headers, body: opts.body ? js(opts.body) : undefined});
+  var body = null;
+  try { body = await r.json(); } catch (e) { body = null; }
+  if (r.status === 401) throw new Error("unauthorized: enter the admin token above");
+  if (!r.ok) { var e2 = new Error((body && body.error) || ("HTTP " + r.status)); e2.status = r.status; throw e2; }
+  return body;
+}
+
+async function refresh() {
+  try {
+    state.status = await api("/admin/api/status");
+    if (!state.aliases) state.aliases = (await api("/admin/api/aliases")).aliases;
+    state.error = null;
+    document.getElementById("stamp").textContent = new Date().toLocaleTimeString();
+  } catch (e) { state.error = e.message; }
+  render();
+}
+
+function badge(s) { return h("span", {class: "badge b-" + s}, s); }
+
+function renderTabs() {
+  var nav = document.getElementById("tabs");
+  nav.textContent = "";
+  TABS.forEach(function (t) {
+    nav.appendChild(h("button", {role: "tab", "aria-selected": String(state.tab === t[0]), onclick: function () { state.tab = t[0]; render(); }}, t[1]));
+  });
+}
+
+function gpuCard(g, reserve) {
+  var total = g.total_mib || 1, used = g.used_mib, free = g.free_mib;
+  var rsv = Math.min(reserve || 0, Math.max(free, 0));
+  return h("div", {class: "card"},
+    h("h2", null, "GPU " + g.index + " ", h("span", {class: "mute"}, g.uuid)),
+    h("div", {class: "bar", title: "used / reserved / free"},
+      h("i", {class: "u", style: "width:" + (100 * used / total) + "%"}),
+      h("i", {class: "r", style: "width:" + (100 * rsv / total) + "%"})),
+    h("div", {class: "legend"}, h("span", null, "used " + mib(used)), h("span", null, "reserved " + mib(rsv)), h("span", null, "free " + mib(free)), h("span", null, "total " + mib(g.total_mib))));
+}
+
+function renderDashboard(root) {
+  var s = state.status;
+  var gpus = s.gpus || [];
+  root.appendChild(h("div", {class: "grid"},
+    gpus.length ? gpus.map(function (g) { return gpuCard(g, s.vram_reserve_mib); }) : h("div", {class: "card mute"}, "no GPU data"),
+    h("div", {class: "card"}, h("h2", null, "Host RAM"),
+      h("dl", {class: "kv"},
+        h("dt", null, "available"), h("dd", null, mib(s.mem_available_mib)),
+        h("dt", null, "budget"), h("dd", null, mib(s.mem_budget_mib)),
+        h("dt", null, "VRAM reserve"), h("dd", null, mib(s.vram_reserve_mib)),
+        h("dt", null, "last swap"), h("dd", null, s.swap_count ? s.last_swap_ms + " ms" : "none yet"),
+        h("dt", null, "swaps"), h("dd", null, String(s.swap_count))))));
+  var rows = (s.backends || []).map(function (b) {
+    return h("tr", null,
+      h("td", null, h("strong", null, b.name)), h("td", {class: "hide-s"}, b.tier), h("td", null, badge(b.state)),
+      h("td", null, String(b.in_flight)), h("td", null, b.suppressed ? h("span", {class: "badge b-Draining"}, "suppressed") : ""),
+      h("td", {class: "err"}, b.last_error || ""));
+  });
+  root.appendChild(h("div", {class: "card"}, h("h2", null, "Backends"), h("div", {class: "tw"},
+    h("table", null, h("thead", null, h("tr", null, ["name", "tier", "state", "in-flight", "suppressed", "last error"].map(function (x, i) { return h("th", {class: i === 1 ? "hide-s" : ""}, x); }))), h("tbody", null, rows)))));
+}
+
+function confirmDo(msg, fn) {
+  var dlg = document.getElementById("dlg");
+  document.getElementById("dlg-msg").textContent = msg;
+  if (typeof dlg.showModal !== "function") { if (window.confirm(msg)) fn(); return; }
+  dlg.returnValue = "";
+  dlg.onclose = function () { if (dlg.returnValue === "yes") fn(); };
+  dlg.showModal();
+}
+async function act(name, what) {
+  state.busy[name] = true; state.notice = null; render();
+  try {
+    var r = await api("/admin/api/models/" + encodeURIComponent(name) + "/" + what, {method: "POST"});
+    state.notice = {ok: true, text: what + " " + name + ": ok, state " + r.state + (r.waited_ms != null ? " (" + r.waited_ms + " ms)" : "")};
+  } catch (e) {
+    state.notice = {ok: false, text: what + " " + name + " refused: " + e.message + (e.status ? " (HTTP " + e.status + ")" : "")};
+  }
+  delete state.busy[name];
+  await refresh();
+}
+
+function modelCard(b, info) {
+  info = info || {};
+  var remote = b.tier === "remote", busy = !!state.busy[b.name];
+  var transient = ["Starting", "Draining", "Stopping"].indexOf(b.state) >= 0;
+  var hint = "";
+  if (remote) hint = "remote backend: cannot be started or stopped here";
+  else if (b.suppressed) hint = "suppressed: evicted by an exclusive model; it comes back when that model leaves";
+  else if (b.state === "Draining") hint = "draining: waiting for in-flight requests to finish";
+  else if (b.in_flight > 0 && b.state === "Hot") hint = "stop will drain " + b.in_flight + " in-flight request(s) first and is refused (409) on timeout";
+  var kv = [
+    ["tier", b.tier], ["capabilities", (info.capabilities || []).join(", ") || "-"], ["slots", String(info.max_concurrency)],
+    ["rideable", info.rideable ? "yes" : "no"], ["ttl idle", info.ttl_idle_s ? info.ttl_idle_s + " s" : "off"], ["park", info.park || "default"],
+    ["depends on", (info.depends_on || []).join(", ") || "-"], ["VRAM reserved", js(info.reserved_vram_mib || {})],
+    ["min free", js(info.min_free_mib || {})], ["profiles", (info.profiles || []).join(", ") || "-"]
+  ];
+  var dl = h("dl", {class: "kv"});
+  kv.forEach(function (p) { dl.appendChild(h("dt", null, p[0])); dl.appendChild(h("dd", null, p[1])); });
+  return h("div", {class: "card"},
+    h("h2", null, b.name, " ", badge(b.state)),
+    dl,
+    b.last_error ? h("p", {class: "err"}, "last error: " + b.last_error) : null,
+    hint ? h("p", {class: "mute"}, hint) : null,
+    h("p", null,
+      h("button", {class: "btn", disabled: remote || busy || transient || b.state === "Hot",
+        onclick: function () { confirmDo("Start " + b.name + "? Running exclusive models may be stopped to make room.", function () { act(b.name, "start"); }); }}, "Start"), " ",
+      h("button", {class: "btn danger", disabled: remote || busy || transient || b.state === "Stopped",
+        onclick: function () { confirmDo("Stop " + b.name + "? In-flight requests are drained first.", function () { act(b.name, "stop"); }); }}, "Stop")));
+}
+
+function renderModels(root) {
+  var s = state.status;
+  if (state.notice) root.appendChild(h("div", {class: state.notice.ok ? "card ok" : "banner"}, state.notice.text));
+  root.appendChild(h("div", {class: "grid"}, (s.backends || []).map(function (b) { return modelCard(b, (s.models || {})[b.name]); })));
+  var rows = (state.aliases || []).map(function (a) {
+    return h("tr", null, h("td", null, h("strong", null, a.name)), h("td", null, a.strategy + (a.mode ? " (" + a.mode + ")" : "")),
+      h("td", null, (a.targets || []).join(", ")), h("td", null, (a.fallbacks || []).join(", ")),
+      h("td", null, h("code", null, js(a.defaults || {}))));
+  });
+  root.appendChild(h("div", {class: "card"}, h("h2", null, "Aliases"), h("div", {class: "tw"},
+    h("table", null, h("thead", null, h("tr", null, ["alias", "strategy", "targets", "fallbacks", "defaults"].map(function (x) { return h("th", null, x); }))), h("tbody", null, rows)))));
+}
+
+function renderTest(root) {
+  var aliases = (state.aliases || []).map(function (a) { return a.name; }).concat(Object.keys((state.status || {}).models || {}));
+  var sel = h("select", {id: "t-alias"}, aliases.map(function (a) { return h("option", {value: a}, a); }));
+  var prio = h("select", {id: "t-prio"}, h("option", {value: "interactive"}, "interactive"), h("option", {value: "background"}, "background"));
+  var est = h("input", {id: "t-est", type: "number", min: "0", value: "0", style: "width:120px"});
+  var form = h("form", {class: "row", onsubmit: async function (ev) {
+    ev.preventDefault();
+    try {
+      state.test = await api("/admin/api/route-test", {method: "POST", body: {alias: sel.value, priority: prio.value, est_tokens: Number(est.value) || 0}});
+      state.testErr = null;
+    } catch (e) { state.test = null; state.testErr = e.message; }
+    renderResult();
+  }}, h("label", null, "alias or model", sel), h("label", null, "priority", prio), h("label", null, "estimated tokens", est),
+    h("button", {class: "btn primary", type: "submit"}, "Resolve (dry run)"));
+  root.appendChild(h("div", {class: "card"}, h("h2", null, "Test route"), h("p", {class: "mute"}, "Dry run of the resolver and scheduler plan. Nothing is started or stopped."), form));
+  root.appendChild(h("div", {id: "t-result"}));
+  renderResult();
+}
+function renderResult() {
+  var box = document.getElementById("t-result");
+  if (!box) return;
+  box.textContent = "";
+  if (state.testErr) { box.appendChild(h("div", {class: "banner"}, state.testErr)); return; }
+  var t = state.test;
+  if (!t) return;
+  var r = t.resolved || {};
+  var cls = t.verdict === "reject" ? "err" : t.verdict === "serve_now" ? "ok" : "";
+  var dl = h("dl", {class: "kv"});
+  function row(k, v) { dl.appendChild(h("dt", null, k)); dl.appendChild(h("dd", null, v)); }
+  row("verdict", h("span", {class: "verdict " + cls}, t.verdict + " (HTTP " + t.http_status + ")"));
+  if (r.backend) {
+    row("backend", r.backend); row("backend state", r.state ? badge(r.state) : "n/a");
+    row("fallbacks", (r.fallbacks || []).join(", ") || "-"); row("ride", r.ride ? "yes (never swaps)" : "no");
+    row("would start", t.would_start ? "yes" : "no"); row("would swap", t.would_swap ? "yes" : "no");
+    row("would stop", (t.would_stop || []).join(", ") || "-");
+    row("start dependencies", (t.dependencies_to_start || []).join(", ") || "-");
+    row("restore residents", (t.restores || []).join(", ") || "-");
+    row("applied defaults", h("code", null, js(r.defaults || {})));
+  }
+  row("why", h("ul", {style: "margin:0;padding-left:18px"}, (t.reasons || []).map(function (x) { return h("li", null, x); })));
+  box.appendChild(h("div", {class: "card"}, h("h2", null, "Result for " + t.alias), dl));
+}
+
+function render() {
+  renderTabs();
+  var root = document.getElementById("main");
+  // The test form is not rebuilt by the 2 s refresh while it is open (would drop what the user is typing).
+  if (state.tab === "test" && state.rendered === "test" && state.status) return;
+  root.textContent = "";
+  if (state.error) root.appendChild(h("div", {class: "banner"}, state.error));
+  if (!state.status) { state.rendered = null; root.appendChild(h("p", {class: "mute"}, "loading...")); return; }
+  state.rendered = state.tab;
+  if (state.tab === "dashboard") renderDashboard(root);
+  else if (state.tab === "models") renderModels(root);
+  else renderTest(root);
+}
+
+var tokEl = document.getElementById("token");
+tokEl.value = token();
+tokEl.addEventListener("change", function () {
+  try { sessionStorage.setItem("vr_token", tokEl.value); } catch (e) { /* storage unavailable */ }
+  refresh();
+});
+refresh();
+setInterval(function () { if (!document.hidden) refresh(); }, 2000);
+</script>
+</body>
+</html>

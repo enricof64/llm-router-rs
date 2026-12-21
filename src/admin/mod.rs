@@ -1,0 +1,274 @@
+//! Admin listener (ARCHITECTURE §18): read-only status/aliases, model start/stop actions, resolver dry-run and the
+//! embedded management UI. Never exposed on the public listener.
+use crate::config::{ActiveMode, Alias, Priority};
+use crate::gateway::AppState;
+use crate::resolver::{ResolveError, RouteCtx};
+use crate::scheduler::{BackendState, SchedError};
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const UI_HTML: &str = include_str!("ui.html");
+
+#[derive(Clone)]
+struct Admin {
+    st: AppState,
+    token: Option<String>,
+}
+
+/// Admin router. The optional bearer token comes from the env var named by `server.admin_token_env`.
+pub fn router(st: AppState) -> Router {
+    let token = st.cfg.server.admin_token_env.as_deref().and_then(|n| std::env::var(n).ok());
+    router_with_token(st, token)
+}
+
+/// Same as [`router`] with an explicit token (`None` or empty = auth off).
+pub fn router_with_token(st: AppState, token: Option<String>) -> Router {
+    let a = Admin { st, token: token.filter(|t| !t.is_empty()) };
+    // `/ui` is a static shell without any data: it must load without a header so the page can ask for the token.
+    let api = Router::new()
+        .route("/admin/status", get(status))
+        .route("/admin/api/status", get(api_status))
+        .route("/admin/api/aliases", get(api_aliases))
+        .route("/admin/api/models/{name}/start", post(start))
+        .route("/admin/api/models/{name}/stop", post(stop))
+        .route("/admin/api/route-test", post(route_test))
+        .route_layer(middleware::from_fn_with_state(a.clone(), auth));
+    Router::new().route("/ui", get(ui)).merge(api).with_state(a)
+}
+
+async fn ui() -> Response {
+    let mut r = Html(UI_HTML).into_response();
+    r.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'",
+        ),
+    );
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+fn digest_eq(a: &str, b: &str) -> bool {
+    let (x, y) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
+    x.iter().zip(y.iter()).fold(0u8, |acc, (p, q)| acc | (p ^ q)) == 0
+}
+
+async fn auth(State(a): State<Admin>, req: Request, next: Next) -> Response {
+    if let Some(tok) = &a.token {
+        let ok = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|v| digest_eq(v.trim(), tok))
+            .unwrap_or(false);
+        if !ok {
+            let mut r = (StatusCode::UNAUTHORIZED, Json(json!({"error": "admin token required"}))).into_response();
+            r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            return r;
+        }
+    }
+    next.run(req).await
+}
+
+fn jerr(code: StatusCode, msg: impl ToString) -> Response {
+    (code, Json(json!({"error": msg.to_string()}))).into_response()
+}
+
+async fn status(State(a): State<Admin>) -> Json<Value> {
+    Json(a.st.sched.status())
+}
+
+fn model_info(a: &Admin) -> Value {
+    let mut m = serde_json::Map::new();
+    for (n, c) in &a.st.cfg.models {
+        m.insert(
+            n.clone(),
+            json!({
+                "tier": c.tier,
+                "capabilities": c.capabilities,
+                "max_concurrency": c.max_concurrency,
+                "rideable": c.rideable,
+                "ttl_idle_s": c.ttl_idle_s,
+                "park": c.park.map(|p| format!("{p:?}").to_lowercase()),
+                "autostart": c.autostart,
+                "evict_all": c.evict_all,
+                "depends_on": c.depends_on,
+                "reserved_vram_mib": c.reserved_vram_mib,
+                "min_free_mib": c.min_free_mib,
+                "host_ram_mib": c.host_ram_mib,
+                "profiles": c.profiles.keys().collect::<Vec<_>>(),
+                "cpu_fallback": c.cpu_fallback,
+                "suppressed": a.st.sched.is_suppressed(n),
+            }),
+        );
+    }
+    Value::Object(m)
+}
+
+async fn api_status(State(a): State<Admin>) -> Json<Value> {
+    let mut v = a.st.sched.status();
+    v["models"] = model_info(&a);
+    Json(v)
+}
+
+fn alias_json(name: &str, al: &Alias) -> Value {
+    match al {
+        Alias::Active { fallback, mode, defaults_profile, defaults } => json!({
+            "name": name, "strategy": "active", "mode": if *mode == ActiveMode::Ride { "ride" } else { "hot" },
+            "targets": [], "fallbacks": [fallback], "defaults_profile": defaults_profile, "defaults": defaults,
+        }),
+        Alias::Affinity { candidates, preferred, defaults } => json!({
+            "name": name, "strategy": "affinity", "targets": candidates, "preferred": preferred, "fallbacks": [], "defaults": defaults,
+        }),
+        Alias::Pinned { target, fallbacks, defaults } => json!({
+            "name": name, "strategy": "pinned", "targets": [target], "fallbacks": fallbacks, "defaults": defaults,
+        }),
+        Alias::Spillover { primary, overflow_target, overflow_context_tokens, queue_timeout_ms, defaults } => json!({
+            "name": name, "strategy": "spillover", "targets": [primary], "fallbacks": [overflow_target],
+            "overflow_context_tokens": overflow_context_tokens, "queue_timeout_ms": queue_timeout_ms, "defaults": defaults,
+        }),
+    }
+}
+
+async fn api_aliases(State(a): State<Admin>) -> Json<Value> {
+    let list: Vec<Value> = a.st.cfg.aliases.iter().map(|(n, al)| alias_json(n, al)).collect();
+    Json(json!({ "aliases": list }))
+}
+
+fn sched_status(e: &SchedError) -> StatusCode {
+    match e {
+        SchedError::Unknown(_) => StatusCode::NOT_FOUND,
+        SchedError::DrainTimeout(_) | SchedError::ResidentEvicted(_) => StatusCode::CONFLICT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+fn state_name(a: &Admin, name: &str) -> Value {
+    json!(a.st.sched.backend(name).map(|b| b.state()))
+}
+
+async fn start(State(a): State<Admin>, Path(name): Path<String>) -> Response {
+    if a.st.sched.backend(&name).is_none() {
+        return jerr(StatusCode::NOT_FOUND, format!("unknown model {name}"));
+    }
+    match a.st.sched.start_model(&name).await {
+        Ok(ms) => Json(json!({"model": name, "ok": true, "waited_ms": ms, "state": state_name(&a, &name)})).into_response(),
+        Err(e) => jerr(sched_status(&e), e),
+    }
+}
+
+async fn stop(State(a): State<Admin>, Path(name): Path<String>) -> Response {
+    let Some(b) = a.st.sched.backend(&name) else {
+        return jerr(StatusCode::NOT_FOUND, format!("unknown model {name}"));
+    };
+    if b.cfg.tier == crate::config::Tier::Remote {
+        return jerr(StatusCode::BAD_REQUEST, format!("{name} is remote and cannot be stopped"));
+    }
+    match a.st.sched.stop_model(&name).await {
+        Ok(()) => Json(json!({"model": name, "ok": true, "state": state_name(&a, &name)})).into_response(),
+        Err(e) => jerr(sched_status(&e), e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RouteTest {
+    alias: String,
+    #[serde(default)]
+    priority: Option<String>,
+    #[serde(default)]
+    est_tokens: u64,
+}
+
+/// Dry-run of the resolver plus the scheduler's plan. Reads state only; starts and stops nothing.
+async fn route_test(State(a): State<Admin>, Json(req): Json<RouteTest>) -> Response {
+    let prio = match req.priority.as_deref() {
+        None | Some("interactive") => Priority::Interactive,
+        Some("background") => Priority::Background,
+        Some(o) => return jerr(StatusCode::BAD_REQUEST, format!("priority must be interactive or background, got {o}")),
+    };
+    let prio_s = if prio == Priority::Background { "background" } else { "interactive" };
+    let base = |extra: Value| {
+        let mut v = json!({"alias": req.alias, "priority": prio_s, "est_tokens": req.est_tokens});
+        v.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+        v
+    };
+    let r = match a.st.resolver.resolve(&req.alias, &RouteCtx { est_tokens: req.est_tokens }, &*a.st.sched) {
+        Ok(r) => r,
+        Err(e) => {
+            let status = match e {
+                ResolveError::Unknown(_) => 404,
+                ResolveError::NoRideable => 503,
+                _ => 500,
+            };
+            return Json(base(json!({"ok": false, "http_status": status, "verdict": "reject", "error": e.to_string(),
+                "reasons": [e.to_string()]})))
+            .into_response();
+        }
+    };
+    let sched = &a.st.sched;
+    let plan = sched.plan_preview(&r.backend);
+    let b = sched.backend(&r.backend);
+    let mut reasons: Vec<String> = Vec::new();
+    let (mut verdict, mut status) = ("serve_now", 200);
+    if let (Some(p), Some(b)) = (&plan, b) {
+        if p.state == BackendState::Hot {
+            reasons.push(format!("{} is already Hot", r.backend));
+            if r.ride && !sched.backends[&r.backend].cfg.rideable {
+                reasons.push("backend is not rideable".into());
+            }
+            if r.ride && b.in_flight() >= b.cfg.max_concurrency as usize {
+                reasons.push("ride request would wait for a free slot (no swap)".into());
+            }
+        } else if p.suppressed {
+            verdict = "reject";
+            status = 503;
+            reasons.push(format!("{} is suppressed (evicted by an exclusive model); fallbacks are tried instead", r.backend));
+        } else if r.ride {
+            verdict = "reject";
+            status = 503;
+            reasons.push(format!("ride never swaps and {} is {:?}; the gateway would re-resolve", r.backend, p.state));
+        } else {
+            verdict = if p.victims.is_empty() { "start" } else { "swap" };
+            reasons.push(format!("{} is {:?}: needs a start", r.backend, p.state));
+            if !p.victims.is_empty() {
+                reasons.push(format!("exclusive/evict policy: would stop {} first (drain, then park)", p.victims.join(", ")));
+            }
+            if !p.dependencies_to_start.is_empty() {
+                reasons.push(format!("would also start dependencies: {}", p.dependencies_to_start.join(", ")));
+            }
+            if !p.restores.is_empty() {
+                reasons.push(format!("would restore evicted residents: {}", p.restores.join(", ")));
+            }
+            if prio == Priority::Background && sched.interactive_busy() {
+                reasons.push("background priority: waits while interactive traffic is active".into());
+            }
+        }
+    }
+    Json(base(json!({
+        "ok": status == 200,
+        "http_status": status,
+        "verdict": verdict,
+        "reasons": reasons,
+        "resolved": {
+            "backend": r.backend,
+            "fallbacks": r.fallbacks,
+            "ride": r.ride,
+            "defaults": r.defaults,
+            "state": plan.as_ref().map(|p| p.state),
+        },
+        "would_start": plan.as_ref().map(|p| p.needs_start && !p.suppressed && !r.ride).unwrap_or(false),
+        "would_swap": verdict == "swap",
+        "would_stop": if verdict == "swap" { plan.as_ref().map(|p| p.victims.clone()).unwrap_or_default() } else { vec![] },
+        "dependencies_to_start": plan.as_ref().map(|p| p.dependencies_to_start.clone()).unwrap_or_default(),
+        "restores": plan.as_ref().map(|p| p.restores.clone()).unwrap_or_default(),
+    })))
+    .into_response()
+}

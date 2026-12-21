@@ -53,8 +53,9 @@ pub fn public_router(st: AppState) -> Router {
         .with_state(st)
 }
 
+/// Admin listener router; lives in `crate::admin` (management API + UI).
 pub fn admin_router(st: AppState) -> Router {
-    Router::new().route("/admin/status", get(|State(s): State<AppState>| async move { Json(s.sched.status()) })).with_state(st)
+    crate::admin::router(st)
 }
 
 fn err(status: StatusCode, kind: &str, msg: impl ToString) -> Response {

@@ -8,7 +8,9 @@ and an API proxy (LiteLLM style) on a small multi-GPU box:
 - **Streaming first** — SSE, chunked audio and WebSocket pass-through without buffering; in-flight work is never killed by a swap.
 - **Crash supervision**, priority lanes (interactive vs background), and process-group cleanup (no orphan GPU processes).
 
-Status: **Phase 2** (core scheduler, resolver, gateway, drivers) is implemented and tested against mock engines. See [ARCHITECTURE.md](ARCHITECTURE.md)
+Status: **Phase 2** (core scheduler, resolver, gateway, drivers) is implemented and tested against mock engines, plus a **management UI v1**
+on the admin listener (`/ui`: dashboard, model start/stop, route dry run; one embedded HTML page, no build step; optional bearer token via
+`server.admin_token_env`). See [ARCHITECTURE.md](ARCHITECTURE.md)
 for the design and what is still missing, and [config.example.toml](config.example.toml) for the configuration shape. Everything in this repository
 is generic; deployment-specific configuration (aliases, hosts, keys) belongs outside version control.
 
