@@ -5,7 +5,7 @@ pub mod config;
 pub mod drivers;
 pub mod gateway;
 pub mod hardware;
-pub mod metrics;
 pub mod helper;
+pub mod metrics;
 pub mod resolver;
 pub mod scheduler;
