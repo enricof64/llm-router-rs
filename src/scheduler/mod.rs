@@ -214,6 +214,8 @@ pub struct Scheduler {
     home_busy: AtomicBool,
     /// (consecutive failed home restores, no restore attempt before this instant)
     home_backoff: Mutex<(u32, Option<Instant>)>,
+    /// Shared metrics/tracing handle (cheap clone); the gateway and admin API use the same one.
+    pub metrics: crate::metrics::Metrics,
 }
 
 pub struct ActivityGuard {
@@ -256,6 +258,7 @@ impl Scheduler {
         drivers: HashMap<String, Arc<dyn RuntimeDriver>>,
         reserve: Arc<AtomicU64>,
     ) -> Arc<Self> {
+        let cfg_traffic = cfg.server.traffic_buffer;
         let backends = cfg
             .models
             .iter()
@@ -278,7 +281,12 @@ impl Scheduler {
             hk_handle: Mutex::new(None),
             home_busy: AtomicBool::new(false),
             home_backoff: Mutex::new((0, None)),
+            metrics: crate::metrics::Metrics::new(cfg_traffic),
         })
+    }
+
+    pub fn hw(&self) -> &Arc<dyn HardwareMonitor> {
+        &self.hw
     }
 
     pub fn is_suppressed(&self, n: &str) -> bool {
@@ -415,19 +423,45 @@ impl Scheduler {
         ride: bool,
         slot_wait: Duration,
     ) -> Result<(InFlightGuard, u64), SchedError> {
+        self.acquire_for(name, prio, ride, slot_wait, "-").await
+    }
+
+    /// [`acquire`](Self::acquire) on behalf of request `req` (joins the transaction's requester list in the logs).
+    pub async fn acquire_for(
+        self: &Arc<Self>,
+        name: &str,
+        prio: Priority,
+        ride: bool,
+        slot_wait: Duration,
+        req: &str,
+    ) -> Result<(InFlightGuard, u64), SchedError> {
         let b = self.backends.get(name).ok_or_else(|| SchedError::Unknown(name.into()))?.clone();
+        let _queued = self.metrics.queue_guard(prio == Priority::Interactive);
         let mut total = 0;
         for _ in 0..8 {
             if ride {
                 return match b.admit_wait(true, slot_wait).await {
-                    Admit::Admitted(g) => Ok((g, 0)),
-                    Admit::SlotsFull => Err(SchedError::SlotsFull),
-                    Admit::NotHot => Err(SchedError::NotHot),
+                    Admit::Admitted(g) => {
+                        self.metrics.admission("admitted");
+                        Ok((g, 0))
+                    }
+                    Admit::SlotsFull => {
+                        self.metrics.admission("slots_full");
+                        Err(SchedError::SlotsFull)
+                    }
+                    Admit::NotHot => {
+                        self.metrics.admission("not_hot");
+                        Err(SchedError::NotHot)
+                    }
                 };
+            }
+            if b.state() != BackendState::Hot {
+                self.metrics.note_joiner(name, req);
             }
             total += self.ensure_hot(name, prio).await?;
             if let Admit::Admitted(g) = b.try_admit(false) {
                 b.claims.fetch_add(1, Ordering::SeqCst);
+                self.metrics.admission("admitted");
                 return Ok((g, total));
             }
         }
@@ -447,6 +481,34 @@ impl Scheduler {
 
     /// Runs with `pool` held by the caller (the spawned transaction task).
     async fn run_txn(self: &Arc<Self>, name: &str) -> TxnResult {
+        let txn_id = self.metrics.next_txn_id();
+        let t0 = Instant::now();
+        let target = self.backends[name].clone();
+        target.claims.store(0, Ordering::SeqCst);
+        let mut from: Vec<String> = self.select_victims(&target).iter().map(|v| v.name.clone()).collect();
+        from.sort();
+        let from = if from.is_empty() { "none".to_string() } else { from.join("+") };
+        if target.state() == BackendState::Hot {
+            return Ok(());
+        }
+        tracing::info!(%txn_id, phase = "start", model = name, %from, requesters = ?self.metrics.take_joiners(name), "transaction");
+        let res = self.run_txn_phases(name, &txn_id).await;
+        let requesters = self.metrics.take_joiners(name);
+        match &res {
+            Ok(()) => {
+                let secs = t0.elapsed().as_secs_f64();
+                self.metrics.swap_done(&from, name, secs);
+                tracing::info!(%txn_id, phase = "done", model = name, secs, ?requesters, "transaction");
+            }
+            Err(e) => {
+                self.metrics.swap_failed(e.reason());
+                tracing::warn!(%txn_id, phase = "failed", model = name, error = %e, ?requesters, "transaction");
+            }
+        }
+        res
+    }
+
+    async fn run_txn_phases(self: &Arc<Self>, name: &str, txn_id: &str) -> TxnResult {
         let t0 = Instant::now();
         let target = self.backends[name].clone();
         target.claims.store(0, Ordering::SeqCst);
@@ -457,6 +519,7 @@ impl Scheduler {
 
         // ---- plan: who must leave
         let victims = self.select_victims(&target);
+        tracing::debug!(%txn_id, phase = "drain", victims = victims.len(), "transaction");
         // ---- drain every victim first (I2: nothing stops with work in flight)
         for v in &victims {
             if !v.drain(drain_to).await {
@@ -468,6 +531,7 @@ impl Scheduler {
                 return Err(SchedError::DrainTimeout(v.name.clone()));
             }
         }
+        tracing::debug!(%txn_id, phase = "park", "transaction");
         // ---- park (Phase 2: stop)
         let mut left_evict_all = false;
         for v in &victims {
@@ -485,6 +549,7 @@ impl Scheduler {
         }
         // ---- everything after parking: any error must bring evicted residents back (no stranded suppression)
         let must_restore = !target.cfg.evict_all && (left_evict_all || !self.evicted.lock().unwrap().is_empty());
+        tracing::debug!(%txn_id, phase = "start_backend", model = name, "transaction");
         let res: TxnResult = async {
             if must_restore {
                 self.restore_residents().await;
@@ -734,6 +799,7 @@ impl Scheduler {
 
     async fn on_crash(self: &Arc<Self>, b: &Arc<Backend>, reason: String) {
         tracing::error!(model = %b.name, "backend died: {reason}");
+        self.metrics.crash(&b.name);
         b.bump_epoch();
         *b.last_error.lock().unwrap() = Some(reason);
         b.set_state(BackendState::Failed);
@@ -746,7 +812,10 @@ impl Scheduler {
                     return;
                 }
                 match self.ensure_hot(&b.name, Priority::Interactive).await {
-                    Ok(_) => return,
+                    Ok(_) => {
+                        self.metrics.restart(&b.name);
+                        return;
+                    }
                     Err(e) => tracing::warn!(model = %b.name, attempt, "restart after crash failed: {e}"),
                 }
             }
@@ -815,6 +884,23 @@ impl Scheduler {
             "last_swap_ms": self.last_swap_ms.load(Ordering::Relaxed),
             "swap_count": self.swap_count.load(Ordering::Relaxed),
         })
+    }
+}
+
+impl SchedError {
+    /// Short stable label for `swap_failures_total{reason}`.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            SchedError::Unknown(_) => "unknown",
+            SchedError::BackgroundBusy => "background_busy",
+            SchedError::DrainTimeout(_) => "drain_timeout",
+            SchedError::Insufficient(_) => "insufficient_resources",
+            SchedError::StartFailed(..) => "start_failed",
+            SchedError::ResidentEvicted(_) => "resident_evicted",
+            SchedError::SlotsFull => "slots_full",
+            SchedError::NotHot => "not_hot",
+            SchedError::Unstable(_) => "unstable",
+        }
     }
 }
 

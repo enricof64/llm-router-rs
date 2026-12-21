@@ -39,8 +39,24 @@ pub fn router_with_token(st: AppState, token: Option<String>) -> Router {
         .route("/admin/api/models/{name}/start", post(start))
         .route("/admin/api/models/{name}/stop", post(stop))
         .route("/admin/api/route-test", post(route_test))
+        .route("/admin/api/traffic", get(traffic))
+        .route("/metrics", get(metrics))
         .route_layer(middleware::from_fn_with_state(a.clone(), auth));
     Router::new().route("/ui", get(ui)).merge(api).with_state(a)
+}
+
+#[derive(Deserialize)]
+struct TrafficQuery {
+    limit: Option<usize>,
+}
+
+/// Last finished requests, newest first. Summaries only: no prompt or response content is ever stored.
+async fn traffic(State(a): State<Admin>, axum::extract::Query(q): axum::extract::Query<TrafficQuery>) -> Json<Value> {
+    Json(json!({"requests": a.st.metrics.traffic(q.limit.unwrap_or(100))}))
+}
+
+async fn metrics(State(a): State<Admin>) -> Response {
+    crate::gateway::metrics_response(&a.st)
 }
 
 async fn ui() -> Response {

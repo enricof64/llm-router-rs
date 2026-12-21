@@ -6,6 +6,7 @@ pub mod stream;
 
 use crate::config::{Config, Priority};
 use crate::drivers::Endpoint;
+use crate::metrics::{Metrics, Trace};
 use crate::resolver::{ResolveError, Resolver, RouteCtx, apply_defaults};
 use crate::scheduler::{ActivityGuard, InFlightGuard, Scheduler};
 use axum::body::{Body, Bytes};
@@ -28,19 +29,21 @@ pub struct AppState {
     pub sched: Arc<Scheduler>,
     pub resolver: Arc<Resolver>,
     pub http: reqwest::Client,
+    /// Same handle as `sched.metrics`.
+    pub metrics: Metrics,
 }
 
 impl AppState {
     pub fn new(cfg: Arc<Config>, sched: Arc<Scheduler>) -> Self {
         // No total timeout: streams can be long. Connect timeout only (per-phase timeouts: ARCHITECTURE §19 rule 3).
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().unwrap();
-        Self { resolver: Arc::new(Resolver::new(cfg.clone())), cfg, sched, http }
+        Self { resolver: Arc::new(Resolver::new(cfg.clone())), cfg, metrics: sched.metrics.clone(), sched, http }
     }
 }
 
 pub fn public_router(st: AppState) -> Router {
     let limit = st.cfg.server.max_retryable_body_bytes.max(64 * 1024 * 1024) as usize;
-    Router::new()
+    let mut r = Router::new()
         .route("/v1/chat/completions", post(|s, h, b| json_route(s, h, b, "/chat/completions")))
         .route("/v1/completions", post(|s, h, b| json_route(s, h, b, "/completions")))
         .route("/v1/responses", post(|s, h, b| json_route(s, h, b, "/responses")))
@@ -50,8 +53,43 @@ pub fn public_router(st: AppState) -> Router {
         .route("/v1/audio/transcriptions", post(transcriptions))
         .route("/v1/models", get(models))
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
-        .layer(DefaultBodyLimit::max(limit))
-        .with_state(st)
+        .layer(DefaultBodyLimit::max(limit));
+    if st.cfg.server.metrics_public {
+        r = r.route("/metrics", get(|State(st): State<AppState>| async move { metrics_response(&st) }));
+    }
+    r.layer(axum::middleware::from_fn_with_state(st.clone(), request_id)).with_state(st)
+}
+
+/// Prometheus text exposition of the shared registry (also served by the admin listener).
+pub fn metrics_response(st: &AppState) -> Response {
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], st.metrics.render(&st.sched)).into_response()
+}
+
+/// Accepts a sane client `x-request-id` or generates one, exposes it to handlers (request header), tracing spans and the response.
+async fn request_id(State(st): State<AppState>, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use tracing::Instrument;
+    let id = crate::metrics::accept_or_generate(&st.metrics, req.headers().get("x-request-id").and_then(|v| v.to_str().ok()));
+    let hv = HeaderValue::from_str(&id).unwrap();
+    req.headers_mut().insert("x-request-id", hv.clone());
+    let mut resp = next.run(req).instrument(tracing::info_span!("request", request_id = %id)).await;
+    resp.headers_mut().insert("x-request-id", hv);
+    resp
+}
+
+fn req_id(h: &HeaderMap) -> &str {
+    h.get("x-request-id").and_then(|v| v.to_str().ok()).unwrap_or("-")
+}
+
+/// Bounded label: client-supplied model names that are not configured collapse to `unknown`.
+fn alias_label(cfg: &Config, model: &str) -> String {
+    if cfg.aliases.contains_key(model) || cfg.models.contains_key(model) { model.to_string() } else { "unknown".into() }
+}
+
+/// Record an early error response on the trace and hand the response back.
+fn fail(mut tr: Trace, r: Response) -> Response {
+    tr.set_status(r.status().as_u16());
+    tr.complete();
+    r
 }
 
 /// Admin listener router; lives in `crate::admin` (management API + UI).
@@ -122,11 +160,18 @@ async fn models(State(st): State<AppState>) -> Json<Value> {
 struct GuardedStream<S> {
     inner: S,
     _g: (InFlightGuard, ActivityGuard),
+    tr: Trace,
 }
 impl<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin> Stream for GuardedStream<S> {
     type Item = Result<Bytes, std::io::Error>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(cx).map(|o| o.map(|r| r.map_err(std::io::Error::other)))
+        let o = Pin::new(&mut self.inner).poll_next(cx);
+        match &o {
+            Poll::Ready(Some(Ok(b))) => self.tr.chunk(b),
+            Poll::Ready(_) => self.tr.complete(),
+            Poll::Pending => {}
+        }
+        o.map(|o| o.map(|r| r.map_err(std::io::Error::other)))
     }
 }
 
@@ -134,6 +179,8 @@ struct Attempt {
     backend: String,
     swap_ms: u64,
     guard: InFlightGuard,
+    queue_ms: u64,
+    fallback: bool,
     ep: Endpoint,
     upstream_model: String,
 }
@@ -145,11 +192,20 @@ enum Prep {
 }
 
 /// Make `cand` Hot, admit (slot reservation for ride aliases), and return what is needed to call it.
-async fn prepare(st: &AppState, cand: &str, prio: Priority, ride: bool) -> Result<Attempt, Prep> {
-    match st.sched.acquire(cand, prio, ride, Duration::from_millis(ride_wait_ms(&st.cfg))).await {
+async fn prepare(st: &AppState, cand: &str, prio: Priority, ride: bool, req: &str) -> Result<Attempt, Prep> {
+    let t0 = std::time::Instant::now();
+    match st.sched.acquire_for(cand, prio, ride, Duration::from_millis(ride_wait_ms(&st.cfg)), req).await {
         Ok((guard, swap_ms)) => {
             let b = st.sched.backend(cand).unwrap();
-            Ok(Attempt { backend: cand.into(), swap_ms, guard, ep: b.driver.endpoint(), upstream_model: b.cfg.upstream_model.clone() })
+            Ok(Attempt {
+                backend: cand.into(),
+                swap_ms,
+                guard,
+                queue_ms: t0.elapsed().as_millis() as u64,
+                fallback: false,
+                ep: b.driver.endpoint(),
+                upstream_model: b.cfg.upstream_model.clone(),
+            })
         }
         Err(crate::scheduler::SchedError::NotHot) => Err(Prep::Retry),
         Err(crate::scheduler::SchedError::SlotsFull) => {
@@ -175,7 +231,9 @@ fn resolve_err(e: ResolveError) -> Response {
     }
 }
 
-fn finish(up: reqwest::Response, a: Attempt, alias: &str, act: ActivityGuard) -> Response {
+fn finish(up: reqwest::Response, a: Attempt, alias: &str, act: ActivityGuard, mut tr: Trace) -> Response {
+    tr.set_backend(&a.backend, a.queue_ms, a.swap_ms, a.fallback);
+    tr.set_status(up.status().as_u16());
     let mut rb = Response::builder().status(up.status().as_u16());
     for (k, v) in up.headers() {
         if matches!(k.as_str(), "connection" | "transfer-encoding" | "content-length" | "keep-alive") {
@@ -187,7 +245,7 @@ fn finish(up: reqwest::Response, a: Attempt, alias: &str, act: ActivityGuard) ->
         .header("x-resolved-model", HeaderValue::from_str(&a.backend).unwrap())
         .header("x-swap-duration-ms", a.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
-    let body = Body::from_stream(GuardedStream { inner: Box::pin(up.bytes_stream()), _g: (a.guard, act) });
+    let body = Body::from_stream(GuardedStream { inner: Box::pin(up.bytes_stream()), _g: (a.guard, act), tr });
     rb.body(body).unwrap()
 }
 
@@ -199,18 +257,22 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
     let Some(model) = v.get("model").and_then(|m| m.as_str()).map(str::to_string) else {
         return err(StatusCode::BAD_REQUEST, "missing_model", "request has no `model`");
     };
-    if let Some(r) = authorize(&st.cfg, &headers, &model) {
-        return r;
-    }
     let prio = priority(&headers);
+    let mut tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&st.cfg, &model), prio.label());
+    if let Some(r) = authorize(&st.cfg, &headers, &model) {
+        return fail(tr, r);
+    }
     let est = estimate_tokens(&v);
     let act = st.sched.begin_request(prio);
     if stream::wants_stream(path, &v) {
-        return stream::route(st, headers, v, path, model, prio, est, act).await;
+        return stream::route(st, headers, v, path, model, prio, est, act, tr).await;
     }
     match dispatch(&st, &headers, &v, path, &model, prio, est).await {
-        Ok((up, att, alias)) => finish(up, att, &alias, act),
-        Err(r) => r,
+        Ok((up, att, alias)) => {
+            tr.set_alias(&alias);
+            finish(up, att, &alias, act, tr)
+        }
+        Err(r) => fail(tr, r),
     }
 }
 
@@ -240,7 +302,7 @@ async fn dispatch(
         let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
         let n = cands.len();
         for (i, cand) in cands.into_iter().enumerate() {
-            let att = match prepare(st, &cand, prio, resolved.ride).await {
+            let mut att = match prepare(st, &cand, prio, resolved.ride, req_id(headers)).await {
                 Ok(a) => a,
                 Err(Prep::Retry) => {
                     retry = true;
@@ -251,6 +313,10 @@ async fn dispatch(
                     continue;
                 }
             };
+            if i > 0 {
+                att.fallback = true;
+                st.metrics.fallback(&resolved.backend, &cand);
+            }
             body["model"] = json!(att.upstream_model);
             let mut rb = st.http.post(format!("{}{}", att.ep.base_url, path)).json(&body);
             if let Some((k, val)) = &att.ep.auth_header {
@@ -304,19 +370,20 @@ async fn transcriptions(State(st): State<AppState>, headers: HeaderMap, mut mp: 
     let Some(model) = fields.iter().find(|f| f.name == "model").and_then(|f| String::from_utf8(f.data.to_vec()).ok()) else {
         return err(StatusCode::BAD_REQUEST, "missing_model", "multipart has no `model` field");
     };
-    if let Some(r) = authorize(&st.cfg, &headers, &model) {
-        return r;
-    }
     let prio = priority(&headers);
+    let tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&st.cfg, &model), prio.label());
+    if let Some(r) = authorize(&st.cfg, &headers, &model) {
+        return fail(tr, r);
+    }
     let resolved = match st.resolver.resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
         Ok(r) => r,
-        Err(e) => return resolve_err(e),
+        Err(e) => return fail(tr, resolve_err(e)),
     };
     let act = st.sched.begin_request(prio);
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
-    for cand in cands {
-        let att = match prepare(&st, &cand, prio, false).await {
+    for (ci, cand) in cands.into_iter().enumerate() {
+        let mut att = match prepare(&st, &cand, prio, false, req_id(&headers)).await {
             Ok(a) => a,
             Err(Prep::Fail(r)) => {
                 last = r;
@@ -324,6 +391,10 @@ async fn transcriptions(State(st): State<AppState>, headers: HeaderMap, mut mp: 
             }
             Err(Prep::Retry) => continue,
         };
+        if ci > 0 {
+            att.fallback = true;
+            st.metrics.fallback(&resolved.backend, &cand);
+        }
         // The buffered body is rebuilt for every candidate: fallback replays the same bytes (ARCHITECTURE §6).
         let mut form = reqwest::multipart::Form::new();
         for f in &fields {
@@ -347,11 +418,11 @@ async fn transcriptions(State(st): State<AppState>, headers: HeaderMap, mut mp: 
             Ok(up) if up.status().is_server_error() && cand != *resolved.fallbacks.last().unwrap_or(&resolved.backend) => {
                 last = err(StatusCode::BAD_GATEWAY, "upstream_error", format!("{cand} returned {}", up.status()));
             }
-            Ok(up) => return finish(up, att, &resolved.alias, act),
+            Ok(up) => return finish(up, att, &resolved.alias, act, tr),
             Err(e) => last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {e}")),
         }
     }
-    last
+    fail(tr, last)
 }
 
 #[allow(dead_code)]

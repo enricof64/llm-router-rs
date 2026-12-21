@@ -42,6 +42,12 @@ pub struct Server {
     pub api_keys: Vec<ApiKey>,
     /// Name of an env var holding the admin bearer token. When set and non-empty, `/admin/*` requires it.
     pub admin_token_env: Option<String>,
+    /// How many finished-request summaries the in-memory traffic ring keeps (no prompt/response content).
+    #[serde(default = "d_traffic")]
+    pub traffic_buffer: usize,
+    /// Also serve `/metrics` on the main listener (default: admin listener only).
+    #[serde(default)]
+    pub metrics_public: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
@@ -138,6 +144,16 @@ pub enum Priority {
     #[default]
     Interactive,
     Background,
+}
+
+impl Priority {
+    /// Stable lowercase name used in metrics and logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::Interactive => "interactive",
+            Priority::Background => "background",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
@@ -283,6 +299,9 @@ impl Config {
     }
 }
 
+fn d_traffic() -> usize {
+    500
+}
 fn d_log() -> String {
     "info".into()
 }
