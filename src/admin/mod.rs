@@ -8,13 +8,16 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod audit;
 mod config_api;
+mod edit;
+mod ops;
 
 const UI_HTML: &str = include_str!("ui.html");
 
@@ -49,6 +52,13 @@ pub fn router_with_token(st: AppState, token: Option<String>) -> Router {
         .route("/admin/api/config/apply", post(config_api::apply))
         .route("/admin/api/config/history", get(config_api::history))
         .route("/admin/api/config/rollback/{backup}", post(config_api::rollback))
+        .route("/admin/api/config/aliases/{name}", put(edit::put_alias).delete(edit::delete_alias))
+        .route("/admin/api/config/models/{name}", put(edit::put_model).delete(edit::delete_model))
+        .route("/admin/api/keys", get(edit::list_keys).post(edit::create_key))
+        .route("/admin/api/keys/{name}", put(edit::update_key).delete(edit::delete_key))
+        .route("/admin/api/events", get(ops::events))
+        .route("/admin/api/audit", get(ops::audit_log))
+        .route("/admin/api/maintenance", get(ops::maintenance_get).post(ops::maintenance_set))
         .route_layer(middleware::from_fn_with_state(a.clone(), auth));
     Router::new().route("/ui", get(ui)).merge(api).with_state(a)
 }
@@ -130,6 +140,13 @@ fn model_info(a: &Admin) -> Value {
                 "min_free_mib": c.min_free_mib,
                 "host_ram_mib": c.host_ram_mib,
                 "profiles": c.profiles.keys().collect::<Vec<_>>(),
+                "profiles_full": c.profiles,
+                "upstream_model": c.upstream_model,
+                "args": c.args,
+                "env": c.env.iter().map(|(k, v)| (k.clone(), if edit::secret_name(k) { edit::REDACTED.to_string() } else { v.clone() })).collect::<std::collections::BTreeMap<_, _>>(),
+                "listed": c.listed,
+                "park_verified": c.park_verified,
+                "removed": a.st.sched.backend(n).is_some_and(|b| b.removed()),
                 "cpu_fallback": c.cpu_fallback,
                 "suppressed": a.st.sched.is_suppressed(n),
                 "config_stale": a.st.sched.backend(n).is_some_and(|b| b.config_stale()),

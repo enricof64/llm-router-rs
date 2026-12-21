@@ -32,7 +32,9 @@ th{color:var(--mute);font-weight:500;font-size:12px}
 .b-Hot{color:var(--ok);border-color:var(--ok)}
 .b-Starting,.b-Draining,.b-Stopping{color:var(--warn);border-color:var(--warn)}
 .b-Failed{color:var(--bad);border-color:var(--bad)}
-.b-Stopped,.b-Unloaded{color:var(--mute)}
+.b-Checkpointed,.b-Sleeping,.b-Unloaded{color:var(--acc);border-color:var(--acc)}
+.b-Stopped{color:var(--mute)}
+.b-stale{color:var(--warn);border-color:var(--warn)}.b-removed{color:var(--bad);border-color:var(--bad)}.b-info{color:var(--acc);border-color:var(--acc)}
 .mute{color:var(--mute)}.err{color:var(--bad)}.ok{color:var(--ok)}
 code{font:12px ui-monospace,Menlo,Consolas,monospace;background:var(--bg);padding:1px 5px;border-radius:4px}
 button.btn{cursor:pointer}button.btn:hover{border-color:var(--acc)}button.btn:disabled{opacity:.45;cursor:not-allowed}
@@ -43,7 +45,21 @@ form.row label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:v
 .banner{padding:8px 12px;border-radius:8px;margin-bottom:12px;border:1px solid var(--bad);color:var(--bad)}
 .kv{display:grid;grid-template-columns:max-content 1fr;gap:3px 12px;margin:0}.kv dt{color:var(--mute)}.kv dd{margin:0;word-break:break-word}
 details{margin-bottom:10px}summary{cursor:pointer;font-weight:600}
-dialog{border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--fg);max-width:420px}
+dialog{border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--fg);max-width:min(720px,94vw);width:94vw}
+dialog#dlg{max-width:520px;width:auto}
+textarea{font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px;width:100%}
+textarea.editor{min-height:420px;white-space:pre;overflow:auto;tab-size:2}
+.mono{font:12px ui-monospace,Menlo,Consolas,monospace}
+.diff .add{color:var(--ok)}.diff .del{color:var(--bad)}.diff .chg{color:var(--warn)}
+.diff div{font:12px ui-monospace,Menlo,Consolas,monospace;padding:1px 0;word-break:break-word}
+.fgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}
+.fgrid label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--mute)}
+.fgrid label.wide{grid-column:1/-1}
+.fgrid label.chk{flex-direction:row;align-items:center;gap:6px}
+.warnbox{padding:8px 12px;border-radius:8px;margin:8px 0;border:1px solid var(--warn);color:var(--warn)}
+.actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+#dlg-msg{white-space:pre-wrap;word-break:break-word}
+.keybox{width:100%;font:13px ui-monospace,Menlo,Consolas,monospace}
 dialog::backdrop{background:rgba(0,0,0,.4)}
 .verdict{font-size:16px;font-weight:600}
 @media (max-width:560px){main{padding:10px}header{padding:8px 10px}.hide-s{display:none}}
@@ -54,20 +70,33 @@ dialog::backdrop{background:rgba(0,0,0,.4)}
   <h1>vram-router</h1>
   <nav role="tablist" id="tabs"></nav>
   <label class="tok">token <input id="token" type="password" size="14" autocomplete="off" placeholder="admin token"></label>
+  <label class="tok">actor <input id="actor" type="text" size="8" autocomplete="off" placeholder="admin" maxlength="64"></label>
   <span class="mute" id="stamp"></span>
 </header>
+<div id="banner"></div>
 <main id="main"></main>
+<dialog id="edlg"></dialog>
 <dialog id="dlg"><form method="dialog"><p id="dlg-msg"></p><p style="text-align:right"><button class="btn" value="no">Cancel</button> <button class="btn primary" value="yes">Confirm</button></p></form></dialog>
 <script>
 "use strict";
-var state = {tab: "dashboard", status: null, aliases: null, error: null, notice: null, test: null, busy: {}};
-var TABS = [["dashboard", "Dashboard"], ["models", "Models"], ["test", "Test route"]];
+/* ===== 1. state and helpers ================================================================================ */
+var state = {
+  tab: "dashboard", status: null, aliases: null, error: null, notice: null, test: null, testErr: null, busy: {}, rendered: null,
+  cfg: {text: "", orig: "", loaded: false, report: null, applied: null, err: null, history: [], busy: false},
+  keys: null, traffic: [], tf: {alias: "", cls: "", fb: false, auto: true}, events: null, audit: null, maint: null
+};
+var TABS = [["dashboard", "Dashboard"], ["models", "Models"], ["config", "Config"], ["keys", "Keys"], ["traffic", "Traffic"], ["ops", "Operations"], ["test", "Test route"]];
+/* tabs holding user input are built once and only updated afterwards, so the 2 s refresh never wipes what is typed */
+var STICKY = {config: true, test: true, traffic: true, ops: true};
+var PARKED = ["Unloaded", "Checkpointed", "Sleeping"];
 
 function h(tag, attrs) {
   var el = document.createElement(tag);
   if (attrs) Object.keys(attrs).forEach(function (k) {
     if (k === "class") el.className = attrs[k];
     else if (k.slice(0, 2) === "on") el.addEventListener(k.slice(2), attrs[k]);
+    else if (k === "value") el.value = attrs[k];
+    else if (k === "checked") el.checked = !!attrs[k];
     else if (attrs[k] === true) el.setAttribute(k, "");
     else if (attrs[k] !== false && attrs[k] != null) el.setAttribute(k, String(attrs[k]));
   });
@@ -79,42 +108,142 @@ function add(el, c) {
   if (Array.isArray(c)) c.forEach(function (x) { add(el, x); });
   else el.appendChild(c.nodeType ? c : document.createTextNode(String(c)));
 }
+function clear(el) { el.textContent = ""; return el; }
+function $(id) { return document.getElementById(id); }
 function mib(n) { return n == null ? "n/a" : n >= 1024 ? (n / 1024).toFixed(1) + " GiB" : n + " MiB"; }
 function js(v) { return JSON.stringify(v); }
+function csv(s) { return String(s || "").split(",").map(function (x) { return x.trim(); }).filter(Boolean); }
+function none(v) { return v == null || v === "" || (Array.isArray(v) && !v.length) ? "none" : v; }
+function kvText(o) {
+  var k = Object.keys(o || {});
+  return k.length ? k.map(function (x) { return x + "=" + o[x]; }).join(", ") : "none";
+}
+function canon(v) {
+  if (Array.isArray(v)) return v.map(canon);
+  if (v && typeof v === "object") { var o = {}; Object.keys(v).sort().forEach(function (k) { o[k] = canon(v[k]); }); return o; }
+  return v;
+}
+function same(a, b) { return js(canon(a)) === js(canon(b)); }
+function fmtTime(ms) { return ms ? new Date(ms).toLocaleTimeString() : "never"; }
+function fmtDate(ms) { return ms ? new Date(ms).toLocaleString() : "n/a"; }
+function ms(n) { return n == null ? "-" : n + " ms"; }
 
 function token() { try { return sessionStorage.getItem("vr_token") || ""; } catch (e) { return ""; } }
+function actor() { try { return sessionStorage.getItem("vr_actor") || ""; } catch (e) { return ""; } }
+/* JSON in/out by default; opts.text sends a raw TOML body, opts.raw returns the response text */
 async function api(path, opts) {
   opts = opts || {};
-  var headers = {"Content-Type": "application/json"};
+  var headers = {};
+  if (opts.text != null) headers["Content-Type"] = "text/plain";
+  else if (opts.body !== undefined) headers["Content-Type"] = "application/json";
   if (token()) headers["Authorization"] = "Bearer " + token();
-  var r = await fetch(path, {method: opts.method || "GET", headers: headers, body: opts.body ? js(opts.body) : undefined});
-  var body = null;
-  try { body = await r.json(); } catch (e) { body = null; }
+  if (actor()) headers["x-admin-actor"] = actor();
+  var data = opts.text != null ? opts.text : (opts.body !== undefined ? js(opts.body) : undefined);
+  var r = await fetch(path, {method: opts.method || "GET", headers: headers, body: data});
+  var raw = await r.text();
+  var body = raw;
+  if (!opts.raw) { try { body = raw ? JSON.parse(raw) : null; } catch (e) { body = null; } }
   if (r.status === 401) throw new Error("unauthorized: enter the admin token above");
-  if (!r.ok) { var e2 = new Error((body && body.error) || ("HTTP " + r.status)); e2.status = r.status; throw e2; }
+  if (!r.ok) {
+    var b = (typeof body === "object" && body) || {};
+    var e2 = new Error(b.error || (b.errors && b.errors.join("; ")) || ("HTTP " + r.status));
+    e2.status = r.status; e2.body = b;
+    throw e2;
+  }
   return body;
 }
 
+function badge(s) { return h("span", {class: "badge b-" + s}, s); }
+function stateBadges(b, info) {
+  var out = [badge(b.state)];
+  if (b.config_stale) out.push(" ", h("span", {class: "badge b-stale", title: "running with an older launch config; the new one applies at the next start"}, "config_stale"));
+  if (b.removed) out.push(" ", h("span", {class: "badge b-removed", title: "removed from the config; stops once idle"}, "removed"));
+  if (b.suppressed) out.push(" ", h("span", {class: "badge b-Draining", title: "evicted by an exclusive model"}, "suppressed"));
+  return out;
+}
+
+/* ===== 2. dialogs ========================================================================================== */
+function confirmDo(msg, fn) {
+  var dlg = $("dlg");
+  var box = $("dlg-msg");
+  clear(box);
+  add(box, msg);
+  if (typeof dlg.showModal !== "function") { if (window.confirm(box.textContent)) fn(); return; }
+  dlg.returnValue = "";
+  dlg.onclose = function () { if (dlg.returnValue === "yes") fn(); };
+  dlg.showModal();
+}
+function openDialog(content) {
+  var d = $("edlg");
+  clear(d);
+  add(d, content);
+  if (!d.open) { if (typeof d.showModal === "function") d.showModal(); else d.setAttribute("open", ""); }
+  return d;
+}
+function closeDialog() { var d = $("edlg"); if (d.open && d.close) d.close(); else d.removeAttribute("open"); clear(d); }
+
+/* ===== 3. diff rendering ==================================================================================== */
+function diffLines(d) {
+  var out = [];
+  if (!d) return out;
+  (d.models_added || []).forEach(function (n) { out.push(["add", "+ model " + n]); });
+  (d.models_removed || []).forEach(function (n) { out.push(["del", "- model " + n]); });
+  (d.models_changed || []).forEach(function (m) {
+    out.push(["chg", "~ model " + m.name + ": " + m.fields.join(", ") + (m.launch ? " (launch fields: a running backend becomes config_stale)" : "")]);
+  });
+  (d.aliases_added || []).forEach(function (n) { out.push(["add", "+ alias " + n]); });
+  (d.aliases_removed || []).forEach(function (n) { out.push(["del", "- alias " + n]); });
+  (d.aliases_changed || []).forEach(function (n) { out.push(["chg", "~ alias " + n]); });
+  [["scheduler", d.scheduler_changed], ["server", d.server_changed], ["hardware", d.hardware_changed]].forEach(function (p) {
+    if (p[1] && p[1].length) out.push(["chg", "~ " + p[0] + ": " + p[1].join(", ")]);
+  });
+  return out;
+}
+function diffText(rep) {
+  var l = diffLines(rep && rep.diff).map(function (x) { return x[1]; });
+  if (rep && rep.restart_required && rep.restart_required.length) l.push("restart required for: " + rep.restart_required.join(", "));
+  return l.length ? l.join("\n") : "no changes";
+}
+/* works for validate/dry-run reports ({ok, errors, diff, restart_required}) and apply reports ({applied, diff, ...}) */
+function reportNode(rep) {
+  var box = h("div", {class: "diff"});
+  (rep.errors || []).forEach(function (e) { box.appendChild(h("div", {class: "err"}, "error: " + e)); });
+  var lines = diffLines(rep.diff);
+  lines.forEach(function (x) { box.appendChild(h("div", {class: x[0]}, x[1])); });
+  if (!lines.length && !(rep.errors || []).length) box.appendChild(h("div", {class: "mute"}, "no changes"));
+  if (rep.restart_required && rep.restart_required.length) {
+    box.appendChild(h("div", {class: "chg"}, "restart_required: " + rep.restart_required.join(", ") + " (only read at startup)"));
+  }
+  if (rep.config_stale && rep.config_stale.length) {
+    box.appendChild(h("div", {class: "chg"}, "config_stale: " + rep.config_stale.join(", ") + " (running backends keep their old launch config until the next start)"));
+  }
+  if (rep.models_added && rep.models_added.length) box.appendChild(h("div", {class: "add"}, "models added: " + rep.models_added.join(", ")));
+  if (rep.models_removed && rep.models_removed.length) box.appendChild(h("div", {class: "del"}, "models removed (stop once idle): " + rep.models_removed.join(", ")));
+  if (rep.backup) box.appendChild(h("div", {class: "mute"}, "previous file saved as " + rep.backup));
+  return box;
+}
+
+/* ===== 4. data loading ====================================================================================== */
 async function refresh() {
   try {
     state.status = await api("/admin/api/status");
-    if (!state.aliases) state.aliases = (await api("/admin/api/aliases")).aliases;
+    state.aliases = (await api("/admin/api/aliases")).aliases;
+    if (state.tab === "keys") state.keys = await api("/admin/api/keys");
+    if (state.tab === "traffic" && state.tf.auto) await loadTraffic();
+    if (state.tab === "ops") await loadOps();
     state.error = null;
-    document.getElementById("stamp").textContent = new Date().toLocaleTimeString();
+    $("stamp").textContent = new Date().toLocaleTimeString();
   } catch (e) { state.error = e.message; }
   render();
 }
-
-function badge(s) { return h("span", {class: "badge b-" + s}, s); }
-
-function renderTabs() {
-  var nav = document.getElementById("tabs");
-  nav.textContent = "";
-  TABS.forEach(function (t) {
-    nav.appendChild(h("button", {role: "tab", "aria-selected": String(state.tab === t[0]), onclick: function () { state.tab = t[0]; render(); }}, t[1]));
-  });
+async function loadTraffic() { state.traffic = (await api("/admin/api/traffic?limit=300")).requests; }
+async function loadOps() {
+  var r = await Promise.all([api("/admin/api/events?limit=100"), api("/admin/api/audit?limit=50"), api("/admin/api/maintenance")]);
+  state.events = r[0].events; state.audit = r[1].entries; state.maint = r[2];
 }
+function notify(ok, text) { state.notice = {ok: ok, text: text}; }
 
+/* ===== 5. dashboard ========================================================================================= */
 function gpuCard(g, reserve) {
   var total = g.total_mib || 1, used = g.used_mib, free = g.free_mib;
   var rsv = Math.min(reserve || 0, Math.max(free, 0));
@@ -125,10 +254,20 @@ function gpuCard(g, reserve) {
       h("i", {class: "r", style: "width:" + (100 * rsv / total) + "%"})),
     h("div", {class: "legend"}, h("span", null, "used " + mib(used)), h("span", null, "reserved " + mib(rsv)), h("span", null, "free " + mib(free)), h("span", null, "total " + mib(g.total_mib))));
 }
-
+/* RAM that parked backends (unloaded / checkpointed / sleeping) still hold in the host, estimated from each model's host_ram_mib */
+function parkedRam(s) {
+  var total = 0, names = [];
+  (s.backends || []).forEach(function (b) {
+    if (PARKED.indexOf(b.state) >= 0) { total += ((s.models || {})[b.name] || {}).host_ram_mib || 0; names.push(b.name); }
+  });
+  return {mib: total, names: names};
+}
 function renderDashboard(root) {
   var s = state.status;
   var gpus = s.gpus || [];
+  var pr = parkedRam(s);
+  var rr = (s.config || {}).restart_required || [];
+  if (rr.length) root.appendChild(h("div", {class: "warnbox"}, "restart_required: " + rr.join(", ") + " changed in the config but is only read at startup."));
   root.appendChild(h("div", {class: "grid"},
     gpus.length ? gpus.map(function (g) { return gpuCard(g, s.vram_reserve_mib); }) : h("div", {class: "card mute"}, "no GPU data"),
     h("div", {class: "card"}, h("h2", null, "Host RAM"),
@@ -136,33 +275,28 @@ function renderDashboard(root) {
         h("dt", null, "available"), h("dd", null, mib(s.mem_available_mib)),
         h("dt", null, "budget"), h("dd", null, mib(s.mem_budget_mib)),
         h("dt", null, "VRAM reserve"), h("dd", null, mib(s.vram_reserve_mib)),
+        h("dt", null, "parked RAM held (est.)"), h("dd", null, pr.names.length ? mib(pr.mib) + " (" + pr.names.join(", ") + ")" : "none parked"),
         h("dt", null, "last swap"), h("dd", null, s.swap_count ? s.last_swap_ms + " ms" : "none yet"),
         h("dt", null, "swaps"), h("dd", null, String(s.swap_count))))));
   var rows = (s.backends || []).map(function (b) {
+    var info = (s.models || {})[b.name] || {};
     return h("tr", null,
-      h("td", null, h("strong", null, b.name)), h("td", {class: "hide-s"}, b.tier), h("td", null, badge(b.state)),
-      h("td", null, String(b.in_flight)), h("td", null, b.suppressed ? h("span", {class: "badge b-Draining"}, "suppressed") : ""),
+      h("td", null, h("strong", null, b.name)), h("td", {class: "hide-s"}, b.tier), h("td", null, stateBadges(b, info)),
+      h("td", null, String(b.in_flight)), h("td", {class: "hide-s"}, none(info.capabilities).toString().split(",").join(", ")),
       h("td", {class: "err"}, b.last_error || ""));
   });
   root.appendChild(h("div", {class: "card"}, h("h2", null, "Backends"), h("div", {class: "tw"},
-    h("table", null, h("thead", null, h("tr", null, ["name", "tier", "state", "in-flight", "suppressed", "last error"].map(function (x, i) { return h("th", {class: i === 1 ? "hide-s" : ""}, x); }))), h("tbody", null, rows)))));
+    h("table", null, h("thead", null, h("tr", null, ["name", "tier", "state", "in-flight", "capabilities", "last error"].map(function (x, i) { return h("th", {class: i === 1 || i === 4 ? "hide-s" : ""}, x); }))), h("tbody", null, rows)))));
 }
 
-function confirmDo(msg, fn) {
-  var dlg = document.getElementById("dlg");
-  document.getElementById("dlg-msg").textContent = msg;
-  if (typeof dlg.showModal !== "function") { if (window.confirm(msg)) fn(); return; }
-  dlg.returnValue = "";
-  dlg.onclose = function () { if (dlg.returnValue === "yes") fn(); };
-  dlg.showModal();
-}
+/* ===== 6. models and aliases (with structured edit forms) =================================================== */
 async function act(name, what) {
   state.busy[name] = true; state.notice = null; render();
   try {
     var r = await api("/admin/api/models/" + encodeURIComponent(name) + "/" + what, {method: "POST"});
-    state.notice = {ok: true, text: what + " " + name + ": ok, state " + r.state + (r.waited_ms != null ? " (" + r.waited_ms + " ms)" : "")};
+    notify(true, what + " " + name + ": ok, state " + r.state + (r.waited_ms != null ? " (" + r.waited_ms + " ms)" : ""));
   } catch (e) {
-    state.notice = {ok: false, text: what + " " + name + " refused: " + e.message + (e.status ? " (HTTP " + e.status + ")" : "")};
+    notify(false, what + " " + name + " refused: " + e.message + (e.status ? " (HTTP " + e.status + ")" : ""));
   }
   delete state.busy[name];
   await refresh();
@@ -178,23 +312,27 @@ function modelCard(b, info) {
   else if (b.state === "Draining") hint = "draining: waiting for in-flight requests to finish";
   else if (b.in_flight > 0 && b.state === "Hot") hint = "stop will drain " + b.in_flight + " in-flight request(s) first and is refused (409) on timeout";
   var kv = [
-    ["tier", b.tier], ["capabilities", (info.capabilities || []).join(", ") || "-"], ["slots", String(info.max_concurrency)],
-    ["rideable", info.rideable ? "yes" : "no"], ["ttl idle", info.ttl_idle_s ? info.ttl_idle_s + " s" : "off"], ["park", info.park || "default"],
-    ["depends on", (info.depends_on || []).join(", ") || "-"], ["VRAM reserved", js(info.reserved_vram_mib || {})],
-    ["min free", js(info.min_free_mib || {})], ["profiles", (info.profiles || []).join(", ") || "-"]
+    ["tier", b.tier], ["capabilities", none(info.capabilities).toString().split(",").join(", ")], ["slots", String(info.max_concurrency)],
+    ["rideable", info.rideable ? "yes" : "no"], ["ttl idle", info.ttl_idle_s ? info.ttl_idle_s + " s" : "off"], ["park", (info.park || "default") + (info.park && !info.park_verified ? " (not verified: stop is used)" : "")],
+    ["host RAM", info.host_ram_mib ? mib(info.host_ram_mib) : "none"],
+    ["depends on", none(info.depends_on).toString().split(",").join(", ")], ["VRAM reserved", kvText(info.reserved_vram_mib)],
+    ["min free", kvText(info.min_free_mib)], ["profiles", none(info.profiles).toString().split(",").join(", ")],
+    ["listed", info.listed === false ? "no" : "yes"]
   ];
   var dl = h("dl", {class: "kv"});
   kv.forEach(function (p) { dl.appendChild(h("dt", null, p[0])); dl.appendChild(h("dd", null, p[1])); });
   return h("div", {class: "card"},
-    h("h2", null, b.name, " ", badge(b.state)),
+    h("h2", null, b.name, " ", stateBadges(b, info)),
     dl,
     b.last_error ? h("p", {class: "err"}, "last error: " + b.last_error) : null,
     hint ? h("p", {class: "mute"}, hint) : null,
-    h("p", null,
+    h("p", {class: "actions"},
       h("button", {class: "btn", disabled: remote || busy || transient || b.state === "Hot",
-        onclick: function () { confirmDo("Start " + b.name + "? Running exclusive models may be stopped to make room.", function () { act(b.name, "start"); }); }}, "Start"), " ",
+        onclick: function () { confirmDo("Start " + b.name + "? Running exclusive models may be stopped to make room.", function () { act(b.name, "start"); }); }}, "Start"),
       h("button", {class: "btn danger", disabled: remote || busy || transient || b.state === "Stopped",
-        onclick: function () { confirmDo("Stop " + b.name + "? In-flight requests are drained first.", function () { act(b.name, "stop"); }); }}, "Stop")));
+        onclick: function () { confirmDo("Stop " + b.name + "? In-flight requests are drained first.", function () { act(b.name, "stop"); }); }}, "Stop"),
+      h("button", {class: "btn", onclick: function () { modelForm(b.name, info); }}, "Edit"),
+      h("button", {class: "btn danger", onclick: function () { deleteWithPreview("/admin/api/config/models/" + encodeURIComponent(b.name), "Delete model " + b.name); }}, "Delete")));
 }
 
 function renderModels(root) {
@@ -203,13 +341,459 @@ function renderModels(root) {
   root.appendChild(h("div", {class: "grid"}, (s.backends || []).map(function (b) { return modelCard(b, (s.models || {})[b.name]); })));
   var rows = (state.aliases || []).map(function (a) {
     return h("tr", null, h("td", null, h("strong", null, a.name)), h("td", null, a.strategy + (a.mode ? " (" + a.mode + ")" : "")),
-      h("td", null, (a.targets || []).join(", ")), h("td", null, (a.fallbacks || []).join(", ")),
-      h("td", null, h("code", null, js(a.defaults || {}))));
+      h("td", null, none(a.targets).toString().split(",").join(", ")), h("td", null, none(a.fallbacks).toString().split(",").join(", ")),
+      h("td", null, h("code", null, kvText(a.defaults))),
+      h("td", {class: "actions"},
+        h("button", {class: "btn", onclick: function () { aliasForm(a); }}, "Edit"),
+        h("button", {class: "btn danger", onclick: function () { deleteWithPreview("/admin/api/config/aliases/" + encodeURIComponent(a.name), "Delete alias " + a.name); }}, "Delete")));
   });
-  root.appendChild(h("div", {class: "card"}, h("h2", null, "Aliases"), h("div", {class: "tw"},
-    h("table", null, h("thead", null, h("tr", null, ["alias", "strategy", "targets", "fallbacks", "defaults"].map(function (x) { return h("th", null, x); }))), h("tbody", null, rows)))));
+  root.appendChild(h("div", {class: "card"}, h("h2", null, "Aliases"),
+    h("p", null, h("button", {class: "btn primary", onclick: function () { aliasForm(null); }}, "New alias")),
+    h("div", {class: "tw"},
+      h("table", null, h("thead", null, h("tr", null, ["alias", "strategy", "targets", "fallbacks", "defaults", ""].map(function (x) { return h("th", null, x); }))), h("tbody", null, rows)))));
 }
 
+/* A form dialog with a diff-before-apply step: "Preview" sends the request with dry_run=1 and shows the validator report and
+   the diff; "Apply" only unlocks after a preview without errors, and any later edit of the form locks it again. */
+function formDialog(title, intro, formNode, buildReq, done) {
+  var out = h("div");
+  var applyBtn = h("button", {class: "btn primary", disabled: true}, "Apply");
+  var previewBtn = h("button", {class: "btn"}, "Preview diff");
+  function lock() { applyBtn.disabled = true; }
+  formNode.addEventListener("input", lock);
+  formNode.addEventListener("change", lock);
+  previewBtn.addEventListener("click", async function () {
+    clear(out);
+    try {
+      var rq = buildReq();
+      var rep = await api(rq.path + "?dry_run=1", {method: rq.method, body: rq.body});
+      out.appendChild(h("h2", null, "Diff (nothing is written yet)"));
+      out.appendChild(reportNode(rep));
+      applyBtn.disabled = !rep.ok;
+    } catch (e) {
+      out.appendChild(h("div", {class: "banner"}, e.message));
+      if (e.body && e.body.errors) out.appendChild(reportNode(e.body));
+    }
+  });
+  applyBtn.addEventListener("click", async function () {
+    applyBtn.disabled = true;
+    try {
+      var rq = buildReq();
+      var rep = await api(rq.path, {method: rq.method, body: rq.body});
+      done(rep);
+    } catch (e) {
+      clear(out);
+      out.appendChild(h("div", {class: "banner"}, e.message));
+      if (e.body && e.body.errors) out.appendChild(reportNode(e.body));
+    }
+  });
+  openDialog(h("div", null, h("h2", null, title), intro ? h("p", {class: "mute"}, intro) : null, formNode, h("div", {class: "actions"},
+    h("button", {class: "btn", onclick: closeDialog}, "Close"), previewBtn, applyBtn), out));
+}
+async function deleteWithPreview(path, label) {
+  try {
+    var rep = await api(path + "?dry_run=1", {method: "DELETE"});
+    if (!rep.ok) { notify(false, label + " refused by the validator: " + (rep.errors || []).join("; ")); render(); return; }
+    confirmDo(label + "?\n\n" + diffText(rep), async function () {
+      try { await api(path, {method: "DELETE"}); notify(true, label + ": done"); } catch (e) { notify(false, label + " failed: " + e.message); }
+      state.keys = null;
+      await refresh();
+    });
+  } catch (e) { notify(false, label + " failed: " + e.message); render(); }
+}
+function lab(text, input, cls) { return h("label", {class: cls || ""}, text, input); }
+function chk(text, checked) {
+  var i = h("input", {type: "checkbox", checked: !!checked});
+  return {box: h("label", {class: "chk"}, i, text), input: i};
+}
+
+function aliasForm(a) {
+  var isNew = !a; a = a || {strategy: "pinned", targets: [], fallbacks: [], defaults: {}};
+  var name = h("input", {type: "text", value: a.name || "", disabled: !isNew, placeholder: "alias name"});
+  var strat = h("select", null, ["pinned", "active", "affinity", "spillover"].map(function (x) { return h("option", {value: x, selected: x === a.strategy}, x); }));
+  var targets = h("input", {type: "text", value: (a.targets || []).join(", ")});
+  var fallbacks = h("input", {type: "text", value: (a.fallbacks || []).join(", ")});
+  var preferred = h("input", {type: "text", value: a.preferred || ""});
+  var mode = h("select", null, ["hot", "ride"].map(function (x) { return h("option", {value: x, selected: x === (a.mode || "hot")}, x); }));
+  var profile = h("input", {type: "text", value: a.defaults_profile || ""});
+  var ovTok = h("input", {type: "number", min: "0", value: a.overflow_context_tokens == null ? "" : a.overflow_context_tokens});
+  var qTo = h("input", {type: "number", min: "0", value: a.queue_timeout_ms == null ? "" : a.queue_timeout_ms});
+  var defs = h("textarea", {rows: "4", spellcheck: "false"}); defs.value = js(a.defaults || {});
+  var hint = h("p", {class: "mute"});
+  var rows = {
+    targets: lab("targets (comma separated)", targets), fallbacks: lab("fallbacks (comma separated)", fallbacks), preferred: lab("preferred", preferred),
+    mode: lab("mode", mode), profile: lab("defaults_profile", profile), ovTok: lab("overflow_context_tokens", ovTok), qTo: lab("queue_timeout_ms", qTo)
+  };
+  var HINTS = {
+    pinned: "targets[0] is the model; fallbacks are tried in order when it is evicted, failed or errors before output.",
+    active: "Resolves to whatever exclusive model is hot. fallbacks[0] is the model used when none is hot. mode ride never swaps.",
+    affinity: "targets are the candidates; preferred is started when none of them is hot.",
+    spillover: "targets[0] is the primary, fallbacks[0] the overflow target used above overflow_context_tokens or when the primary queue times out."
+  };
+  var SHOW = {pinned: ["targets", "fallbacks"], active: ["fallbacks", "mode", "profile"], affinity: ["targets", "preferred"], spillover: ["targets", "fallbacks", "ovTok", "qTo"]};
+  function layout() {
+    Object.keys(rows).forEach(function (k) { rows[k].hidden = SHOW[strat.value].indexOf(k) < 0; });
+    clear(hint); add(hint, HINTS[strat.value]);
+  }
+  strat.addEventListener("change", layout);
+  layout();
+  var form = h("div", {class: "fgrid"}, lab("name", name), lab("strategy", strat), rows.targets, rows.fallbacks, rows.preferred, rows.mode, rows.profile, rows.ovTok, rows.qTo,
+    lab("defaults (JSON object merged into every request)", defs, "wide"));
+  formDialog(isNew ? "New alias" : "Edit alias " + a.name, null, h("div", null, hint, form), function () {
+    var nm = (isNew ? name.value : a.name).trim();
+    if (!nm) throw new Error("alias name is required");
+    var d;
+    try { d = JSON.parse(defs.value || "{}"); } catch (e) { throw new Error("defaults is not valid JSON"); }
+    if (!d || typeof d !== "object" || Array.isArray(d)) throw new Error("defaults must be a JSON object");
+    var b = {strategy: strat.value, defaults: d};
+    var show = SHOW[strat.value];
+    if (show.indexOf("targets") >= 0) b.targets = csv(targets.value);
+    if (show.indexOf("fallbacks") >= 0) b.fallbacks = csv(fallbacks.value);
+    if (show.indexOf("preferred") >= 0) b.preferred = preferred.value.trim();
+    if (show.indexOf("mode") >= 0) b.mode = mode.value;
+    if (show.indexOf("profile") >= 0 && profile.value.trim()) b.defaults_profile = profile.value.trim();
+    if (show.indexOf("ovTok") >= 0 && ovTok.value !== "") b.overflow_context_tokens = Number(ovTok.value);
+    if (show.indexOf("qTo") >= 0 && qTo.value !== "") b.queue_timeout_ms = Number(qTo.value);
+    return {path: "/admin/api/config/aliases/" + encodeURIComponent(nm), method: "PUT", body: b};
+  }, function (rep) {
+    closeDialog(); notify(true, "alias saved" + (a.name ? ": " + a.name : "") + " (" + diffLines(rep.diff).length + " change(s) applied, backup " + (rep.backup || "none") + ")"); refresh();
+  });
+}
+
+function numMap(text, what) {
+  var o = {};
+  String(text || "").split(/[\n,]/).map(function (x) { return x.trim(); }).filter(Boolean).forEach(function (l) {
+    var i = l.indexOf("=");
+    var n = Number(l.slice(i + 1));
+    if (i < 1 || !isFinite(n) || n < 0) throw new Error(what + ": expected gpu=MiB entries, got " + l);
+    o[l.slice(0, i).trim()] = n;
+  });
+  return o;
+}
+function numMapText(o) { return Object.keys(o || {}).map(function (k) { return k + "=" + o[k]; }).join("\n"); }
+
+function modelForm(name, info) {
+  info = info || {};
+  var f = {};
+  f.upstream_model = h("input", {type: "text", value: info.upstream_model || ""});
+  f.capabilities = h("input", {type: "text", value: (info.capabilities || []).join(", ")});
+  f.max_concurrency = h("input", {type: "number", min: "1", value: info.max_concurrency || 1});
+  f.ttl_idle_s = h("input", {type: "number", min: "0", value: info.ttl_idle_s || 0});
+  f.host_ram_mib = h("input", {type: "number", min: "0", value: info.host_ram_mib || 0});
+  f.park = h("select", null, ["", "unload", "sleep", "checkpoint", "stop"].map(function (x) { return h("option", {value: x, selected: x === (info.park || "")}, x || "default (scheduler.default_park)"); }));
+  var rideable = chk("rideable", info.rideable), verified = chk("park_verified (a measured spike unlocked the strategy)", info.park_verified), listed = chk("listed on /v1/models", info.listed !== false);
+  f.depends_on = h("input", {type: "text", value: (info.depends_on || []).join(", ")});
+  f.args = h("textarea", {rows: "4", spellcheck: "false"}); f.args.value = (info.args || []).join("\n");
+  f.env = h("textarea", {rows: "4", spellcheck: "false"});
+  f.env.value = Object.keys(info.env || {}).map(function (k) { return k + "=" + info.env[k]; }).join("\n");
+  f.min_free_mib = h("textarea", {rows: "2", spellcheck: "false"}); f.min_free_mib.value = numMapText(info.min_free_mib);
+  f.reserved_vram_mib = h("textarea", {rows: "2", spellcheck: "false"}); f.reserved_vram_mib.value = numMapText(info.reserved_vram_mib);
+  f.profiles = h("textarea", {rows: "5", spellcheck: "false"}); f.profiles.value = JSON.stringify(info.profiles_full || {}, null, 2);
+  var form = h("div", {class: "fgrid"},
+    lab("upstream_model", f.upstream_model), lab("capabilities (comma separated)", f.capabilities), lab("max_concurrency (slots)", f.max_concurrency),
+    lab("ttl_idle_s (0 = off)", f.ttl_idle_s), lab("host_ram_mib", f.host_ram_mib), lab("park", f.park),
+    rideable.box, verified.box, listed.box, lab("depends_on (comma separated)", f.depends_on),
+    lab("args (one per line)", f.args, "wide"),
+    lab("env (KEY=VALUE per line; secret-looking names are redacted and cannot be changed here)", f.env, "wide"),
+    lab("min_free_mib (gpu=MiB per line)", f.min_free_mib), lab("reserved_vram_mib (gpu=MiB per line)", f.reserved_vram_mib),
+    lab("profiles (JSON: name -> request parameters)", f.profiles, "wide"));
+  formDialog("Edit model " + name, "Only the fields you change are sent. Tier, driver, command and port are launch settings: edit them in the Config tab.", form, function () {
+    var b = {};
+    function put(k, v, old) { if (!same(v, old)) b[k] = v; }
+    put("upstream_model", f.upstream_model.value.trim(), info.upstream_model);
+    put("capabilities", csv(f.capabilities.value), info.capabilities || []);
+    put("max_concurrency", Number(f.max_concurrency.value), info.max_concurrency);
+    put("ttl_idle_s", Number(f.ttl_idle_s.value) || 0, info.ttl_idle_s || 0);
+    put("host_ram_mib", Number(f.host_ram_mib.value) || 0, info.host_ram_mib || 0);
+    if ((f.park.value || null) !== (info.park || null)) b.park = f.park.value || null;
+    put("rideable", rideable.input.checked, !!info.rideable);
+    put("park_verified", verified.input.checked, !!info.park_verified);
+    put("listed", listed.input.checked, info.listed !== false);
+    put("depends_on", csv(f.depends_on.value), info.depends_on || []);
+    put("args", f.args.value.split("\n").map(function (x) { return x.trim(); }).filter(Boolean), info.args || []);
+    var env = {};
+    f.env.value.split("\n").map(function (x) { return x.trim(); }).filter(Boolean).forEach(function (l) {
+      var i = l.indexOf("=");
+      if (i < 1) throw new Error("env: expected KEY=VALUE, got " + l);
+      env[l.slice(0, i)] = l.slice(i + 1);
+    });
+    put("env", env, info.env || {});
+    put("min_free_mib", numMap(f.min_free_mib.value, "min_free_mib"), info.min_free_mib || {});
+    put("reserved_vram_mib", numMap(f.reserved_vram_mib.value, "reserved_vram_mib"), info.reserved_vram_mib || {});
+    var pr;
+    try { pr = JSON.parse(f.profiles.value || "{}"); } catch (e) { throw new Error("profiles is not valid JSON"); }
+    put("profiles", pr, info.profiles_full || {});
+    if (!Object.keys(b).length) throw new Error("nothing changed");
+    return {path: "/admin/api/config/models/" + encodeURIComponent(name), method: "PUT", body: b};
+  }, function (rep) {
+    closeDialog(); notify(true, "model " + name + " saved (backup " + (rep.backup || "none") + "); config_stale: " + (none(rep.config_stale) === "none" ? "none" : rep.config_stale.join(", "))); refresh();
+  });
+}
+
+/* ===== 7. config tab: full TOML editor, validate, apply, history, rollback ================================== */
+async function cfgLoad(force) {
+  var c = state.cfg;
+  try {
+    c.text = await api("/admin/api/config", {raw: true});
+    c.orig = c.text; c.loaded = true; c.err = null; if (force) c.draft = null;
+    var ta = $("cfg-text");
+    if (ta && (force || !ta.dataset.dirty)) { ta.value = c.text; delete ta.dataset.dirty; }
+    await cfgHistory();
+  } catch (e) { c.err = e.message; }
+  cfgUpdate();
+}
+async function cfgHistory() {
+  try { state.cfg.history = (await api("/admin/api/config/history")).backups; } catch (e) { state.cfg.history = []; }
+}
+async function cfgValidate() {
+  var c = state.cfg;
+  c.applied = null;
+  try { c.report = await api("/admin/api/config/validate", {method: "POST", text: $("cfg-text").value}); c.err = null; } catch (e) { c.report = null; c.err = e.message; }
+  cfgUpdate();
+  return c.report;
+}
+async function cfgApply() {
+  var c = state.cfg;
+  var rep = await cfgValidate();
+  if (!rep) return;
+  if (!rep.ok) return;
+  var live = "";
+  try { live = await api("/admin/api/config", {raw: true}); } catch (e) { live = c.orig; }
+  var warn = live !== c.orig ? "WARNING: the active config changed on the server since you loaded it; applying replaces those changes (the old file is backed up).\n\n" : "";
+  confirmDo(warn + "Apply this config?\n\n" + diffText(rep), async function () {
+    c.busy = true; cfgUpdate();
+    try {
+      c.applied = await api("/admin/api/config/apply", {method: "POST", text: $("cfg-text").value});
+      c.err = null; c.report = null;
+      await cfgLoad(true);
+    } catch (e) { c.applied = null; c.err = e.message; if (e.body && e.body.errors) c.report = e.body; }
+    c.busy = false; cfgUpdate(); refresh();
+  });
+}
+async function cfgRollback(backup) {
+  var c = state.cfg;
+  var preview = "The current file is backed up first, then " + backup + " becomes the active config.";
+  confirmDo("Roll back to " + backup + "?\n\n" + preview, async function () {
+    c.busy = true; cfgUpdate();
+    try {
+      c.applied = await api("/admin/api/config/rollback/" + encodeURIComponent(backup), {method: "POST"});
+      c.err = null; c.report = null;
+      await cfgLoad(true);
+    } catch (e) { c.applied = null; c.err = e.message; }
+    c.busy = false; cfgUpdate(); refresh();
+  });
+}
+function buildConfig(root) {
+  var c = state.cfg;
+  var ta = h("textarea", {id: "cfg-text", class: "editor", spellcheck: "false", wrap: "off", autocomplete: "off", "aria-label": "config.toml"});
+  ta.value = c.text;
+  if (c.draft != null) { ta.value = c.draft; ta.dataset.dirty = "1"; }
+  ta.addEventListener("input", function () { ta.dataset.dirty = "1"; c.draft = ta.value; cfgCursor(); });
+  ta.addEventListener("click", cfgCursor);
+  ta.addEventListener("keyup", cfgCursor);
+  root.appendChild(h("div", {class: "card"}, h("h2", null, "config.toml"),
+    h("div", {id: "cfg-markers"}),
+    h("p", {class: "mute"}, "Edits go through the same validator as startup. Validate shows errors and the diff against the active config; Apply asks for confirmation, backs up the old file and reloads without a restart. Comments and formatting are kept exactly as you type them."),
+    ta,
+    h("div", {class: "actions"},
+      h("button", {class: "btn", id: "cfg-validate", onclick: cfgValidate}, "Validate"),
+      h("button", {class: "btn primary", id: "cfg-apply", onclick: cfgApply}, "Apply"),
+      h("button", {class: "btn", onclick: function () { confirmDo("Discard your edits and reload the active config text?", function () { cfgLoad(true); }); }}, "Reload text from server"),
+      h("span", {class: "mute mono", id: "cfg-cursor"}))));
+  root.appendChild(h("div", {id: "cfg-result"}));
+  root.appendChild(h("div", {class: "card"}, h("h2", null, "History (rollback)"), h("div", {id: "cfg-history"})));
+  if (!c.loaded) cfgLoad(true); else cfgUpdate();
+}
+function cfgCursor() {
+  var ta = $("cfg-text"), el = $("cfg-cursor");
+  if (!ta || !el) return;
+  var before = ta.value.slice(0, ta.selectionStart);
+  var line = before.split("\n").length;
+  el.textContent = "line " + line + " of " + ta.value.split("\n").length;
+}
+function cfgUpdate() {
+  var c = state.cfg;
+  var mk = $("cfg-markers"), res = $("cfg-result"), hist = $("cfg-history");
+  if (!mk || !res || !hist) return;
+  var s = state.status || {};
+  var rr = (s.config || {}).restart_required || [];
+  var stale = (s.backends || []).filter(function (b) { return b.config_stale; }).map(function (b) { return b.name; });
+  var removed = (s.backends || []).filter(function (b) { return b.removed; }).map(function (b) { return b.name; });
+  clear(mk);
+  if (rr.length) mk.appendChild(h("div", {class: "warnbox"}, "restart_required: " + rr.join(", ") + " changed but is only read at startup."));
+  if (stale.length) mk.appendChild(h("div", {class: "warnbox"}, "config_stale: " + stale.join(", ") + " run with an older launch config; the new one applies at their next start."));
+  if (removed.length) mk.appendChild(h("div", {class: "warnbox"}, "removed: " + removed.join(", ") + " are no longer in the config and stop once idle."));
+  clear(res);
+  if (c.err) res.appendChild(h("div", {class: "banner"}, c.err));
+  if (c.report) res.appendChild(h("div", {class: "card"}, h("h2", null, c.report.ok ? "Validation passed" : "Validation failed"), reportNode(c.report)));
+  if (c.applied) res.appendChild(h("div", {class: "card"}, h("h2", null, "Applied"), reportNode(c.applied)));
+  clear(hist);
+  var rows = (c.history || []).map(function (b) {
+    return h("tr", null, h("td", null, h("code", null, b.name)), h("td", null, fmtDate(b.timestamp_ms)), h("td", {class: "hide-s"}, b.size_bytes + " B"),
+      h("td", null, h("button", {class: "btn", disabled: c.busy, onclick: function () { cfgRollback(b.name); }}, "Rollback")));
+  });
+  hist.appendChild(rows.length ? h("div", {class: "tw"}, h("table", null, h("thead", null, h("tr", null, ["backup", "time", "size", ""].map(function (x) { return h("th", null, x); }))), h("tbody", null, rows)))
+    : h("p", {class: "mute"}, "no backups yet: every apply keeps the previous file here"));
+  var ap = $("cfg-apply"), va = $("cfg-validate");
+  if (ap) ap.disabled = c.busy;
+  if (va) va.disabled = c.busy;
+  cfgCursor();
+}
+
+/* ===== 8. keys tab ========================================================================================== */
+function renderKeys(root) {
+  if (state.notice) root.appendChild(h("div", {class: state.notice.ok ? "card ok" : "banner"}, state.notice.text));
+  var k = state.keys;
+  if (!k) { root.appendChild(h("p", {class: "mute"}, "loading...")); return; }
+  var rows = (k.keys || []).map(function (x) {
+    return h("tr", null, h("td", null, h("strong", null, x.name)), h("td", null, x.kind), h("td", null, none(x.allowed_aliases).toString().split(",").join(", ")),
+      h("td", null, x.last_seen_ms ? fmtDate(x.last_seen_ms) : "not seen since restart"),
+      h("td", {class: "actions"},
+        h("button", {class: "btn", onclick: function () { keyForm(x); }}, "Edit aliases"),
+        h("button", {class: "btn danger", onclick: function () { deleteWithPreview("/admin/api/keys/" + encodeURIComponent(x.name), "Delete key " + x.name); }}, "Delete")));
+  });
+  root.appendChild(h("div", {class: "card"}, h("h2", null, "API keys"),
+    k.auth_enabled ? h("p", {class: "mute"}, "Gateway authentication is ON: every request needs one of these keys.")
+      : h("p", {class: "warnbox"}, "No keys configured: the gateway is open. Creating the first key turns authentication on for every client."),
+    h("p", {class: "mute"}, "Only the sha256 of a generated key is stored; keys can never be shown again. last seen is kept in memory and resets on restart."),
+    h("p", null, h("button", {class: "btn primary", onclick: function () { keyCreateForm(); }}, "Create key")),
+    h("div", {class: "tw"}, h("table", null, h("thead", null, h("tr", null, ["name", "kind", "allowed aliases", "last seen", ""].map(function (x) { return h("th", null, x); }))),
+      h("tbody", null, rows.length ? rows : h("tr", null, h("td", {colspan: 5, class: "mute"}, "none")))))));
+}
+function aliasChoices(selected) {
+  var names = ["*"].concat((state.aliases || []).map(function (a) { return a.name; })).concat(Object.keys((state.status || {}).models || {}));
+  var boxes = names.map(function (n) { var c = chk(n === "*" ? "* (all aliases)" : n, selected.indexOf(n) >= 0); c.input.value = n; return c; });
+  return {node: h("div", {class: "fgrid"}, boxes.map(function (b) { return b.box; })), values: function () { return boxes.filter(function (b) { return b.input.checked; }).map(function (b) { return b.input.value; }); }};
+}
+function keyForm(x) {
+  var ch = aliasChoices(x.allowed_aliases || []);
+  formDialog("Edit key " + x.name, "Which aliases and models this key may call.", ch.node, function () {
+    return {path: "/admin/api/keys/" + encodeURIComponent(x.name), method: "PUT", body: {allowed_aliases: ch.values()}};
+  }, function () { closeDialog(); notify(true, "key " + x.name + " updated"); refresh(); });
+}
+function keyCreateForm() {
+  var name = h("input", {type: "text", maxlength: "64", placeholder: "e.g. ci-bot"});
+  var ch = aliasChoices([]);
+  var n = h("div", null, h("div", {class: "fgrid"}, lab("key name (A-Z a-z 0-9 _ . -)", name)), h("p", {class: "mute"}, "allowed aliases (none selected = the key can call nothing)"), ch.node);
+  formDialog("Create API key", "The server generates 32 random bytes and stores only their sha256. The key itself is shown exactly once, right after Apply.", n, function () {
+    if (!name.value.trim()) throw new Error("key name is required");
+    return {path: "/admin/api/keys", method: "POST", body: {name: name.value.trim(), allowed_aliases: ch.values()}};
+  }, function (rep) { showSecret(name.value.trim(), rep.key); refresh(); });
+}
+/* The plaintext lives only in this input; closing the dialog empties it. */
+function showSecret(name, key) {
+  var inp = h("input", {type: "text", class: "keybox", readonly: true, value: key});
+  var msg = h("span", {class: "mute"});
+  function done() { inp.value = ""; closeDialog(); }
+  $("edlg").onclose = function () { inp.value = ""; };
+  openDialog(h("div", null, h("h2", null, "Key created: " + name),
+    h("div", {class: "warnbox"}, "Copy it now. It is shown exactly once and cannot be recovered; only its hash is stored."),
+    inp,
+    h("div", {class: "actions"},
+      h("button", {class: "btn primary", onclick: function () {
+        inp.select();
+        var ok = false;
+        try { if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(inp.value); ok = true; } else ok = document.execCommand("copy"); } catch (e) { ok = false; }
+        clear(msg); add(msg, ok ? "copied" : "press Ctrl+C to copy the selected text");
+      }}, "Copy"), msg, h("button", {class: "btn", onclick: done}, "Done"))));
+  inp.select();
+}
+
+/* ===== 9. traffic tab ======================================================================================= */
+function statusClass(r) { return r.cancelled ? "cancelled" : Math.floor(r.status / 100) + "xx"; }
+function trafficRows() {
+  var f = state.tf;
+  return (state.traffic || []).filter(function (r) {
+    if (f.alias && (r.alias + " " + r.backend).toLowerCase().indexOf(f.alias.toLowerCase()) < 0) return false;
+    if (f.cls && statusClass(r) !== f.cls) return false;
+    if (f.fb && !r.fallback_used) return false;
+    return true;
+  });
+}
+function buildTraffic(root) {
+  var f = state.tf;
+  var alias = h("input", {type: "text", value: f.alias, placeholder: "alias or backend", size: "16"});
+  alias.addEventListener("input", function () { f.alias = alias.value; trafficUpdate(); });
+  var cls = h("select", null, [["", "any status"], ["2xx", "2xx"], ["4xx", "4xx"], ["5xx", "5xx"], ["cancelled", "cancelled"], ["0xx", "no status"]].map(function (p) { return h("option", {value: p[0], selected: p[0] === f.cls}, p[1]); }));
+  cls.addEventListener("change", function () { f.cls = cls.value; trafficUpdate(); });
+  var fb = chk("fallback only", f.fb);
+  fb.input.addEventListener("change", function () { f.fb = fb.input.checked; trafficUpdate(); });
+  var auto = chk("auto-refresh", f.auto);
+  auto.input.addEventListener("change", function () { f.auto = auto.input.checked; if (f.auto) refresh(); });
+  root.appendChild(h("div", {class: "card"}, h("h2", null, "Recent requests"),
+    h("p", {class: "mute"}, "Summaries only; prompts and responses are never stored. Filters apply in the browser."),
+    h("div", {class: "actions"}, alias, cls, fb.box, auto.box, h("button", {class: "btn", onclick: function () { loadTraffic().then(trafficUpdate).catch(function (e) { state.error = e.message; render(); }); }}, "Refresh now"), h("span", {class: "mute", id: "tr-count"})),
+    h("div", {class: "tw"}, h("table", null,
+      h("thead", null, h("tr", null, ["id", "time", "alias > backend", "priority", "queue", "swap", "ttfb", "status", "bytes", "fb"].map(function (x, i) { return h("th", {class: i === 0 || i === 3 ? "hide-s" : ""}, x); }))),
+      h("tbody", {id: "tr-body"})))));
+  if (!state.traffic.length) loadTraffic().then(trafficUpdate).catch(function (e) { state.error = e.message; render(); }); else trafficUpdate();
+}
+function trafficUpdate() {
+  var body = $("tr-body");
+  if (!body) return;
+  var rows = trafficRows();
+  clear(body);
+  rows.forEach(function (r) {
+    var sc = statusClass(r);
+    body.appendChild(h("tr", null,
+      h("td", {class: "hide-s mono"}, r.id), h("td", null, fmtTime(r.time_ms)), h("td", null, r.alias + " > " + r.backend), h("td", {class: "hide-s"}, r.priority),
+      h("td", null, ms(r.queue_wait_ms)), h("td", null, ms(r.swap_ms)), h("td", null, ms(r.ttfb_ms)),
+      h("td", {class: sc === "2xx" ? "ok" : sc === "5xx" || sc === "4xx" ? "err" : "mute"}, r.cancelled ? "cancelled" : String(r.status)),
+      h("td", null, String(r.bytes)), h("td", null, r.fallback_used ? badge("Draining") : "")));
+  });
+  if (!rows.length) body.appendChild(h("tr", null, h("td", {colspan: 10, class: "mute"}, "no matching requests")));
+  var c = $("tr-count");
+  if (c) c.textContent = rows.length + " of " + (state.traffic || []).length;
+}
+
+/* ===== 10. operations tab =================================================================================== */
+async function setMaintenance(on, drain) {
+  try {
+    var r = await api("/admin/api/maintenance", {method: "POST", body: {on: on, drain: !!drain}});
+    notify(true, "maintenance " + (on ? "ON" : "OFF") + (r.drained != null ? (r.drained ? ", drained" : ", drain timed out with " + r.in_flight + " in flight") : ""));
+  } catch (e) { notify(false, "maintenance change failed: " + e.message); }
+  await loadOps().catch(function () {});
+  opsUpdate();
+}
+function buildOps(root) {
+  root.appendChild(h("div", {id: "ops-maint"}));
+  root.appendChild(h("div", {class: "card"}, h("h2", null, "Events (newest first)"), h("div", {class: "tw", id: "ops-events"})));
+  root.appendChild(h("div", {class: "card"}, h("h2", null, "Audit log"),
+    h("p", {class: "mute"}, "Every config apply, rollback, structured edit, key change and maintenance toggle. The actor is the free-text label from the header field (sent as x-admin-actor); it is not an authenticated identity. No secrets are ever logged."),
+    h("div", {class: "tw", id: "ops-audit"})));
+  if (!state.events) loadOps().then(opsUpdate).catch(function (e) { state.error = e.message; render(); }); else opsUpdate();
+}
+function phasesText(p) { return p ? Object.keys(p).map(function (k) { return k + " " + p[k] + " ms"; }).join(", ") : ""; }
+function opsUpdate() {
+  var m = $("ops-maint"), ev = $("ops-events"), au = $("ops-audit");
+  if (!m || !ev || !au) return;
+  var mt = state.maint || {};
+  clear(m);
+  if (state.notice) m.appendChild(h("div", {class: state.notice.ok ? "card ok" : "banner"}, state.notice.text));
+  m.appendChild(h("div", {class: "card"}, h("h2", null, "Maintenance mode"),
+    h("p", null, mt.on ? h("span", {class: "badge b-Draining"}, "ON") : h("span", {class: "badge b-Hot"}, "off"), " ", h("span", {class: "mute"}, "in flight: " + (mt.in_flight == null ? "n/a" : mt.in_flight))),
+    h("p", {class: "mute"}, "While on, new background requests are answered 503 (maintenance, Retry-After 30). Interactive requests, /health, /metrics and /v1/models are unaffected and nothing in flight is cancelled. Drain additionally waits (up to scheduler.drain_timeout_s) until nothing is in flight; it never stops a model."),
+    h("div", {class: "actions"},
+      h("button", {class: "btn danger", disabled: !!mt.on, onclick: function () { confirmDo("Refuse new background requests?", function () { setMaintenance(true, false); }); }}, "Turn on"),
+      h("button", {class: "btn danger", onclick: function () { confirmDo("Refuse new background requests and wait for in-flight work to finish?", function () { setMaintenance(true, true); }); }}, "Turn on and drain"),
+      h("button", {class: "btn", disabled: !mt.on, onclick: function () { setMaintenance(false, false); }}, "Turn off"))));
+  clear(ev);
+  var erows = (state.events || []).map(function (e) {
+    return h("tr", null, h("td", null, fmtTime(e.time_ms)), h("td", null, h("span", {class: "badge " + (e.ok === false ? "b-Failed" : "b-info")}, e.kind)), h("td", null, e.model || ""),
+      h("td", null, e.total_ms != null ? e.total_ms + " ms" : ""), h("td", {class: "hide-s mono"}, phasesText(e.phases_ms)),
+      h("td", {class: e.ok === false ? "err" : ""}, (e.from && e.from !== "none" ? "from " + e.from + (e.detail ? "; " : "") : "") + (e.detail || "")));
+  });
+  ev.appendChild(h("table", null, h("thead", null, h("tr", null, ["time", "event", "model", "total", "phases", "detail"].map(function (x, i) { return h("th", {class: i === 4 ? "hide-s" : ""}, x); }))),
+    h("tbody", null, erows.length ? erows : h("tr", null, h("td", {colspan: 6, class: "mute"}, "no events yet")))));
+  clear(au);
+  var arows = (state.audit || []).map(function (a) {
+    return h("tr", null, h("td", null, fmtDate(a.time_ms)), h("td", null, a.actor), h("td", null, h("code", null, a.action)), h("td", null, a.summary), h("td", {class: String(a.result).indexOf("rejected") === 0 ? "err" : ""}, a.result));
+  });
+  au.appendChild(h("table", null, h("thead", null, h("tr", null, ["time", "actor", "action", "summary", "result"].map(function (x) { return h("th", null, x); }))),
+    h("tbody", null, arows.length ? arows : h("tr", null, h("td", {colspan: 5, class: "mute"}, "no entries yet")))));
+}
+
+/* ===== 11. test route tab (dry run of the resolver) ========================================================= */
 function renderTest(root) {
   var aliases = (state.aliases || []).map(function (a) { return a.name; }).concat(Object.keys((state.status || {}).models || {}));
   var sel = h("select", {id: "t-alias"}, aliases.map(function (a) { return h("option", {value: a}, a); }));
@@ -229,9 +813,9 @@ function renderTest(root) {
   renderResult();
 }
 function renderResult() {
-  var box = document.getElementById("t-result");
+  var box = $("t-result");
   if (!box) return;
-  box.textContent = "";
+  clear(box);
   if (state.testErr) { box.appendChild(h("div", {class: "banner"}, state.testErr)); return; }
   var t = state.test;
   if (!t) return;
@@ -242,36 +826,65 @@ function renderResult() {
   row("verdict", h("span", {class: "verdict " + cls}, t.verdict + " (HTTP " + t.http_status + ")"));
   if (r.backend) {
     row("backend", r.backend); row("backend state", r.state ? badge(r.state) : "n/a");
-    row("fallbacks", (r.fallbacks || []).join(", ") || "-"); row("ride", r.ride ? "yes (never swaps)" : "no");
+    row("fallbacks", none(r.fallbacks).toString().split(",").join(", ")); row("ride", r.ride ? "yes (never swaps)" : "no");
     row("would start", t.would_start ? "yes" : "no"); row("would swap", t.would_swap ? "yes" : "no");
-    row("would stop", (t.would_stop || []).join(", ") || "-");
-    row("start dependencies", (t.dependencies_to_start || []).join(", ") || "-");
-    row("restore residents", (t.restores || []).join(", ") || "-");
-    row("applied defaults", h("code", null, js(r.defaults || {})));
+    row("would stop", none(t.would_stop).toString().split(",").join(", "));
+    row("start dependencies", none(t.dependencies_to_start).toString().split(",").join(", "));
+    row("restore residents", none(t.restores).toString().split(",").join(", "));
+    row("applied defaults", h("code", null, kvText(r.defaults)));
   }
   row("why", h("ul", {style: "margin:0;padding-left:18px"}, (t.reasons || []).map(function (x) { return h("li", null, x); })));
   box.appendChild(h("div", {class: "card"}, h("h2", null, "Result for " + t.alias), dl));
 }
 
+/* ===== 12. shell: tabs, render loop, init =================================================================== */
+function selectTab(id) {
+  state.tab = id; state.notice = null; state.rendered = null;
+  if (id === "keys") state.keys = null;
+  render();
+  refresh();
+}
+function renderTabs() {
+  var nav = $("tabs");
+  clear(nav);
+  TABS.forEach(function (t) {
+    nav.appendChild(h("button", {role: "tab", "aria-selected": String(state.tab === t[0]), onclick: function () { selectTab(t[0]); }}, t[1]));
+  });
+}
 function render() {
   renderTabs();
-  var root = document.getElementById("main");
-  // The test form is not rebuilt by the 2 s refresh while it is open (would drop what the user is typing).
-  if (state.tab === "test" && state.rendered === "test" && state.status) return;
-  root.textContent = "";
-  if (state.error) root.appendChild(h("div", {class: "banner"}, state.error));
-  if (!state.status) { state.rendered = null; root.appendChild(h("p", {class: "mute"}, "loading...")); return; }
+  var banner = clear($("banner"));
+  if (state.error) banner.appendChild(h("div", {class: "banner"}, state.error));
+  var root = $("main");
+  if (!state.status) { state.rendered = null; clear(root); root.appendChild(h("p", {class: "mute"}, "loading...")); return; }
+  if (STICKY[state.tab] && state.rendered === state.tab) {
+    /* keep what the user is typing: only refresh the live regions */
+    if (state.tab === "config") cfgUpdate();
+    else if (state.tab === "traffic") trafficUpdate();
+    else if (state.tab === "ops") opsUpdate();
+    return;
+  }
+  clear(root);
   state.rendered = state.tab;
   if (state.tab === "dashboard") renderDashboard(root);
   else if (state.tab === "models") renderModels(root);
+  else if (state.tab === "config") buildConfig(root);
+  else if (state.tab === "keys") renderKeys(root);
+  else if (state.tab === "traffic") buildTraffic(root);
+  else if (state.tab === "ops") buildOps(root);
   else renderTest(root);
 }
 
-var tokEl = document.getElementById("token");
+var tokEl = $("token");
 tokEl.value = token();
 tokEl.addEventListener("change", function () {
   try { sessionStorage.setItem("vr_token", tokEl.value); } catch (e) { /* storage unavailable */ }
   refresh();
+});
+var actEl = $("actor");
+actEl.value = actor();
+actEl.addEventListener("change", function () {
+  try { sessionStorage.setItem("vr_actor", actEl.value); } catch (e) { /* storage unavailable */ }
 });
 refresh();
 setInterval(function () { if (!document.hidden) refresh(); }, 2000);

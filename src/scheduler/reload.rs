@@ -78,6 +78,16 @@ pub enum ReloadError {
     BadBackup,
     #[error("{0}")]
     Io(String),
+    /// A structured edit named an alias/model/key that does not exist.
+    #[error("{0}")]
+    NotFound(String),
+}
+
+/// Result of a structured edit: the dry-run preview, or the applied reload report.
+#[derive(Debug)]
+pub enum EditOutcome {
+    Preview(ValidateReport),
+    Applied(ReloadReport),
 }
 
 impl Scheduler {
@@ -126,17 +136,48 @@ impl Scheduler {
         let path = self.source_path()?;
         let _l = self.cfg.meta.lock.lock().await;
         let text = std::fs::read_to_string(&path).map_err(|e| ReloadError::Io(format!("{}: {e}", path.display())))?;
-        self.apply_validated(&text, None).map_err(|e| {
+        let r = self.apply_validated(&text, None).map_err(|e| {
             tracing::error!("config reload rejected, keeping the previous config: {e}");
             e
-        })
+        });
+        self.note_config("config_reload", &r);
+        r
+    }
+
+    /// Feed the operations event ring with the outcome of a config change.
+    fn note_config(&self, kind: &'static str, r: &Result<ReloadReport, ReloadError>) {
+        match r {
+            Ok(rep) => self.metrics.events().note(kind, None, true, &rep.diff.summary()),
+            Err(e) => self.metrics.events().note(kind, None, false, &e.to_string()),
+        }
+    }
+
+    /// Structured edit: `edit` turns the active config text into the new text while `meta.lock` is held (so two
+    /// concurrent edits cannot overwrite each other), then the usual validate -> backup -> atomic write -> reload path runs.
+    /// With `dry_run` nothing is written: the caller gets the validator report and the diff of the would-be config.
+    pub async fn edit_text<F>(self: &Arc<Self>, edit: F, dry_run: bool) -> Result<EditOutcome, ReloadError>
+    where
+        F: FnOnce(&str) -> Result<String, ReloadError>,
+    {
+        let path = self.source_path()?;
+        let _l = self.cfg.meta.lock.lock().await;
+        let base = self.config_text().ok_or(ReloadError::NoSource)?;
+        let new_text = edit(&base)?;
+        if dry_run {
+            return Ok(EditOutcome::Preview(self.validate_text(&new_text)));
+        }
+        let r = self.apply_text_locked(&path, &new_text);
+        self.note_config("config_edit", &r);
+        r.map(EditOutcome::Applied)
     }
 
     /// `POST /admin/api/config/apply`: validate `text`, back up and atomically replace the file, then reload.
     pub async fn apply_text(self: &Arc<Self>, text: &str) -> Result<ReloadReport, ReloadError> {
         let path = self.source_path()?;
         let _l = self.cfg.meta.lock.lock().await;
-        self.apply_text_locked(&path, text)
+        let r = self.apply_text_locked(&path, text);
+        self.note_config("config_apply", &r);
+        r
     }
 
     fn apply_text_locked(self: &Arc<Self>, path: &std::path::Path, text: &str) -> Result<ReloadReport, ReloadError> {
@@ -163,7 +204,9 @@ impl Scheduler {
         let bp = files::backup_path(&path, backup).ok_or(ReloadError::BadBackup)?;
         let _l = self.cfg.meta.lock.lock().await;
         let text = std::fs::read_to_string(&bp).map_err(|_| ReloadError::BadBackup)?;
-        self.apply_text_locked(&path, &text)
+        let r = self.apply_text_locked(&path, &text);
+        self.note_config("config_rollback", &r);
+        r
     }
 
     fn parse_valid(text: &str) -> Result<Config, ReloadError> {

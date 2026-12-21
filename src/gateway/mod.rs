@@ -76,6 +76,13 @@ pub fn metrics_response(st: &AppState) -> Response {
 async fn request_id(State(st): State<AppState>, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     use tracing::Instrument;
     let id = crate::metrics::accept_or_generate(&st.metrics, req.headers().get("x-request-id").and_then(|v| v.to_str().ok()));
+    // Maintenance mode (admin API): new background work is refused up front; interactive traffic and probes still pass.
+    let probe = matches!(req.uri().path(), "/health" | "/metrics" | "/v1/models");
+    if st.metrics.events().maintenance() && !probe && priority(req.headers()) == Priority::Background {
+        let mut r = err(StatusCode::SERVICE_UNAVAILABLE, "maintenance", "router is in maintenance mode: background requests are refused");
+        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+        return r;
+    }
     let hv = HeaderValue::from_str(&id).unwrap();
     req.headers_mut().insert("x-request-id", hv.clone());
     let mut resp = next.run(req).instrument(tracing::info_span!("request", request_id = %id)).await;
@@ -130,6 +137,7 @@ pub(crate) fn authorize(cfg: &Config, h: &HeaderMap, alias: &str) -> Option<Resp
         let ok = k.key_env.as_ref().and_then(|e| std::env::var(e).ok()).map(|v| !v.is_empty() && v == tok).unwrap_or(false)
             || k.key_sha256.as_ref().map(|s| s.eq_ignore_ascii_case(&hash)).unwrap_or(false);
         if ok {
+            crate::events::key_seen(&k.name);
             let allowed = k.allowed_aliases.iter().any(|a| a == "*" || a == alias);
             return if allowed {
                 None

@@ -539,7 +539,7 @@ impl Scheduler {
                 tracing::info!(%txn_id, phase = "done", model = name, secs, ?requesters, "transaction");
             }
             Err(e) => {
-                self.metrics.swap_failed(e.reason());
+                self.metrics.swap_failed(name, e.reason());
                 tracing::warn!(%txn_id, phase = "failed", model = name, error = %e, ?requesters, "transaction");
             }
         }
@@ -554,6 +554,8 @@ impl Scheduler {
             return Ok(());
         }
         let drain_to = Duration::from_secs(self.cfg.current().scheduler.drain_timeout_s);
+        let ev = self.metrics.events();
+        ev.txn_begin(name);
 
         // ---- plan: who must leave
         let victims = self.select_victims(&target);
@@ -569,6 +571,7 @@ impl Scheduler {
                 return Err(SchedError::DrainTimeout(v.name.clone()));
             }
         }
+        ev.phase(name, "drain");
         tracing::debug!(%txn_id, phase = "park", "transaction");
         // ---- park (the model's strategy when verified and possible, else stop; scheduler/park.rs)
         let mut left_evict_all = false;
@@ -582,6 +585,7 @@ impl Scheduler {
                 left_evict_all = true;
             }
         }
+        ev.phase(name, "park");
         // ---- everything after parking: any error must bring evicted residents back (no stranded suppression)
         let must_restore = !target.cfg().evict_all && (left_evict_all || !self.evicted.lock().unwrap().is_empty());
         tracing::debug!(%txn_id, phase = "start_backend", model = name, "transaction");
@@ -601,6 +605,7 @@ impl Scheduler {
             self.activate_backend(&target).await
         }
         .await;
+        ev.phase(name, "start");
         if res.is_err() && !self.evicted.lock().unwrap().is_empty() {
             self.restore_residents().await;
         }
@@ -743,6 +748,7 @@ impl Scheduler {
                 b.bump_epoch();
                 let _ = b.driver().stop().await;
                 *b.last_error.lock().unwrap() = Some(msg.clone());
+                self.metrics.events().backend_failed(&b.name, &msg);
                 b.set_state(BackendState::Failed);
                 Err(SchedError::StartFailed(b.name.clone(), msg))
             }
@@ -846,6 +852,7 @@ impl Scheduler {
     async fn on_crash(self: &Arc<Self>, b: &Arc<Backend>, reason: String) {
         tracing::error!(model = %b.name, "backend died: {reason}");
         self.metrics.crash(&b.name);
+        self.metrics.events().crash(&b.name, &reason);
         b.bump_epoch();
         *b.last_error.lock().unwrap() = Some(reason);
         b.set_state(BackendState::Failed);
