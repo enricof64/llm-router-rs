@@ -305,9 +305,65 @@ fn budget_for(effort: &str, o: &Options) -> Option<u64> {
 ///
 /// Notes (see ARCHITECTURE.md for the full list): unknown fields are ignored; `n > 1`,
 /// non-function tools, audio/file parts and legacy `function` messages are `Unsupported`;
-/// `reasoning_content` on assistant messages is dropped (Anthropic needs signed thinking
-/// blocks, which an OpenAI client never has); `temperature` is clamped to 1.0.
+/// `reasoning_content` on assistant messages is ignored (it is plain text, Anthropic needs the
+/// signed blocks); an assistant message's `thinking_blocks` (as returned by [`from_response`]) are
+/// replayed first in its content, unchanged. `temperature` is clamped to 1.0.
+///
+/// See [`to_request_notes`] for the variant that also reports what was degraded.
 pub fn to_request_with(openai: &Value, upstream_model: &str, opts: &Options) -> Result<Value, TranslateError> {
+    to_request_notes(openai, upstream_model, opts).map(|(v, _)| v)
+}
+
+/// Note returned (and logged at `warn`) when thinking was switched off for a request because the
+/// tool-use turn in progress had no usable thinking blocks to replay.
+pub const NOTE_THINKING_DISABLED_MISSING_BLOCKS: &str = "thinking-disabled-missing-blocks";
+
+/// Valid replayable blocks of an assistant message's `thinking_blocks`, or empty when the array is
+/// absent or any entry is malformed (a partial run would be a 400 upstream, so all or nothing).
+fn replay_thinking(m: &Value) -> Vec<Value> {
+    let Some(arr) = m.get("thinking_blocks").and_then(Value::as_array) else { return vec![] };
+    let mut out = Vec::new();
+    for b in arr {
+        match b.get("type").and_then(Value::as_str) {
+            Some("thinking") => match (b.get("thinking").and_then(Value::as_str), b.get("signature").and_then(Value::as_str)) {
+                (Some(t), Some(sig)) if !sig.is_empty() => out.push(json!({"type":"thinking","thinking":t,"signature":sig})),
+                _ => return vec![],
+            },
+            Some("redacted_thinking") => match b.get("data").and_then(Value::as_str) {
+                Some(d) if !d.is_empty() => out.push(json!({"type":"redacted_thinking","data":d})),
+                _ => return vec![],
+            },
+            _ => return vec![],
+        }
+    }
+    out
+}
+
+fn is_thinking(b: &Value) -> bool {
+    matches!(b["type"].as_str(), Some("thinking") | Some("redacted_thinking"))
+}
+
+/// True when the tool loop in progress (assistant turns after the last real user message) has an
+/// assistant turn with `tool_use` that does not start with a thinking block.
+fn tool_turn_missing_thinking(turns: &[(Role, Vec<Value>)]) -> bool {
+    for (r, b) in turns.iter().rev() {
+        match r {
+            Role::User if b.iter().any(|x| x["type"] != "tool_result") => return false,
+            Role::User => {}
+            Role::Assistant => {
+                if b.iter().any(|x| x["type"] == "tool_use") && !b.first().is_some_and(is_thinking) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// [`to_request_with`] plus the list of degradations applied (currently only
+/// [`NOTE_THINKING_DISABLED_MISSING_BLOCKS`]); callers may surface it as a response header.
+pub fn to_request_notes(openai: &Value, upstream_model: &str, opts: &Options) -> Result<(Value, Vec<&'static str>), TranslateError> {
+    let mut notes: Vec<&'static str> = Vec::new();
     let obj = match openai.as_object() {
         Some(o) => o,
         None => return invalid("request body must be a JSON object"),
@@ -338,6 +394,12 @@ pub fn to_request_with(openai: &Value, upstream_model: &str, opts: &Options) -> 
                         b.push(tool_use_block(tc)?);
                     }
                 }
+                // signed thinking blocks go first, unchanged (never alone: a request may not end on one)
+                if !b.is_empty() {
+                    let mut t = replay_thinking(m);
+                    t.extend(b);
+                    b = t;
+                }
                 (Role::Assistant, b)
             }
             "tool" => (Role::User, vec![tool_result_block(m)?]),
@@ -355,6 +417,16 @@ pub fn to_request_with(openai: &Value, upstream_model: &str, opts: &Options) -> 
     if turns.is_empty() {
         return invalid("no user/assistant content to send (Anthropic needs at least one message)");
     }
+    // Thinking blocks must be a prefix of an assistant turn; after merging adjacent messages a
+    // block may sit mid-turn, and a partial or reordered run is a 400, so drop them from that turn.
+    for (r, b) in turns.iter_mut() {
+        if *r == Role::Assistant {
+            let prefix = b.iter().take_while(|x| is_thinking(x)).count();
+            if b[prefix..].iter().any(is_thinking) {
+                b.retain(|x| !is_thinking(x));
+            }
+        }
+    }
     // Anthropic wants tool_result blocks first inside a user turn.
     for (r, b) in turns.iter_mut() {
         if *r == Role::User {
@@ -371,10 +443,6 @@ pub fn to_request_with(openai: &Value, upstream_model: &str, opts: &Options) -> 
 
     let mut req = Map::new();
     req.insert("model".into(), json!(upstream_model));
-    let messages: Vec<Value> =
-        turns.into_iter().map(|(r, b)| json!({"role": if r == Role::User {"user"} else {"assistant"}, "content": b})).collect();
-    req.insert("messages".into(), Value::Array(messages));
-
     if !system.is_empty() {
         if system.iter().any(|b| b.get("cache_control").is_some()) {
             req.insert("system".into(), Value::Array(system));
@@ -458,6 +526,28 @@ pub fn to_request_with(openai: &Value, upstream_model: &str, opts: &Options) -> 
             }
         }
     }
+    // Thinking with a tool loop needs the previous assistant turn's signed blocks. When the client
+    // dropped them, the request would be invalid or lose its reasoning: send it without thinking.
+    if thinking_on && tool_turn_missing_thinking(&turns) {
+        req.remove("thinking");
+        req.remove("output_config");
+        thinking_on = false;
+        notes.push(NOTE_THINKING_DISABLED_MISSING_BLOCKS);
+        tracing::warn!(
+            note = NOTE_THINKING_DISABLED_MISSING_BLOCKS,
+            "anthropic: tool-use history without thinking blocks, thinking disabled for this request"
+        );
+    }
+    // Without thinking the history carries none (they are only valid alongside it).
+    if !thinking_on {
+        for (_, b) in turns.iter_mut() {
+            b.retain(|x| !is_thinking(x));
+        }
+        turns.retain(|(_, b)| !b.is_empty());
+    }
+    let messages: Vec<Value> =
+        turns.into_iter().map(|(r, b)| json!({"role": if r == Role::User {"user"} else {"assistant"}, "content": b})).collect();
+    req.insert("messages".into(), Value::Array(messages));
     req.insert("max_tokens".into(), json!(max_tokens));
     if let Some(tc) = tool_choice {
         req.insert("tool_choice".into(), tc);
@@ -495,7 +585,7 @@ pub fn to_request_with(openai: &Value, upstream_model: &str, opts: &Options) -> 
             req.insert("metadata".into(), json!({"user_id":u}));
         }
     }
-    Ok(Value::Object(req))
+    Ok((Value::Object(req), notes))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -549,17 +639,34 @@ pub fn from_response(anthropic: &Value, requested_model: &str) -> Value {
     from_response_at(anthropic, requested_model, now_secs())
 }
 
+fn thinking_block(text: &str, signature: Option<&str>) -> Value {
+    let mut b = json!({"type":"thinking","thinking":text});
+    if let Some(s) = signature {
+        b["signature"] = json!(s);
+    }
+    b
+}
+
 /// Anthropic `message` -> OpenAI `chat.completion`. `thinking` blocks become
-/// `message.reasoning_content` (signatures are dropped); `redacted_thinking` and server-tool
-/// blocks are ignored; `message.content` is `null` when there is no text.
+/// `message.reasoning_content` (text only) and, for the round trip, `message.thinking_blocks`
+/// (LiteLLM's shape: `thinking`/`redacted_thinking` entries with `signature` / `data`, in order);
+/// server-tool blocks are ignored; `message.content` is `null` when there is no text.
 pub fn from_response_at(anthropic: &Value, requested_model: &str, created: u64) -> Value {
     let mut text = String::new();
     let mut reasoning = String::new();
+    let mut blocks: Vec<Value> = Vec::new();
     let mut tool_calls: Vec<Value> = Vec::new();
     for b in anthropic.get("content").and_then(Value::as_array).into_iter().flatten() {
         match b.get("type").and_then(Value::as_str) {
             Some("text") => text.push_str(b.get("text").and_then(Value::as_str).unwrap_or("")),
-            Some("thinking") => reasoning.push_str(b.get("thinking").and_then(Value::as_str).unwrap_or("")),
+            Some("thinking") => {
+                let t = b.get("thinking").and_then(Value::as_str).unwrap_or("");
+                reasoning.push_str(t);
+                blocks.push(thinking_block(t, b.get("signature").and_then(Value::as_str)));
+            }
+            Some("redacted_thinking") => {
+                blocks.push(json!({"type":"redacted_thinking","data":b.get("data").cloned().unwrap_or(Value::Null)}))
+            }
             Some("tool_use") => {
                 let args = serde_json::to_string(b.get("input").unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".into());
                 tool_calls.push(json!({
@@ -574,6 +681,9 @@ pub fn from_response_at(anthropic: &Value, requested_model: &str, created: u64) 
     let mut msg = json!({"role":"assistant","content": if text.is_empty() && !tool_calls.is_empty() { Value::Null } else { json!(text) }});
     if !reasoning.is_empty() {
         msg["reasoning_content"] = json!(reasoning);
+    }
+    if !blocks.is_empty() {
+        msg["thinking_blocks"] = Value::Array(blocks);
     }
     if !tool_calls.is_empty() {
         msg["tool_calls"] = Value::Array(tool_calls);
@@ -650,7 +760,8 @@ pub fn translate_error(status: u16, body: &Value) -> (u16, Value) {
 
 enum BlockKind {
     Text,
-    Thinking,
+    Thinking { text: String, signature: String },
+    Redacted { data: String },
     Tool { oai_index: usize, args_emitted: bool },
     Ignored,
 }
@@ -851,10 +962,16 @@ impl StreamTranslator {
                         }
                     }
                     Some("thinking") => {
-                        self.blocks.insert(idx, BlockKind::Thinking);
+                        let sig = cb.get("signature").and_then(Value::as_str).unwrap_or("").to_string();
+                        let t0 = cb.get("thinking").and_then(Value::as_str).unwrap_or("").to_string();
+                        self.blocks.insert(idx, BlockKind::Thinking { text: t0, signature: sig });
                         if let Some(t) = cb.get("thinking").and_then(Value::as_str).filter(|t| !t.is_empty()) {
                             out.push(self.chunk(json!({"reasoning_content":t}), None));
                         }
+                    }
+                    Some("redacted_thinking") => {
+                        let data = cb.get("data").and_then(Value::as_str).unwrap_or("").to_string();
+                        self.blocks.insert(idx, BlockKind::Redacted { data });
                     }
                     Some("tool_use") => {
                         let oai_index = self.next_tool;
@@ -883,8 +1000,12 @@ impl StreamTranslator {
                             out.push(self.chunk(json!({"content":t}), None));
                         }
                     }
-                    (Some(BlockKind::Thinking), Some("thinking_delta")) => {
+                    (Some(BlockKind::Thinking { signature, .. }), Some("signature_delta")) => {
+                        signature.push_str(d.get("signature").and_then(Value::as_str).unwrap_or(""));
+                    }
+                    (Some(BlockKind::Thinking { text, .. }), Some("thinking_delta")) => {
                         let t = d.get("thinking").and_then(Value::as_str).unwrap_or("");
+                        text.push_str(t);
                         if !t.is_empty() {
                             out.push(self.chunk(json!({"reasoning_content":t}), None));
                         }
@@ -902,9 +1023,20 @@ impl StreamTranslator {
             }
             "content_block_stop" => {
                 let idx = v.get("index").and_then(Value::as_u64).unwrap_or(0);
-                if let Some(BlockKind::Tool { oai_index, args_emitted: false }) = self.blocks.remove(&idx) {
-                    // a tool call without arguments must still carry valid JSON
-                    out.push(self.chunk(json!({"tool_calls":[{"index":oai_index,"function":{"arguments":"{}"}}]}), None));
+                match self.blocks.remove(&idx) {
+                    Some(BlockKind::Tool { oai_index, args_emitted: false }) => {
+                        // a tool call without arguments must still carry valid JSON
+                        out.push(self.chunk(json!({"tool_calls":[{"index":oai_index,"function":{"arguments":"{}"}}]}), None));
+                    }
+                    // a signed block is only replayable whole: emit it once, when complete
+                    Some(BlockKind::Thinking { text, signature }) => {
+                        let sig = (!signature.is_empty()).then_some(signature.as_str());
+                        out.push(self.chunk(json!({"thinking_blocks":[thinking_block(&text, sig)]}), None));
+                    }
+                    Some(BlockKind::Redacted { data }) => {
+                        out.push(self.chunk(json!({"thinking_blocks":[{"type":"redacted_thinking","data":data}]}), None));
+                    }
+                    _ => {}
                 }
             }
             "message_delta" => {
