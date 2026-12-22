@@ -1465,14 +1465,15 @@ function updateKeys() {
     h("div", {class: "actions"}, h("button", {class: "btn primary", onclick: function () { keyCreateForm(); }}, "Create key"))));
   var rows = (k.keys || []).map(function (x) {
     return h("tr", null, h("td", null, h("strong", null, x.name)), h("td", null, h("span", {class: "badge plain"}, x.kind)),
+      h("td", null, x.public ? chip("public", "warn", "usable through the Internet edge (X-Edge: public)") : h("span", {class: "mute"}, "internal")),
       h("td", {class: "wrap"}, chips(x.allowed_aliases), x.overlay_active ? chip("runtime overlay", "stale", "set through POST /key/update; it overrides the config file list: " + (x.file_allowed_aliases || []).join(", ")) : null),
       h("td", {class: "mute", title: x.last_seen_ms ? fmtDate(x.last_seen_ms) : ""}, x.last_seen_ms ? rel(x.last_seen_ms) : "not seen since restart"),
       h("td", {style: "white-space:nowrap;text-align:right"},
         h("button", {class: "btn sm", onclick: function () { keyForm(x); }}, "Edit aliases"), " ",
         h("button", {class: "btn sm danger", onclick: function () { deleteWithPreview("/admin/api/keys/" + encodeURIComponent(x.name), "Delete key " + x.name); }}, "Delete")));
   });
-  tb.appendChild(h("table", null, h("thead", null, h("tr", null, [["name", ""], ["kind", "hide-s"], ["allowed aliases", ""], ["last seen", "hide-s"], ["", ""]].map(function (x) { return h("th", {class: x[1]}, x[0]); }))),
-    h("tbody", null, rows.length ? rows : h("tr", null, h("td", {colspan: 5}, empty("No keys yet."))))));
+  tb.appendChild(h("table", null, h("thead", null, h("tr", null, [["name", ""], ["kind", "hide-s"], ["public (Internet)", ""], ["allowed aliases", ""], ["last seen", "hide-s"], ["", ""]].map(function (x) { return h("th", {class: x[1]}, x[0]); }))),
+    h("tbody", null, rows.length ? rows : h("tr", null, h("td", {colspan: 6}, empty("No keys yet."))))));
 }
 /* ===== 15b. API models (remote deployments managed through the LiteLLM-style API) ===================== */
 function money(x) { return x == null ? "n/a" : "$" + Number(x).toFixed(x < 1 ? 4 : 2); }
@@ -1514,19 +1515,36 @@ function aliasChoices(selected) {
   var boxes = names.map(function (n) { var c = chk(n === "*" ? "* (all aliases)" : n, selected.indexOf(n) >= 0); c.input.value = n; return c; });
   return {node: h("div", {class: "fgrid"}, boxes.map(function (b) { return b.box; })), values: function () { return boxes.filter(function (b) { return b.input.checked; }).map(function (b) { return b.input.value; }); }};
 }
+/* The "public (Internet)" toggle: refused client-side for admin keys and for a "*" alias (the server refuses both as well). */
+function publicToggle(isAdmin) {
+  var pub = chk("public (Internet): usable through the public reverse proxy (X-Edge: public)", false);
+  if (isAdmin) { pub.input.disabled = true; }
+  return pub;
+}
+function publicCheck(pub, vals) {
+  if (pub.input.checked && vals.indexOf("*") >= 0) throw new Error("a public key must list explicit aliases: untick * (all aliases)");
+}
 function keyForm(x) {
   var ch = aliasChoices(x.allowed_aliases || []);
-  formDialog("Edit key " + x.name, "Which aliases and models this key may call.", ch.node, function () {
-    return {path: "/admin/api/keys/" + encodeURIComponent(x.name), method: "PUT", body: {allowed_aliases: ch.values()}};
+  var pub = publicToggle(!!x.admin);
+  pub.input.checked = !!x.public;
+  var wrap = h("div", null, h("div", {class: "fgrid"}, pub.box), h("p", {class: "mute"}, "Public keys are the only ones accepted on the Internet edge; admin keys can never be public and a public key cannot hold *."), ch.node);
+  formDialog("Edit key " + x.name, "Which aliases and models this key may call.", wrap, function () {
+    var vals = ch.values();
+    publicCheck(pub, vals);
+    return {path: "/admin/api/keys/" + encodeURIComponent(x.name), method: "PUT", body: {allowed_aliases: vals, public: pub.input.checked}};
   }, function () { closeDialog(); notify(true, "key " + x.name + " updated"); STAMPS = {}; refresh(); });
 }
 function keyCreateForm() {
   var name = h("input", {type: "text", maxlength: "64", placeholder: "e.g. ci-bot"});
   var ch = aliasChoices([]);
-  var n = h("div", null, h("div", {class: "fgrid"}, lab("key name (A-Z a-z 0-9 _ . -)", name)), h("p", {class: "mute"}, "allowed aliases (none selected = the key can call nothing)"), ch.node);
+  var pub = publicToggle(false);
+  var n = h("div", null, h("div", {class: "fgrid"}, lab("key name (A-Z a-z 0-9 _ . -)", name), pub.box), h("p", {class: "mute"}, "allowed aliases (none selected = the key can call nothing; a public key cannot hold *)"), ch.node);
   formDialog("Create API key", "The server generates 32 random bytes and stores only their sha256. The key itself is shown exactly once, right after Apply.", n, function () {
     if (!name.value.trim()) throw new Error("key name is required");
-    return {path: "/admin/api/keys", method: "POST", body: {name: name.value.trim(), allowed_aliases: ch.values()}};
+    var vals = ch.values();
+    publicCheck(pub, vals);
+    return {path: "/admin/api/keys", method: "POST", body: {name: name.value.trim(), allowed_aliases: vals, public: pub.input.checked}};
   }, function (rep) { showSecret(name.value.trim(), rep.key); STAMPS = {}; refresh(); });
 }
 /* The plaintext lives only in this input; closing the dialog empties it. */

@@ -4,7 +4,7 @@
 //! the only keyless callers left (the open gateway, trusted-internal compat clients) are capped at `server.max_unauth_body_bytes`.
 //! Valid keys keep the large limit of the router (JSON up to `max(max_retryable_body_bytes, 64 MiB)`, audio uploads up to
 //! `max_upload_bytes`).
-use super::{AppState, TRUSTED_HDR, alias_label, bearer, err, fail, find_key, priority, req_id};
+use super::{AppState, TRUSTED_HDR, alias_label, bearer, edge, err, fail, find_key, priority, req_id};
 use crate::config::{Alias, Config, Tier};
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -48,6 +48,23 @@ pub(crate) fn limit_body(body: Body, max: u64) -> Body {
 
 /// Middleware of the public router for every method that carries a body.
 pub(crate) async fn pre_auth(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    // Public edge (`X-Edge`, set by the Internet-facing proxy): every method, before anything else. Admin/management paths are
+    // 404; `/health` stays open; everything else needs a valid `public` key (keyless and trusted-internal access never count).
+    if edge::is_edge(req.headers()) {
+        if let Some(r) = edge::path_gate(req.headers(), req.uri().path()) {
+            return r;
+        }
+        if req.uri().path() != "/health" {
+            let cfg = st.cfg.current();
+            if let Some(r) = edge::check(&cfg, req.headers()) {
+                if let Some(name) = edge::refused_key(&cfg, req.headers()) {
+                    st.metrics.events().note("edge_refused", None, false, &format!("key {name} is not public"));
+                }
+                return r;
+            }
+        }
+        return next.run(req).await;
+    }
     if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         return next.run(req).await;
     }

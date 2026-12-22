@@ -496,12 +496,26 @@ pub(super) struct KeyCreate {
     name: String,
     #[serde(default)]
     allowed_aliases: Vec<String>,
+    /// Usable through the public edge (`X-Edge: public`); needs explicit aliases (no `*`).
+    #[serde(default)]
+    public: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct KeyUpdate {
     allowed_aliases: Vec<String>,
+    /// Absent = unchanged.
+    #[serde(default)]
+    public: Option<bool>,
+}
+
+/// A public key must name its aliases explicitly (the router also ignores `*` on the edge, but the config says what it means).
+fn check_public(public: bool, allowed: &[String]) -> Result<(), ReloadError> {
+    if public && allowed.iter().any(|a| a == "*") {
+        return Err(bad("a public key needs explicit allowed_aliases (no \"*\")"));
+    }
+    Ok(())
 }
 
 /// Generates a key, stores ONLY its sha256 in the config and returns the plaintext in this one response. Nothing else keeps it.
@@ -515,14 +529,15 @@ pub(super) async fn create_key(State(a): State<Admin>, h: HeaderMap, Query(q): Q
         Err(e) => return jerr(StatusCode::INTERNAL_SERVER_ERROR, format!("no randomness source: {e}")),
     };
     let hash = hex::encode(Sha256::digest(plain.as_bytes()));
-    let (name, allowed, api) = (b.name.clone(), b.allowed_aliases.clone(), api_names(&a));
-    let subject = format!("key {name} (allowed_aliases: {})", allowed.join(","));
+    let (name, allowed, api, public) = (b.name.clone(), b.allowed_aliases.clone(), api_names(&a), b.public);
+    let subject = format!("key {name} (allowed_aliases: {}{})", allowed.join(","), if public { "; public" } else { "" });
     let extra = (!dry).then(|| ("key", json!(plain)));
     run(&a, &h, dry, "key.create", &subject, extra, move |doc| {
         let item = keys_item(doc)?;
         if key_index(item, &name).is_some() {
             return Err(bad(format!("a key named {name} already exists")));
         }
+        check_public(public, &allowed)?;
         let mut aliases = Array::new();
         for s in &allowed {
             aliases.push(s.as_str());
@@ -533,6 +548,9 @@ pub(super) async fn create_key(State(a): State<Admin>, h: HeaderMap, Query(q): Q
                 t.insert("name", toml_edit::value(name.as_str()));
                 t.insert("key_sha256", toml_edit::value(hash.as_str()));
                 t.insert("allowed_aliases", toml_edit::value(aliases));
+                if public {
+                    t.insert("public", toml_edit::value(true));
+                }
                 aot.push(t);
             }
             Item::Value(toml_edit::Value::Array(arr)) => {
@@ -540,6 +558,9 @@ pub(super) async fn create_key(State(a): State<Admin>, h: HeaderMap, Query(q): Q
                 t.insert("name", name.as_str().into());
                 t.insert("key_sha256", hash.as_str().into());
                 t.insert("allowed_aliases", toml_edit::Value::Array(aliases));
+                if public {
+                    t.insert("public", true.into());
+                }
                 arr.push(toml_edit::Value::InlineTable(t));
             }
             _ => return Err(bad("server.api_keys is not an array of tables")),
@@ -556,14 +577,24 @@ pub(super) async fn update_key(
     Query(q): Q,
     Json(b): Json<KeyUpdate>,
 ) -> Response {
-    let (allowed, api) = (b.allowed_aliases, api_names(&a));
-    let subject = format!("key {name} (allowed_aliases: {})", allowed.join(","));
+    let (allowed, api, public) = (b.allowed_aliases, api_names(&a), b.public);
+    let subject =
+        format!("key {name} (allowed_aliases: {}{})", allowed.join(","), public.map(|p| format!("; public={p}")).unwrap_or_default());
     let (dry, n2) = (is_dry(&q), name.clone());
     let r = run(&a, &h, dry, "key.update", &subject, None, move |doc| {
         let item = keys_item(doc)?;
         let i = key_index(item, &name).ok_or_else(|| ReloadError::NotFound(format!("unknown key {name}")))?;
         let t = key_at(item, i).ok_or_else(|| bad("malformed key entry"))?;
         set_json(t, "allowed_aliases", &json!(allowed))?;
+        if let Some(p) = public {
+            set_json(t, "public", &json!(p))?;
+        }
+        // The effective flag after this edit (an absent field keeps the file's value).
+        let eff = t.get("public").and_then(|v| v.as_bool()).unwrap_or(false);
+        if eff && t.get("admin").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Err(bad("a public key cannot be an admin key"));
+        }
+        check_public(eff, &allowed)?;
         check_allowed(&doc.to_string(), &allowed, &api)
     })
     .await;
@@ -611,7 +642,7 @@ pub(super) async fn list_keys(State(a): State<Admin>) -> Json<Value> {
             };
             // The EFFECTIVE list (a `/key/update` overlay wins over the file), with a marker when an overlay is active.
             let overlay = crate::apimodels::key_hash(k).and_then(|h| cfg.overlay.get(&h));
-            let mut j = json!({"name": k.name, "kind": kind, "allowed_aliases": overlay.clone().unwrap_or_else(|| k.allowed_aliases.clone()), "last_seen_ms": crate::events::key_last_seen(&k.name)});
+            let mut j = json!({"name": k.name, "kind": kind, "public": k.public, "admin": k.admin, "allowed_aliases": overlay.clone().unwrap_or_else(|| k.allowed_aliases.clone()), "last_seen_ms": crate::events::key_last_seen(&k.name)});
             if overlay.is_some() {
                 j["overlay_active"] = json!(true);
                 j["file_allowed_aliases"] = json!(k.allowed_aliases);

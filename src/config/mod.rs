@@ -190,6 +190,10 @@ pub struct ApiKey {
     /// May call the management API (`/model/*`, `/key/*`). Admin keys still need `allowed_aliases` for inference.
     #[serde(default)]
     pub admin: bool,
+    /// May be used through the public edge (requests marked `X-Edge: public` by the Internet-facing proxy). Every other key is
+    /// refused there (403 `key_not_public`). Never combined with `admin` or a `*` alias.
+    #[serde(default)]
+    pub public: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]

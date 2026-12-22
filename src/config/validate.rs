@@ -16,6 +16,14 @@ impl Config {
                 ));
             }
         }
+        for k in self.server.api_keys.iter().filter(|k| k.public) {
+            if k.admin {
+                e.push(format!("api key {}: public = true cannot be combined with admin = true", k.name));
+            }
+            if k.allowed_aliases.iter().any(|a| a == "*") {
+                e.push(format!("api key {}: public = true needs explicit allowed_aliases (no \"*\")", k.name));
+            }
+        }
         if !(1..=crate::logring::MAX_LINES).contains(&self.server.log_ring_lines) {
             e.push(format!("server.log_ring_lines must be 1..={}", crate::logring::MAX_LINES));
         }
