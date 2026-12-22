@@ -178,15 +178,9 @@ pub(super) fn finish_up(w: Won, alias: &str, act: ActivityGuard, mut tr: Trace) 
     tr.set_status(up.status().as_u16());
     let up_ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
     let force_ct = ct_default.filter(|_| up_ct.as_deref().is_none_or(|c| c.starts_with("application/octet-stream")));
-    let mut rb = Response::builder().status(up.status().as_u16());
-    for (k, v) in up.headers() {
-        if matches!(k.as_str(), "connection" | "transfer-encoding" | "content-length" | "keep-alive")
-            || (force_ct.is_some() && k == header::CONTENT_TYPE)
-        {
-            continue;
-        }
-        rb = rb.header(k, v);
-    }
+    let rb = Response::builder().status(up.status().as_u16());
+    let skip: &[&axum::http::HeaderName] = if force_ct.is_some() { &[&header::CONTENT_TYPE] } else { &[] };
+    let mut rb = super::headers::copy_response_headers(rb, up.headers(), att.upstream_model != alias, skip);
     if let Some(c) = force_ct.as_deref().and_then(|c| HeaderValue::from_str(c).ok()) {
         rb = rb.header(header::CONTENT_TYPE, c);
     }
@@ -231,7 +225,6 @@ pub(crate) async fn speech(State(st): State<AppState>, headers: HeaderMap, body:
     let mut body = v;
     apply_defaults(&mut body, &resolved.defaults);
     edit::apply_json(&mut body, &resolved.overrides, &resolved.appends);
-    let accept = headers.get(header::ACCEPT).cloned();
     let http = st.http.clone();
     let server = cfg.server.clone();
     let mut build = |att: &Attempt, m: &Model| -> Result<reqwest::RequestBuilder, Response> {
@@ -247,10 +240,7 @@ pub(crate) async fn speech(State(st): State<AppState>, headers: HeaderMap, body:
         if let Some((k, val)) = &att.ep.auth_header {
             rb = rb.header(k, val);
         }
-        if let Some(a) = &accept {
-            rb = rb.header(header::ACCEPT, a);
-        }
-        Ok(rb)
+        Ok(super::headers::forward_request_headers(rb, &headers))
     };
     match run_candidates(&st, &cfg, &headers, prio, &resolved, &|_| 0.0, &mut build).await {
         Ok(w) => {
@@ -352,7 +342,7 @@ pub(super) async fn stt_buffered(
         if let Some((k, val)) = &att.ep.auth_header {
             rb = rb.header(k, val);
         }
-        Ok(rb)
+        Ok(super::headers::forward_request_headers(rb, &headers))
     };
     match run_candidates(&st, &cfg, &headers, prio, &resolved, &secs_for, &mut build).await {
         Ok(w) => {

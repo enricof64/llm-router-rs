@@ -417,7 +417,7 @@ pub struct Model {
     /// As a fallback candidate this model is skipped for audio longer than this many seconds. 0 = no limit.
     #[serde(default)]
     pub fallback_max_audio_s: f64,
-    /// Wire protocol the gateway speaks to this model for `/v1/audio/speech`.
+    /// Wire protocol the gateway speaks to this model: `form_tts` for `/v1/audio/speech`, `chat_only` for `/v1/responses`.
     #[serde(default)]
     pub api: ModelApi,
     pub form_tts: Option<FormTts>,
@@ -442,6 +442,9 @@ pub enum ModelApi {
     Openai,
     /// Non-OpenAI TTS engine: `/v1/audio/speech` JSON is converted to a form POST.
     FormTts,
+    /// Engine without `/v1/responses`: the gateway translates Responses requests to chat/completions and back
+    /// (`gateway/responses.rs`). Everything else behaves as `openai`.
+    ChatOnly,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]

@@ -333,6 +333,15 @@ base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 upstream_model = "anthropic/claude-sonnet-4.5"     # placeholder id
 
+# A remote or local engine that only speaks chat/completions: `/v1/responses` is translated for it (request -> chat, reply and SSE
+# stream -> Responses events; function tools and function calls included; no previous_response_id, hosted tools are dropped).
+# [models.chat-only-engine]
+# tier = "remote"
+# driver = "remote_http"
+# base_url = "http://engine.internal:8000/v1"
+# upstream_model = "some-chat-model"
+# api = "chat_only"
+
 # --------------------------------------------------------------------------
 # audio pipeline (ARCHITECTURE "Audio pipeline"): the work a speech proxy in front of STT/TTS engines normally does.
 # Names are placeholders: stt-main / stt-fallback / tts-main / tts-fallback.

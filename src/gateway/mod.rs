@@ -3,6 +3,8 @@
 //! streamed above it (`upload`, no retry); WebSocket proxying lives in `ws`.
 pub mod audio;
 pub mod guards;
+pub mod headers;
+pub mod responses;
 pub mod rewrite;
 pub mod stream;
 pub mod upload;
@@ -238,6 +240,8 @@ impl<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin> Stream for Guarded
     }
 }
 
+type BodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+
 struct Attempt {
     backend: String,
     swap_ms: u64,
@@ -246,6 +250,8 @@ struct Attempt {
     fallback: bool,
     ep: Endpoint,
     upstream_model: String,
+    /// `/v1/responses` served by a chat-only engine: request and response are translated (`responses.rs`).
+    translate_responses: bool,
 }
 
 enum Prep {
@@ -268,6 +274,7 @@ async fn prepare(st: &AppState, cfg: &Config, cand: &str, prio: Priority, ride: 
                 fallback: false,
                 ep: b.driver().endpoint(),
                 upstream_model: b.cfg().upstream_model.clone(),
+                translate_responses: false,
             })
         }
         Err(crate::scheduler::SchedError::NotHot) => Err(Prep::Retry),
@@ -306,19 +313,17 @@ fn resolve_err(e: ResolveError) -> Response {
 fn finish(up: reqwest::Response, a: Attempt, alias: &str, act: ActivityGuard, mut tr: Trace) -> Response {
     tr.set_backend(&a.backend, a.queue_ms, a.swap_ms, a.fallback);
     tr.set_status(up.status().as_u16());
-    let mut rb = Response::builder().status(up.status().as_u16());
-    for (k, v) in up.headers() {
-        if matches!(k.as_str(), "connection" | "transfer-encoding" | "content-length" | "keep-alive") {
-            continue;
-        }
-        rb = rb.header(k, v);
-    }
+    let rb = Response::builder().status(up.status().as_u16());
+    let mut rb = headers::copy_response_headers(rb, up.headers(), a.upstream_model != alias || a.translate_responses, &[]);
     rb = rb
         .header("x-resolved-model", HeaderValue::from_str(&a.backend).unwrap_or(HeaderValue::from_static("")))
         .header("x-swap-duration-ms", a.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
     let ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let ok = up.status().is_success();
     let inner = rewrite::wrap(Box::pin(up.bytes_stream()), ct.as_deref(), &a.upstream_model, alias);
+    let inner: BodyStream =
+        if a.translate_responses && ok { Box::pin(responses::ResponsesStream::new(inner, false)) } else { Box::pin(inner) };
     let body = Body::from_stream(GuardedStream { inner, _g: (a.guard, act), tr });
     rb.body(body).unwrap()
 }
@@ -382,6 +387,17 @@ async fn dispatch(
         if path == "/responses" {
             guards::normalize_responses_input(&mut body);
         }
+        // For a chat-only engine the Responses body is translated first and alias defaults/overrides are applied to the chat
+        // body (so profile keys such as `chat_template_kwargs` reach the engine); `raw` is the body before any alias edits.
+        let raw = body.clone();
+        let chat_only =
+            |c: &str| path == "/responses" && st.sched.backend(c).is_some_and(|b| b.cfg().api == crate::config::ModelApi::ChatOnly);
+        // A request that cannot be translated is refused before any model is started or swapped in for it.
+        if chat_only(&resolved.backend) {
+            if let Err(m) = responses::to_chat(&raw) {
+                return Err(err(StatusCode::BAD_REQUEST, "invalid_request", m));
+            }
+        }
         apply_defaults(&mut body, &resolved.defaults);
         audio::edit::apply_json(&mut body, &resolved.overrides, &resolved.appends);
         inject_default_max_tokens(&mut body, path, cfg.server.default_max_tokens);
@@ -422,13 +438,30 @@ async fn dispatch(
                 st.metrics.fallback(&resolved.backend, &cand);
             }
             body["model"] = json!(att.upstream_model);
-            let mut rb = st.http.post(format!("{}{}", att.ep.base_url, path)).json(&body);
+            // A chat-only engine gets `/v1/responses` as chat/completions; the reply is translated back on the way out.
+            att.translate_responses = chat_only(&cand);
+            let (up_path, up_body) = if att.translate_responses {
+                match responses::to_chat(&raw) {
+                    Ok(mut c) => {
+                        c["model"] = json!(att.upstream_model);
+                        apply_defaults(&mut c, &resolved.defaults);
+                        audio::edit::apply_json(&mut c, &resolved.overrides, &resolved.appends);
+                        inject_default_max_tokens(&mut c, "/chat/completions", cfg.server.default_max_tokens);
+                        ("/chat/completions", c)
+                    }
+                    Err(m) => {
+                        last = err(StatusCode::BAD_REQUEST, "invalid_request", m);
+                        continue;
+                    }
+                }
+            } else {
+                (path, body.clone())
+            };
+            let mut rb = st.http.post(format!("{}{}", att.ep.base_url, up_path)).json(&up_body);
             if let Some((k, val)) = &att.ep.auth_header {
                 rb = rb.header(k, val);
             }
-            if let Some(a) = headers.get(header::ACCEPT) {
-                rb = rb.header(header::ACCEPT, a);
-            }
+            rb = headers::forward_request_headers(rb, headers);
             // Total timeout for non-streaming requests only (streams have per-phase idle timeouts).
             if cfg.server.request_timeout_s > 0 && !stream::wants_stream(path, v) {
                 rb = rb.timeout(Duration::from_secs(cfg.server.request_timeout_s));
@@ -479,6 +512,9 @@ fn inject_default_max_tokens(body: &mut Value, path: &str, default: u64) {
     }
 }
 
+/// Most form fields accepted on the buffered transcription path.
+const MAX_FORM_FIELDS: usize = 64;
+
 struct Field {
     name: String,
     filename: Option<String>,
@@ -510,6 +546,15 @@ pub(crate) async fn transcriptions_buffered(st: AppState, headers: HeaderMap, mu
             );
         }
         fields.push(Field { name, filename, content_type, data });
+        if fields.len() > MAX_FORM_FIELDS {
+            return err(StatusCode::BAD_REQUEST, "bad_multipart", format!("more than {MAX_FORM_FIELDS} form fields"));
+        }
+    }
+    // Singleton fields: a second `model` or `file` would let the engine pick a different one than the router authorised.
+    for singleton in ["model", "file"] {
+        if fields.iter().filter(|f| f.name == singleton).count() > 1 {
+            return err(StatusCode::BAD_REQUEST, "duplicate_field", format!("the `{singleton}` field appears more than once"));
+        }
     }
     let Some(model) = fields.iter().find(|f| f.name == "model").and_then(|f| String::from_utf8(f.data.to_vec()).ok()) else {
         return err(StatusCode::BAD_REQUEST, "missing_model", "multipart has no `model` field");

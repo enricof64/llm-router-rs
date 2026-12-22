@@ -32,9 +32,12 @@ fn body_of(rx: tokio::sync::mpsc::Receiver<Chunk>) -> Body {
 }
 
 /// Forward upstream chunks unchanged until the upstream ends, goes silent for `idle`, fails, or the client leaves.
-async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration, tr: &mut Trace, rw: (&str, &str)) {
+async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration, tr: &mut Trace, rw: (&str, &str), translate: bool) {
     let ct = up.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let mut s = super::rewrite::wrap(Box::pin(up.bytes_stream()), ct.as_deref(), rw.0, rw.1);
+    let translate = translate && up.status().is_success();
+    let s = super::rewrite::wrap(Box::pin(up.bytes_stream()), ct.as_deref(), rw.0, rw.1);
+    let mut s: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+        if translate { Box::pin(super::responses::ResponsesStream::new(s, true)) } else { Box::pin(s) };
     loop {
         let next = tokio::select! {
             _ = tx.closed() => return,
@@ -155,7 +158,7 @@ pub async fn route(
                     tr.set_backend(&att.backend, att.queue_ms, att.swap_ms, att.fallback);
                     tr.set_status(up.status().as_u16());
                     let _guard = att.guard;
-                    pipe(up, &tx, idle, &mut tr, (&att.upstream_model, &alias)).await;
+                    pipe(up, &tx, idle, &mut tr, (&att.upstream_model, &alias), att.translate_responses).await;
                 }
                 Ok((up, att, alias)) => {
                     tr.set_alias(&alias);
@@ -213,23 +216,18 @@ fn fast_response(
     tr.set_alias(alias);
     tr.set_backend(&a.backend, a.queue_ms, a.swap_ms, a.fallback);
     tr.set_status(up.status().as_u16());
-    let mut rb = Response::builder().status(up.status().as_u16());
-    for (k, v) in up.headers() {
-        if matches!(k.as_str(), "connection" | "transfer-encoding" | "content-length" | "keep-alive") {
-            continue;
-        }
-        rb = rb.header(k, v);
-    }
+    let rb = Response::builder().status(up.status().as_u16());
+    let mut rb = super::headers::copy_response_headers(rb, up.headers(), a.upstream_model != alias || a.translate_responses, &[]);
     rb = rb
         .header("x-resolved-model", HeaderValue::from_str(&a.backend).unwrap_or(HeaderValue::from_static("")))
         .header("x-swap-duration-ms", a.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
     let span = tracing::Span::current();
-    let (up_model, alias_owned) = (a.upstream_model.clone(), alias.to_string());
+    let (up_model, alias_owned, translate) = (a.upstream_model.clone(), alias.to_string(), a.translate_responses);
     tokio::spawn(tracing::Instrument::instrument(
         async move {
             let _g = (a.guard, act);
-            pipe(up, &tx, idle, &mut tr, (&up_model, &alias_owned)).await;
+            pipe(up, &tx, idle, &mut tr, (&up_model, &alias_owned), translate).await;
         },
         span,
     ));
