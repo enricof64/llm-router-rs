@@ -161,6 +161,10 @@ pub struct SchedulerCfg {
     /// While test mode is on, still restart crashed resident/CPU backends (default: they just stay Failed).
     #[serde(default)]
     pub test_mode_restart_crashed: bool,
+    /// Default for how long a transaction waits for each `depends_on` entry to report Ready (probe every 250 ms) before
+    /// it fails without starting the target. A model's own `dependency_ready_timeout_s` wins.
+    #[serde(default = "d_dep_ready")]
+    pub dependency_ready_timeout_s: u64,
 }
 fn d_test_ttl() -> u64 {
     14_400
@@ -180,6 +184,7 @@ impl Default for SchedulerCfg {
             restore_order: Vec::new(),
             test_mode_default_ttl_s: d_test_ttl(),
             test_mode_restart_crashed: false,
+            dependency_ready_timeout_s: d_dep_ready(),
         }
     }
 }
@@ -260,6 +265,12 @@ pub struct Model {
     #[serde(default = "d_true")]
     pub listed: bool,
     pub health_path: Option<String>,
+    /// Per-request timeout of the `remote` health probe (`health_path`), seconds.
+    #[serde(default = "d_health_timeout")]
+    pub health_timeout_s: u64,
+    /// How long a transaction waits for each of this model's `depends_on` entries to be Ready before failing
+    /// (`dependency X not healthy after N s`). Unset = `scheduler.dependency_ready_timeout_s` (default 180).
+    pub dependency_ready_timeout_s: Option<u64>,
     #[serde(default)]
     pub gpus: Vec<String>,
     #[serde(default)]
@@ -569,6 +580,12 @@ fn d_post() -> String {
 }
 fn d_warm_timeout() -> u64 {
     30
+}
+fn d_dep_ready() -> u64 {
+    180
+}
+fn d_health_timeout() -> u64 {
+    5
 }
 fn d_model_ready() -> u64 {
     120

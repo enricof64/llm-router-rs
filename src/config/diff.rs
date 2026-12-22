@@ -77,6 +77,7 @@ pub const LAUNCH_FIELDS: &[&str] = &[
     "min_free_mib",
     "host_ram_mib",
     "health_path",
+    "health_timeout_s",
     "ready_json",
     "base_url",
     "api_key_env",
@@ -113,6 +114,8 @@ pub fn model_fields_changed(a: &Model, b: &Model) -> Vec<String> {
             port,
             depends_on,
             health_path,
+            health_timeout_s,
+            dependency_ready_timeout_s,
             gpus,
             reserved_vram_mib,
             min_free_mib,
@@ -202,7 +205,8 @@ pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
             home_model,
             restore_order,
             test_mode_default_ttl_s,
-            test_mode_restart_crashed
+            test_mode_restart_crashed,
+            dependency_ready_timeout_s
         ]
     );
     d.server_changed = changed_fields!(

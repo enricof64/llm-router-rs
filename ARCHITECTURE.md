@@ -163,6 +163,17 @@ Invariants (each one has a test in Phase 2):
   (`setsid`); `stop` is `SIGTERM` to the group → grace → `SIGKILL` to the group.
   Shutdown and `Failed` both go through the same path. On startup the router
   scans for stale PID files of its previous run and kills those groups.
+- **I9 Dependencies are healthy before the target starts.** In a start transaction every `depends_on` entry that is not
+  `suppressed` is started when it is not Hot, then **waited for**: `RuntimeDriver::health()` is polled every 250 ms until it
+  reports Ready (a parked `Sleeping`/`Unloaded` engine counts as satisfied: it holds no VRAM and wakes on demand), up to
+  `dependency_ready_timeout_s` (model field, else `scheduler.dependency_ready_timeout_s`, default 180). On timeout the
+  transaction fails with `dependency X not healthy after N s`, the target is never started and evicted residents are restored
+  by the same error path as any other failure. This is what lets an engine that takes all free VRAM at launch start only
+  after the embedder, reranker and speech engines hold their memory. Probes are plain driver calls bounded by their own HTTP
+  timeout (`health_timeout_s`): the wait takes no lock besides the `pool_lock` the transaction already owns, ends at its
+  deadline or on shutdown, and is dropped with the (scheduler-owned) transaction. A `remote` dependency without `health_path`
+  has no probe and is Ready at once. The wait is recorded as a `dependency_wait` event (target, dependency, waited ms, ok)
+  only when a wait really happened, and `/admin/status` shows `waiting_for: "waiting for <dep>"` on the target meanwhile.
 - **I8 Lock-order safety.** No code holds `backend.state` while waiting for
   `pool_lock`. Request path: `resolve → (maybe swap under pool_lock) → try_admit`.
 
@@ -355,6 +366,10 @@ whatever is hot, with thinking off, in a free parallel slot.
 - `home_model` and `restore_order = ["embedder", "reranker", "stt", "tts", "<home_model>"]`.
 - When the pool becomes empty (idle TTL, an `evict_all` model leaving, a crash), the scheduler restores in `restore_order`, each step waiting for
   **real readiness** (`ready_json`, not just HTTP 200) before the next, so the home model never sizes itself before residents hold their VRAM.
+- Each restore step also waits for real health: after an evicted resident is restarted it must report Ready before the next step,
+  and a `remote` model listed in `restore_order` with a `health_path` is waited for (its probe, up to `dependency_ready_timeout_s`)
+  at its place in the order, so the home model never sizes itself before an external embedder is back (I9). A step that times out
+  is logged and the restore continues.
 - Park strategies per model: `unload` (engine endpoint), `checkpoint` (cuda-checkpoint), `sleep` (engine-native), `stop`. Anything but `stop`
   requires a host-RAM check (I6) and a measured spike. Cold start time is dominated by the engine itself; the router's gains are zero-swap alias
   routing, parked wake-ups where RAM allows, and no shell-script polling.
@@ -399,6 +414,9 @@ routes on `compat_listen`. Only OpenAI-compatible backends are supported. Key im
 
 - One container with the NVIDIA runtime on all GPUs, the models mount, `ulimit -l unlimited` (page-locked memory) and `init: true` (zombie reaping).
 - Memory limit sized from a host-RAM census: it must cover the largest engine plus its pinned memory (I6 uses `min(MemAvailable, cgroup headroom)`).
+- A `remote` model may describe a service managed elsewhere (another container, another host): `health_path` (+ `ready_json`,
+  `health_timeout_s`) makes it a gated dependency (§3 I9). The probe URL is `base_url` without its trailing `/v1` plus `health_path`,
+  sent with the model's `api_key_env` bearer when set. Without `health_path` there is no probe (always Ready, as before).
 - Residents that live in separate containers need a start/stop path: a restricted host-side helper on a Unix socket (`start|stop|status` for named
   containers). The Docker socket is not mounted into the router.
 
@@ -585,6 +603,8 @@ Park strategies (`unload` via capy-flash endpoints, engine-managed `sleep`, `cud
 **Drop-in parity (done):** responses report the alias the client asked for in `model` (JSON bodies and SSE frames; binary/audio untouched; `gateway/rewrite.rs`), and `Model.listed = false` hides internal models from `/v1/models` (the LiteLLM importer marks the models it generates unlisted).
 
 **Not yet:** wss:// upstreams; host helper and `driver = "container"` are done (§16.1; tested against a fake `docker` script, not a real Docker daemon); metrics gaps: no per-key/tenant labels, tokens/s only for streams, queue depth counts requests inside `acquire` (there is no separate waiting queue yet), requests rejected before the model is known (bad JSON, missing model) are not traced.
+
+**Dependency health gating** (§3 I9, §12, §16; `scheduler/deps.rs`, `drivers/remote.rs`, `tests/deps.rs`): done and tested against mock engines and a mock HTTP health server (target waits for a slow remote dependency with the event order asserted, timeout path restores residents and never starts the target, remote without `health_path`, `ready_json` body match, suppressed dependency skipped, `restore_order` waits for a remote probe, config validation). New config: `health_timeout_s`, `dependency_ready_timeout_s` (model, optional) and `scheduler.dependency_ready_timeout_s`; `health_path`/`ready_json` now also apply to `remote` models; event kind `dependency_wait`; `waiting_for` in the backend status; swap-failure reason `dependency_unhealthy`. **Not yet:** a UI line for `waiting_for` (API only), no abort of a wait when a *local* dependency crashes mid-wait (it times out), probing the container driver's dependency beyond what its own `health()` does, a live-engine run.
 
 **Test mode and `ctl`** (§12, `scheduler/test_mode.rs`, `src/ctl.rs`): done and tested against mock engines (cold request -> 503 `test_mode` with no start, Hot/fallback still served, watchdog and crash restart held and resumed, expiry, operator start, admin API + auth + audit + metrics, UI markers, `ctl` end to end in process and as the built binary). Not yet: persistence across restarts (by design), a live-engine run, per-model holds.
 
