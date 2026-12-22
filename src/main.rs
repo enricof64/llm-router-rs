@@ -94,13 +94,23 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut serve = Box::pin(async { tokio::try_join!(a.into_future(), b.into_future(), c) });
+    // On a signal the listeners are NOT dropped: they stop accepting (graceful shutdown) and finish the requests in flight
+    // while the scheduler drains and stops the backends, so no client is cut off mid-stream.
+    let mut served = false;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
-        r = async { tokio::try_join!(a.into_future(), b.into_future(), c) } => { r?; }
+        r = &mut serve => { served = true; r?; }
     }
     let _ = stop_tx.send(true);
-    sched.shutdown().await;
+    let drain = std::time::Duration::from_secs(sched.cfg.current().server.shutdown_drain_s);
+    let finish_serving = async {
+        if !served && tokio::time::timeout(drain + std::time::Duration::from_secs(1), &mut serve).await.is_err() {
+            tracing::warn!("connections still open after the shutdown deadline: closing them");
+        }
+    };
+    tokio::join!(sched.shutdown(), finish_serving);
     api.flush();
     Ok(())
 }

@@ -264,6 +264,8 @@ impl Scheduler {
                 tokio::spawn(async move { s.retire(b).await });
             }
         }
+        // The resident set (and their `reserved_vram_mib`) may have changed: `{vram_reserve_mib}` must not wait for the next swap.
+        self.recompute_reserve();
         // 4. autostart for new models, only when nothing has to leave for them
         for n in &added {
             if new.models[n].autostart {
@@ -356,6 +358,7 @@ impl Scheduler {
                 if let Err(e) = self.stop_backend(&b).await {
                     tracing::error!(model = %b.name, "removed model could not be stopped: {e}");
                 }
+                self.recompute_reserve();
                 return;
             }
             // Residents are never made to wait in a drain queue: they are stopped only at the exact moment nothing uses them.
@@ -374,6 +377,7 @@ impl Scheduler {
                 if let Err(e) = self.stop_backend(&b).await {
                     tracing::error!(model = %b.name, "removed model could not be stopped: {e}");
                 }
+                self.recompute_reserve();
                 return;
             }
             drop(_pool);
@@ -383,7 +387,7 @@ impl Scheduler {
 }
 
 /// Overwrite the launch-time fields of `eff` with those of `from`.
-fn keep_launch_fields(eff: &mut crate::config::Model, from: &crate::config::Model) {
+pub(super) fn keep_launch_fields(eff: &mut crate::config::Model, from: &crate::config::Model) {
     eff.tier = from.tier;
     eff.driver = from.driver;
     eff.upstream_model = from.upstream_model.clone();
@@ -399,4 +403,12 @@ fn keep_launch_fields(eff: &mut crate::config::Model, from: &crate::config::Mode
     eff.ready_json = from.ready_json.clone();
     eff.base_url = from.base_url.clone();
     eff.api_key_env = from.api_key_env.clone();
+    // Everything else in `LAUNCH_FIELDS`: the running driver keeps its own copy of these, `b.model` must say the same.
+    eff.health_timeout_s = from.health_timeout_s;
+    eff.unloaded_json = from.unloaded_json.clone();
+    eff.sleeping_json = from.sleeping_json.clone();
+    eff.sleep_idle_s = from.sleep_idle_s;
+    eff.checkpoint_bin = from.checkpoint_bin.clone();
+    eff.container = from.container.clone();
+    eff.helper_socket = from.helper_socket.clone();
 }

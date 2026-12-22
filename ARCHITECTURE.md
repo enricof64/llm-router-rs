@@ -685,6 +685,14 @@ restore failures and the exclusive target starts anyway; #10 `check_resources` t
 #11 ordinary requests do not enforce `max_concurrency` (only `ride` ones do); #12 second half: `Sleeping`/`Unloaded` dependencies count as satisfied even though
 the dependent expects their VRAM to be held. Not verified: a live engine (all tests are mock engines or `sh`/`sleep` processes); the pid-recycling guard in
 `ProcessDriver::stop` and the 10 s unconfirmed-kill path (needs an uninterruptible process) have no test.
+**Second review pass, scheduler part (fix/audit2-scheduler; `scheduler/audit2_tests.rs`):** done and tested with mock drivers. `sync_sleeping` bounds every probe like the others
+(`probe_once`) and commits its Hot/Sleeping verdict only under the pool (waits at most 250 ms for it, a pass is skipped while a transaction runs) and in the same generation, so
+§3 "only the pool holder changes an exclusive backend's state" holds; a Sleeping engine that woke up on its own is still recorded as Hot even when another exclusive model is
+Hot (it really holds VRAM; the next swap drains it) and a warning is logged. Hot reload: `keep_launch_fields` now covers every entry of `LAUNCH_FIELDS` (a running backend keeps
+`health_timeout_s`, `unloaded_json`, `sleeping_json`, `sleep_idle_s`, `checkpoint_bin`, `container`, `helper_socket` too), and `{vram_reserve_mib}` is recomputed on every reload and when a
+removed resident goes down (removed residents that are stopped no longer count). Shutdown drains all backends side by side under one `shutdown_drain_s` deadline and stops them side by side
+(N stuck backends no longer cost N deadlines); `main` keeps the listeners alive while the scheduler drains (stop accepting, finish in-flight requests, then close) instead of dropping them on
+the signal. `txn_wait_bound` counts only `gpu_resident` models (the only ones a transaction restores). Not tested: the `main.rs` signal ordering (no test drives the binary's signal path).
 **Anthropic adapter (library only, §22):** `src/providers/anthropic.rs` translates OpenAI chat/completions to and from Anthropic's native Messages API (request, response, SSE stream, errors, headers); pure functions, unit and fixture tests, **not wired into the gateway** and never run against the live API.
 
 **Test mode and `ctl`** (§12, `scheduler/test_mode.rs`, `src/ctl.rs`): done and tested against mock engines (cold request -> 503 `test_mode` with no start, Hot/fallback still served, watchdog and crash restart held and resumed, expiry, operator start, admin API + auth + audit + metrics, UI markers, `ctl` end to end in process and as the built binary). Not yet: persistence across restarts (by design), a live-engine run, per-model holds.
