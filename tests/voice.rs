@@ -259,6 +259,9 @@ fn hdr(r: &reqwest::Response, k: &str) -> String {
 
 struct Scripts {
     ok: PathBuf,
+    /// Like `ok`, and records its arguments in `<script>.args`. Used by ONE test only: a script shared between tests that
+    /// writes a fixed file would be truncated by concurrent invocations (the file read back could be empty).
+    probe: PathBuf,
     fail: PathBuf,
 }
 
@@ -276,7 +279,8 @@ fn scripts() -> &'static Scripts {
         };
         Scripts {
             // 2 s of "16 kHz mono" (64 044 bytes = 44 header + 64 000 data), recognisable by its first bytes
-            ok: mk("ffmpeg-ok", "echo \"$@\" > \"$0.args\"\ncat > /dev/null\nprintf NORM\nhead -c 64040 /dev/zero"),
+            ok: mk("ffmpeg-ok", "cat > /dev/null\nprintf NORM\nhead -c 64040 /dev/zero"),
+            probe: mk("ffmpeg-probe", "echo \"$@\" > \"$0.args\"\ncat > /dev/null\nprintf NORM\nhead -c 64040 /dev/zero"),
             fail: mk("ffmpeg-fail", "cat > /dev/null\necho 'invalid data found' >&2\nexit 1"),
         }
     })
@@ -489,12 +493,12 @@ async fn multipart_edits_in_the_streaming_upload_path() {
 async fn ffmpeg_normalization_with_a_fake_binary() {
     let s = scripts();
     let dir = tmpdir();
-    let server = format!("ffmpeg_bin = \"{}\"", s.ok.display());
+    let server = format!("ffmpeg_bin = \"{}\"", s.probe.display());
     let w = world(dir.clone(), stt_cfg(&dir, &server, "audio_normalize = \"wav16k_mono\"", "", "")).await;
     let v: Value = w.stt("stt", &[], vec![9; 5000]).await.json().await.unwrap();
     assert_eq!(v["file_head"], "NORM", "the engine got the converter's output");
     assert_eq!(v["file_len"], 64044);
-    let args = std::fs::read_to_string(format!("{}.args", s.ok.display())).unwrap();
+    let args = std::fs::read_to_string(format!("{}.args", s.probe.display())).unwrap();
     for a in ["-nostdin", "pipe:0", "pipe:1", "16000", "-ac 1", "wav"] {
         assert!(args.contains(a), "{a} missing in {args}");
     }
