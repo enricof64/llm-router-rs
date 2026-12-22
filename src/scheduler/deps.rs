@@ -18,10 +18,19 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// Parked engines (Sleeping/Unloaded) hold no VRAM and wake on demand, so they count as satisfied; only a probe that
-/// says Loading or Down keeps the wait going.
-fn satisfied(h: &Health) -> bool {
-    matches!(h, Health::Ready | Health::Sleeping | Health::Unloaded)
+/// Does `dep` have to hold GPU memory while its dependent starts? Those must be truly Ready: a Sleeping/Unloaded engine
+/// holds none, and waking it later can run out of VRAM the target already took. CPU and remote dependencies hold no GPU
+/// memory, so a parked one counts as satisfied (it wakes on demand); only a probe that says Loading or Down keeps the wait going.
+fn holds_gpu(dep: &Backend) -> bool {
+    matches!(dep.cfg().tier, Tier::GpuResident | Tier::GpuExclusive)
+}
+
+pub(super) fn satisfied(h: &Health, dep: &Backend) -> bool {
+    match h {
+        Health::Ready => true,
+        Health::Sleeping | Health::Unloaded => !holds_gpu(dep),
+        _ => false,
+    }
 }
 
 impl Scheduler {
@@ -29,6 +38,37 @@ impl Scheduler {
     pub(super) async fn probe_once(dep: &Backend, left: Duration) -> Health {
         let cap = Duration::from_secs(dep.cfg().health_timeout_s.max(1) + 1).min(left);
         tokio::time::timeout(cap, dep.driver().health()).await.unwrap_or_else(|_| Health::Down("probe timeout".into()))
+    }
+
+    /// Verdict of one probe. A Sleeping GPU dependency cannot be commanded awake: it is woken once with its `warmup` request
+    /// when it has one, otherwise the wait fails right away with that reason instead of timing out silently.
+    async fn dep_settled(
+        &self,
+        waiter: &Backend,
+        dep: &Arc<Backend>,
+        h: &Health,
+        woke: &mut bool,
+        left: Duration,
+    ) -> Result<bool, SchedError> {
+        if satisfied(h, dep) {
+            return Ok(true);
+        }
+        if matches!(h, Health::Sleeping) && holds_gpu(dep) {
+            if dep.cfg().warmup.is_none() {
+                return Err(SchedError::StartFailed(
+                    waiter.name.clone(),
+                    format!(
+                        "dependency {} is sleeping and cannot be woken (no warmup configured): it must hold its GPU memory first",
+                        dep.name
+                    ),
+                ));
+            }
+            if !*woke {
+                *woke = true;
+                let _ = tokio::time::timeout(left, super::warmup::run_warmup(dep)).await;
+            }
+        }
+        Ok(false)
     }
 
     /// Wait until `dep` reports Ready, on behalf of `waiter` (the target of a transaction, or the backend itself when a
@@ -40,7 +80,9 @@ impl Scheduler {
         let deadline = t0 + Duration::from_secs(secs);
         let left = || deadline.saturating_duration_since(Instant::now());
         let ev = self.metrics.events();
-        if satisfied(&Self::probe_once(dep, left()).await) && Instant::now() <= deadline {
+        let mut woke = false;
+        let h = Self::probe_once(dep, left()).await;
+        if self.dep_settled(waiter, dep, &h, &mut woke, left()).await? && Instant::now() <= deadline {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -54,7 +96,8 @@ impl Scheduler {
             if self.shutting_down.load(Ordering::SeqCst) {
                 return Err(SchedError::StartFailed(waiter.name.clone(), "router is shutting down".into()));
             }
-            if satisfied(&Self::probe_once(dep, left()).await) && Instant::now() <= deadline {
+            let h = Self::probe_once(dep, left()).await;
+            if self.dep_settled(waiter, dep, &h, &mut woke, left()).await? && Instant::now() <= deadline {
                 ev.dependency_wait(&waiter.name, &dep.name, t0.elapsed().as_millis() as u64, true);
                 return Ok(());
             }

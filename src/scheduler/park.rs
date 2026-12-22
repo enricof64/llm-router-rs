@@ -145,7 +145,7 @@ impl Scheduler {
     pub(super) async fn activate_backend(self: &Arc<Self>, b: &Arc<Backend>) -> TxnResult {
         // A parked process still runs with the launch config it started with. If a reload staged a new one, never wake
         // or restore it: stop it and cold-start with the new config (`start_backend` applies the pending config).
-        if b.state().is_parked() && b.reload.stale() {
+        if b.state().is_parked() && b.reload.stale() && !b.reload.held() {
             tracing::info!(model = %b.name, "parked backend has a staged config: cold start instead of restore");
             self.stop_backend(b).await?;
             return self.start_backend(b).await;
@@ -197,7 +197,9 @@ impl Scheduler {
         if need == 0 || need <= self.cfg.current().hardware.ram_evict_threshold_mib || target.state().is_parked() {
             return;
         }
-        let fits = || self.hw.mem_budget_mib().map(|b| b >= need + self.cfg.current().hardware.ram_safety_margin_mib).unwrap_or(true);
+        let fits = || {
+            self.hw.mem_budget_mib().map(|b| b >= need.saturating_add(self.cfg.current().hardware.ram_safety_margin_mib)).unwrap_or(true)
+        };
         while !fits() {
             let oldest = self
                 .all_backends()

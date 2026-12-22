@@ -679,11 +679,22 @@ Park strategies (`unload` via capy-flash endpoints, engine-managed `sleep`, `cud
 wait, forwarder reaping); transaction revalidation under the pool (suppressed / removed / shutdown / test mode with the `operator` flag); crash cleanup under
 the pool on the observed driver and epoch; shutdown ordering and task joining; bounded pool and joiner waits (`pool_busy`); `try_admit` refuses removed backends;
 failed stops are never recorded as `Stopped` (`stop_failed`, `stop_unconfirmed` in status, victim stays selectable); dependency deadline; hang detection
-(`health_probe_interval_s`, `health_probe_failures`, `unhealthy` in status/events/metrics). **Backlog (not done, from the same review):** #7 reload can change a
-stopped target's config/driver while its transaction is planning (one immutable model/driver snapshot per transaction); #9 `restore_residents` swallows
-restore failures and the exclusive target starts anyway; #10 `check_resources` treats an unreadable GPU/RAM measurement or an unknown GPU uuid as "enough";
-#11 ordinary requests do not enforce `max_concurrency` (only `ride` ones do); #12 second half: `Sleeping`/`Unloaded` dependencies count as satisfied even though
-the dependent expects their VRAM to be held. Not verified: a live engine (all tests are mock engines or `sh`/`sleep` processes); the pid-recycling guard in
+(`health_probe_interval_s`, `health_probe_failures`, `unhealthy` in status/events/metrics). **Scheduler hardening pass 5 (feat/scheduler-hardening-5; `scheduler/hard5_tests.rs`), items 7, 9, 10, 11 and the second half of 12 of the same review, all done and tested with mock drivers:**
+(#7) one model/driver snapshot per transaction: `run_txn` holds the target (`hold_target`, flag set under the state lock) and applies a stopped target's pending launch
+config *before* planning (a parked target with a staged config is stopped first, as `activate_backend` would have done later); while held, `reconcile` only stages
+(`pending`) and `start_backend` does not apply pending; when the transaction ends (`TargetHold` drop) the staged config applies as a reload would (policy fields to a running
+backend, everything to an idle one), so the next transaction plans with it. (#9) `restore_residents` returns a result: a resident that failed to start or become healthy stays in `evicted`
+(retried), the exclusive target does not start over it, a resident that already runs is only waited for (never restarted), the error path does not restore a second time in the same
+transaction, and housekeeping retries failed restores with exponential backoff (`restart_backoff_ms`, capped at 300 s). (#10) `check_resources` fails with `Insufficient` when the model
+declares `min_free_mib` and the GPU monitor errors or the configured GPU uuid is not in the measurement, or declares `host_ram_mib` and the RAM budget is unreadable; sums are checked.
+A `min_free_mib` id with no `[[hardware.gpus]]` entry has no device to look up and is still skipped with a warning; a model with no requirement is never blocked by its monitor.
+(#11) ordinary requests are held to `max_concurrency` when it is **explicitly set and non-zero** (`Model::slot_limit`; the field is now an `Option`, `Model::slots()` keeps "unset = 1" for `ride`
+and the UI): `acquire_for` waits up to its `slot_wait` for a slot on the Hot backend (503 `slots_full` after it) and a transaction waits for at most `limit` claims. Unset or 0 = no limit
+on ordinary requests (as before); warm-up and `compat` metadata calls stay exempt. (#12, second half) a dependency that must hold GPU memory (`gpu_resident`/`gpu_exclusive`) has to report
+Ready: a parked one is woken with `activate_backend` (load/restore/wake) instead of `start_backend`; a Sleeping one is woken once with its `warmup` request, and without one the
+transaction fails at once with a reason (a sleeping engine cannot be commanded awake); CPU and remote dependencies still count Sleeping/Unloaded as satisfied. **Not tested:** the warm-up wake of a
+Sleeping GPU dependency (needs an HTTP engine), a live engine. **Known edges:** a model with an explicit `max_concurrency` shorter than its real engine parallelism now queues; the slot wait emits no keep-alives on the fast stream path; a warm-up request holds a slot while it runs.
+Not verified: a live engine (all tests are mock engines or `sh`/`sleep` processes); the pid-recycling guard in
 `ProcessDriver::stop` and the 10 s unconfirmed-kill path (needs an uninterruptible process) have no test.
 **Second review pass, scheduler part (fix/audit2-scheduler; `scheduler/audit2_tests.rs`):** done and tested with mock drivers. `sync_sleeping` bounds every probe like the others
 (`probe_once`) and commits its Hot/Sleeping verdict only under the pool (waits at most 250 ms for it, a pass is skipped while a transaction runs) and in the same generation, so

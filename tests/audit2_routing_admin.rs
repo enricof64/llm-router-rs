@@ -147,7 +147,7 @@ async fn model_edit_keeps_a_secret_stored_in_a_real_env_table() {
     let m = e.rig.sched.cfg.current().models["qwen"].clone();
     assert_eq!(m.env["API_TOKEN"], "shh-do-not-show");
     assert_eq!(m.env["LOG_LEVEL"], "debug");
-    assert_eq!(m.max_concurrency, 3);
+    assert_eq!(m.max_concurrency, Some(3));
 }
 
 // ---- #14a allowed_aliases with API model names / access groups ------------------------------------------------------------

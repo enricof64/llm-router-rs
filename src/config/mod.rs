@@ -256,6 +256,17 @@ pub enum Priority {
     Background,
 }
 
+impl Model {
+    /// Parallel slots a `ride` request counts against (unset = 1).
+    pub fn slots(&self) -> usize {
+        self.max_concurrency.unwrap_or(1) as usize
+    }
+    /// Cap on in-flight ordinary requests: only an explicit non-zero `max_concurrency` limits them.
+    pub fn slot_limit(&self) -> Option<usize> {
+        self.max_concurrency.filter(|n| *n > 0).map(|n| n as usize)
+    }
+}
+
 impl Priority {
     /// Stable lowercase name used in metrics and logs.
     pub fn label(self) -> &'static str {
@@ -368,9 +379,10 @@ pub struct Model {
     /// Free-form `model_info` returned by `GET /model/info` when the model is listed (e.g. `max_input_tokens`).
     #[serde(default)]
     pub model_info: BTreeMap<String, serde_json::Value>,
-    /// Parallel request slots; a `ride` alias needs a free one.
-    #[serde(default = "d_one")]
-    pub max_concurrency: u32,
+    /// Parallel request slots. A `ride` alias needs a free one (unset = 1). Ordinary requests are held to it only when it
+    /// is set explicitly and is not 0 (unset or 0 = no limit on ordinary requests): see [`Model::slot_limit`].
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
     /// May serve `mode = "ride"` aliases (needs per-request thinking control and >1 slot).
     #[serde(default)]
     pub rideable: bool,
@@ -619,9 +631,6 @@ fn d_vram_wait() -> u64 {
 }
 fn d_true() -> bool {
     true
-}
-fn d_one() -> u32 {
-    1
 }
 fn d_keepalive_ms() -> u64 {
     10_000
