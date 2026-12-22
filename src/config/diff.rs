@@ -113,6 +113,7 @@ pub fn model_fields_changed(a: &Model, b: &Model) -> Vec<String> {
             env,
             port,
             depends_on,
+            listed,
             health_path,
             health_timeout_s,
             dependency_ready_timeout_s,
@@ -234,6 +235,11 @@ pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
             metrics_public,
             helper_socket,
             helper_token_env,
+            ffmpeg_bin,
+            ffmpeg_timeout_s,
+            ffmpeg_max_output_bytes,
+            assets_dir,
+            public_base_url,
             state_dir,
             secret_key_env,
             request_timeout_s,
@@ -277,4 +283,42 @@ pub fn restart_required(boot: &Config, new: &Config) -> Vec<String> {
         v.push("hardware.backend".into());
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CFG: &str = r#"
+[server]
+listen="x"
+admin_listen="y"
+[hardware]
+backend="mock"
+[models.m]
+tier="gpu_exclusive"
+driver="process"
+command="x"
+port=1
+upstream_model="m"
+"#;
+
+    #[test]
+    fn listed_and_ffmpeg_assets_fields_are_diffed_and_listed_is_not_launch() {
+        let old = Config::parse(CFG).unwrap();
+        let mut new = old.clone();
+        new.models.get_mut("m").unwrap().listed = !old.models["m"].listed;
+        let f = model_fields_changed(&old.models["m"], &new.models["m"]);
+        assert_eq!(f, vec!["listed".to_string()]);
+        assert!(!launch_changed(&old.models["m"], &new.models["m"]), "listed must not mark a running backend stale");
+        new.server.ffmpeg_bin = "other-ffmpeg".into();
+        new.server.ffmpeg_timeout_s += 1;
+        new.server.ffmpeg_max_output_bytes += 1;
+        new.server.assets_dir = Some("/a".into());
+        new.server.public_base_url = Some("http://x".into());
+        let d = diff(&old, &new);
+        for k in ["ffmpeg_bin", "ffmpeg_timeout_s", "ffmpeg_max_output_bytes", "assets_dir", "public_base_url"] {
+            assert!(d.server_changed.iter().any(|x| x == k), "{k} missing from {:?}", d.server_changed);
+        }
+    }
 }

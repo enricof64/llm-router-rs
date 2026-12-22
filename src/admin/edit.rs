@@ -460,10 +460,16 @@ fn key_index(it: &mut Item, name: &str) -> Option<usize> {
     (0..key_len(it)).find(|&i| key_at(it, i).and_then(|t| t.get("name").and_then(|n| n.as_str()).map(|n| n == name)).unwrap_or(false))
 }
 
-fn check_allowed(text: &str, allowed: &[String]) -> Result<(), ReloadError> {
+/// Names an allowed list may use besides config aliases/models: API model names and their access groups (what `/v1` requests
+/// are authorized against, see `gateway::authorize_groups`).
+fn api_names(a: &Admin) -> Vec<String> {
+    a.st.api.list().iter().flat_map(|d| std::iter::once(d.model_name.clone()).chain(d.access_groups.iter().cloned())).collect()
+}
+
+fn check_allowed(text: &str, allowed: &[String], api: &[String]) -> Result<(), ReloadError> {
     let cfg = Config::parse(text).map_err(|e| bad(format!("parse error: {e}")))?;
     for al in allowed {
-        if al != "*" && !cfg.aliases.contains_key(al) && !cfg.models.contains_key(al) {
+        if al != "*" && !cfg.aliases.contains_key(al) && !cfg.models.contains_key(al) && !api.contains(al) {
             return Err(bad(format!("allowed_aliases: unknown alias or model {al}")));
         }
     }
@@ -509,7 +515,7 @@ pub(super) async fn create_key(State(a): State<Admin>, h: HeaderMap, Query(q): Q
         Err(e) => return jerr(StatusCode::INTERNAL_SERVER_ERROR, format!("no randomness source: {e}")),
     };
     let hash = hex::encode(Sha256::digest(plain.as_bytes()));
-    let (name, allowed) = (b.name.clone(), b.allowed_aliases.clone());
+    let (name, allowed, api) = (b.name.clone(), b.allowed_aliases.clone(), api_names(&a));
     let subject = format!("key {name} (allowed_aliases: {})", allowed.join(","));
     let extra = (!dry).then(|| ("key", json!(plain)));
     run(&a, &h, dry, "key.create", &subject, extra, move |doc| {
@@ -538,7 +544,7 @@ pub(super) async fn create_key(State(a): State<Admin>, h: HeaderMap, Query(q): Q
             }
             _ => return Err(bad("server.api_keys is not an array of tables")),
         }
-        check_allowed(&doc.to_string(), &allowed)
+        check_allowed(&doc.to_string(), &allowed, &api)
     })
     .await
 }
@@ -550,7 +556,7 @@ pub(super) async fn update_key(
     Query(q): Q,
     Json(b): Json<KeyUpdate>,
 ) -> Response {
-    let allowed = b.allowed_aliases;
+    let (allowed, api) = (b.allowed_aliases, api_names(&a));
     let subject = format!("key {name} (allowed_aliases: {})", allowed.join(","));
     let (dry, n2) = (is_dry(&q), name.clone());
     let r = run(&a, &h, dry, "key.update", &subject, None, move |doc| {
@@ -558,7 +564,7 @@ pub(super) async fn update_key(
         let i = key_index(item, &name).ok_or_else(|| ReloadError::NotFound(format!("unknown key {name}")))?;
         let t = key_at(item, i).ok_or_else(|| bad("malformed key entry"))?;
         set_json(t, "allowed_aliases", &json!(allowed))?;
-        check_allowed(&doc.to_string(), &allowed)
+        check_allowed(&doc.to_string(), &allowed, &api)
     })
     .await;
     if !dry && r.status().is_success() && a.st.api.drop_overlay_of(&a.st.cfg.current(), &n2) {

@@ -1214,6 +1214,7 @@ impl Scheduler {
             "mem_available_mib": self.hw.mem_available_mib().ok(),
             "mem_budget_mib": self.hw.mem_budget_mib().ok(),
             "vram_reserve_mib": self.reserve.load(Ordering::Relaxed),
+            "safety_margin_mib": self.cfg.current().hardware.safety_margin_mib,
             "last_swap_ms": self.last_swap_ms.load(Ordering::Relaxed),
             "swap_count": self.swap_count.load(Ordering::Relaxed),
             "test_mode": self.test_mode_info(),
