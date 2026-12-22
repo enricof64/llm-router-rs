@@ -6,6 +6,7 @@ and an API proxy (LiteLLM style) on a small multi-GPU box:
 - **VRAM/RAM-aware scheduling** — one heavy model hot at a time, residents (speech, embeddings) protected, real free-VRAM checks, ordered restore.
 - **Dynamic aliases** — `active` / `ride` / `affinity` / `pinned` / `spillover`, per-alias default parameters, fallbacks before the first response byte.
 - **Streaming first** — SSE, chunked audio and WebSocket pass-through without buffering; in-flight work is never killed by a swap.
+- **Anthropic adapter (library)** — pure OpenAI <-> Anthropic Messages translation in `src/providers/anthropic.rs` (not wired into the gateway yet; ARCHITECTURE §22).
 - **Crash supervision**, priority lanes (interactive vs background), and process-group cleanup (no orphan GPU processes).
 
 Status: **Phase 2** (core scheduler, resolver, gateway, drivers) is implemented and tested against mock engines, plus a **management UI v1**
