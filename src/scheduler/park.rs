@@ -218,11 +218,14 @@ impl Scheduler {
         }
     }
 
-    /// I6 on the start side: a model whose `host_ram_mib` exceeds `ram_evict_threshold_mib` first stops retained
-    /// (parked) backends, oldest first, until the RAM budget fits. Whatever still does not fit is reported by `check_resources`.
+    /// I6 on the start side: a model that does not fit the host RAM budget first stops retained (parked) backends,
+    /// oldest first, until it does. Whatever still does not fit is reported by `check_resources`. Whether it fits is the
+    /// only criterion: the budget is live (`MemAvailable`), so a parked model's retained RSS is already out of it, and
+    /// `hardware.ram_evict_threshold_mib` (a target-size gate that left a 14 GiB start unable to reclaim a 33 GiB sleeper)
+    /// no longer decides anything. A parked target is being woken, not started: it needs no extra host RAM (see `check_resources`).
     pub(super) async fn make_ram_room(&self, target: &Arc<Backend>) {
         let need = target.cfg().host_ram_mib;
-        if need == 0 || need <= self.cfg.current().hardware.ram_evict_threshold_mib || target.state().is_parked() {
+        if need == 0 || target.state().is_parked() {
             return;
         }
         let fits = || {

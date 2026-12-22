@@ -205,6 +205,7 @@ pub struct Hardware {
     #[serde(default)]
     pub ram_safety_margin_mib: u64,
     #[serde(default)]
+    /// Deprecated no-op (kept so existing configs parse): reclaiming parked models now depends only on whether the target fits.
     pub ram_evict_threshold_mib: u64,
     #[serde(default)]
     pub gpus: Vec<GpuCfg>,
