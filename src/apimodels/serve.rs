@@ -21,6 +21,36 @@ use std::time::Duration;
 
 /// Bound on waiting for the provider's response headers / a whole non-streamed body.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Largest non-streamed success body, largest error body and longest SSE line accepted from a provider. Bigger ones are
+/// refused (502 `upstream_response_too_large`) so a misbehaving endpoint cannot exhaust the router's memory.
+const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+
+enum ReadErr {
+    TooLarge,
+    Failed,
+}
+
+/// Read a response body incrementally, giving up as soon as it exceeds `cap` (the rest is never buffered).
+async fn read_capped(mut up: reqwest::Response, cap: usize) -> Result<Bytes, ReadErr> {
+    if up.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(ReadErr::TooLarge);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match up.chunk().await {
+            Ok(Some(c)) => {
+                if buf.len() + c.len() > cap {
+                    return Err(ReadErr::TooLarge);
+                }
+                buf.extend_from_slice(&c);
+            }
+            Ok(None) => return Ok(Bytes::from(buf)),
+            Err(_) => return Err(ReadErr::Failed),
+        }
+    }
+}
 
 fn wants_stream(path: &str, v: &Value) -> bool {
     crate::gateway::stream::wants_stream(path, v)
@@ -119,6 +149,8 @@ struct StreamState {
     tr: Trace,
     out: VecDeque<Bytes>,
     done: bool,
+    /// Bytes received since the last newline (bounds the SSE line buffer, also inside the Anthropic translator).
+    line_run: usize,
     /// Anthropic Messages SSE -> OpenAI chunks (its frames then go through `proc` like any OpenAI-compatible stream).
     xlate: Option<StreamTranslator>,
 }
@@ -250,7 +282,16 @@ pub async fn handle(
     let meter = Meter { dep: dep.clone(), api: st.api.clone(), usage: None };
     if !status.is_success() {
         dep.note_error(&format!("HTTP {}", status.as_u16()));
-        let bytes = tokio::time::timeout(RESPONSE_TIMEOUT, up.bytes()).await.ok().and_then(Result::ok).unwrap_or_default();
+        let bytes = match tokio::time::timeout(RESPONSE_TIMEOUT, read_capped(up, MAX_ERROR_BYTES)).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(ReadErr::TooLarge)) => {
+                return fail(
+                    tr,
+                    lerr(StatusCode::BAD_GATEWAY, "upstream_response_too_large", format!("{model}: the provider error body is too large")),
+                );
+            }
+            _ => Bytes::new(),
+        };
         tr.complete();
         if anth {
             let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -272,6 +313,7 @@ pub async fn handle(
             tr,
             out: VecDeque::new(),
             done: false,
+            line_run: 0,
             xlate: anth.then(|| StreamTranslator::new(model, true)),
         };
         let s = futures_util::stream::unfold(st_, |mut s| async move {
@@ -299,9 +341,22 @@ pub async fn handle(
                         }
                         rest.extend(s.proc.finish());
                         s.out.extend(rest);
+                        // usage that only appears while flushing at EOF (translator `finish()`, a last frame without newline)
+                        s.meter.usage = s.proc.usage.clone().or(s.meter.usage.take());
                         s.done = true;
                     }
                     Ok(Some(Ok(b))) => {
+                        s.line_run = match b.iter().rposition(|c| *c == b'\n') {
+                            Some(i) => b.len() - i - 1,
+                            None => s.line_run + b.len(),
+                        };
+                        if s.line_run > MAX_SSE_LINE_BYTES {
+                            // dropping the state drops the upstream connection; whatever usage was seen is still charged
+                            s.out.push_back(error_event("upstream_response_too_large", "the provider sent an oversized stream line"));
+                            s.done = true;
+                            s.meter.usage = s.proc.usage.clone().or(s.meter.usage.take());
+                            continue;
+                        }
                         let o = match s.xlate.as_mut() {
                             Some(x) => x.push(&b).iter().flat_map(|f| s.proc.feed(f)).collect(),
                             None => s.proc.feed(&b),
@@ -324,17 +379,24 @@ pub async fn handle(
             .unwrap();
     }
     let mut meter = meter;
-    let bytes = match tokio::time::timeout(RESPONSE_TIMEOUT, up.bytes()).await {
+    let bytes = match tokio::time::timeout(RESPONSE_TIMEOUT, read_capped(up, MAX_BODY_BYTES)).await {
         Ok(Ok(b)) => b,
+        Ok(Err(ReadErr::TooLarge)) => {
+            dep.note_error("response body too large");
+            return fail(
+                tr,
+                lerr(StatusCode::BAD_GATEWAY, "upstream_response_too_large", format!("{model}: the provider response is too large")),
+            );
+        }
         _ => {
             dep.note_error("response body failed");
             return fail(tr, lerr(StatusCode::BAD_GATEWAY, "upstream_error", format!("{model}: the provider response could not be read")));
         }
     };
-    let is_json = ct.as_ref().and_then(|c| c.to_str().ok()).is_some_and(|c| c.starts_with("application/json"));
+    // Accounting and rewriting depend on the body parsing as JSON, not on the Content-Type the provider declared.
     let parsed = serde_json::from_slice::<Value>(&bytes).map(|j| if anth { anthropic::from_response(&j, model) } else { j });
-    let out = match (is_json, parsed) {
-        (true, Ok(mut j)) => {
+    let out = match parsed {
+        Ok(mut j) => {
             meter.usage = usage_of(&j).cloned();
             if j.get("model").is_some_and(Value::is_string) {
                 j["model"] = json!(model);

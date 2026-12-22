@@ -54,12 +54,13 @@ pub(super) struct Maint {
 /// `drained`. Interactive traffic may keep arriving, so a busy router can time out. It never stops a model.
 /// `on = false` clears the flag.
 pub(super) async fn maintenance_set(State(a): State<Admin>, h: HeaderMap, Json(b): Json<Maint>) -> Response {
-    let ev = a.st.metrics.events();
-    ev.set_maintenance(b.on);
-    audit::record(&a, &audit::actor(&h), "maintenance", if b.on { "on" } else { "off" }, "applied");
+    // Validate before touching any state or the audit log: a rejected request must change nothing.
     if b.drain && !b.on {
         return jerr(StatusCode::BAD_REQUEST, "drain only makes sense together with on = true");
     }
+    let ev = a.st.metrics.events();
+    ev.set_maintenance(b.on);
+    audit::record(&a, &audit::actor(&h), "maintenance", if b.on { "on" } else { "off" }, "applied");
     let t0 = Instant::now();
     let mut drained = None;
     if b.on && b.drain {
