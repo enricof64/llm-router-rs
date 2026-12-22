@@ -34,6 +34,13 @@ pub fn reset_peak() {
     PEAK.store(0, Ordering::SeqCst);
 }
 
+/// An early error must not be recorded as a client cancellation (499): stamp the status on the trace first.
+pub(super) fn rec(mut tr: crate::metrics::Trace, r: Response) -> Response {
+    tr.set_status(r.status().as_u16());
+    tr.complete();
+    r
+}
+
 type BodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
 
 pub(crate) async fn transcriptions(State(st): State<AppState>, headers: HeaderMap, req: Request) -> Response {
@@ -130,10 +137,11 @@ fn part_name(hdrs: &str) -> (Option<String>, bool) {
             continue;
         }
         for seg in line.split(';').skip(1) {
-            let seg = seg.trim();
-            if let Some(v) = seg.strip_prefix("name=") {
-                name = Some(v.trim_matches('"').to_string());
-            } else if seg.starts_with("filename=") || seg.starts_with("filename*=") {
+            let Some((k, v)) = seg.split_once('=') else { continue };
+            let k = k.trim().to_ascii_lowercase();
+            if k == "name" {
+                name = Some(v.trim().trim_matches('"').to_string());
+            } else if k == "filename" || k == "filename*" {
                 file = true;
             }
         }
@@ -344,7 +352,7 @@ async fn stream_upload(
     let tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
     let resolved = match crate::resolver::Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
         Ok(r) => r,
-        Err(e) => return resolve_err(e),
+        Err(e) => return rec(tr, resolve_err(e)),
     };
     // Field edits need the whole plain-field preamble (up to the first file part), not only `model`.
     let edits = !resolved.overrides.is_empty() || !resolved.appends.is_empty();
@@ -356,15 +364,18 @@ async fn stream_upload(
                     walked = Some((p, at));
                     break;
                 }
-                Walk::Bad(m) => return err(StatusCode::BAD_REQUEST, "bad_multipart", m),
+                Walk::Bad(m) => return rec(tr, err(StatusCode::BAD_REQUEST, "bad_multipart", m)),
                 Walk::NeedMore => {}
             }
             if head.len() > MAX_HEAD {
-                return err(StatusCode::BAD_REQUEST, "model_not_first", "form fields must precede the file when the upload is streamed");
+                return rec(
+                    tr,
+                    err(StatusCode::BAD_REQUEST, "model_not_first", "form fields must precede the file when the upload is streamed"),
+                );
             }
             match incoming.next().await {
                 Some(Ok(b)) => head.extend_from_slice(&b),
-                _ => return err(StatusCode::BAD_REQUEST, "bad_multipart", "body ended before the file part"),
+                _ => return rec(tr, err(StatusCode::BAD_REQUEST, "bad_multipart", "body ended before the file part")),
             }
         }
     }
@@ -382,7 +393,7 @@ async fn stream_upload(
             Err(Prep::Retry) => {}
         }
     }
-    let Some(att) = chosen else { return last };
+    let Some(att) = chosen else { return rec(tr, last) };
     let new_head = match &walked {
         Some((parts, at)) => rebuild_head(&head, parts, *at, &boundary, &att.upstream_model, &resolved),
         None => {
@@ -393,9 +404,22 @@ async fn stream_upload(
             h
         }
     };
-    let new_len = content_length.map(|n| n - head.len() as u64 + new_head.len() as u64);
+    // A Content-Length smaller than what was already read is a lying client: refuse instead of wrapping.
+    let new_len = match content_length.map(|n| n.checked_sub(head.len() as u64).map(|r| r + new_head.len() as u64)) {
+        Some(None) => return rec(tr, err(StatusCode::BAD_REQUEST, "bad_multipart", "Content-Length smaller than the body received")),
+        Some(Some(n)) => Some(n),
+        None => None,
+    };
+    // The rewritten preamble may be longer than the original: the cap applies to what the client sent, so give the delta back.
+    let grow = (new_head.len() as u64).saturating_sub(head.len() as u64);
     drop(head);
-    let mut counted = Counted { inner: incoming, held: 0, sent: 0, cap: cfg.server.max_upload_bytes, first: Some(Bytes::from(new_head)) };
+    let mut counted = Counted {
+        inner: incoming,
+        held: 0,
+        sent: 0,
+        cap: cfg.server.max_upload_bytes.saturating_add(grow),
+        first: Some(Bytes::from(new_head)),
+    };
     // The head is accounted as soon as it exists, not when first polled.
     if let Some(h) = &counted.first {
         let n = h.len();
@@ -427,13 +451,18 @@ async fn stream_upload(
                 tr.set_alias(&resolved.alias);
                 audio::finish_up(audio::won(&st, &resolved, &backend, &m, up, att), &resolved.alias, act, tr)
             }
-            None => err(StatusCode::BAD_GATEWAY, "upstream_error", "backend vanished"),
+            None => rec(tr, err(StatusCode::BAD_GATEWAY, "upstream_error", "backend vanished")),
         },
-        Err(first_byte::FirstByteError::Timeout(d)) => {
-            err(StatusCode::GATEWAY_TIMEOUT, "first_byte_timeout", format!("{} sent nothing within {} ms", att.backend, d.as_millis()))
+        Err(first_byte::FirstByteError::Timeout(d)) => rec(
+            tr,
+            err(StatusCode::GATEWAY_TIMEOUT, "first_byte_timeout", format!("{} sent nothing within {} ms", att.backend, d.as_millis())),
+        ),
+        Err(first_byte::FirstByteError::HeaderTimeout(_)) => {
+            rec(tr, err(StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", "no response headers"))
         }
-        Err(first_byte::FirstByteError::HeaderTimeout(_)) => err(StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", "no response headers"),
-        Err(first_byte::FirstByteError::Net(e)) => err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}: {e}", att.backend)),
+        Err(first_byte::FirstByteError::Net(e)) => {
+            rec(tr, err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}: {e}", att.backend)))
+        }
     }
 }
 
@@ -482,6 +511,14 @@ mod tests {
         }
         assert!(matches!(locate_model(b"--XX\r\n\r\nabc", "XX"), Locate::Bad(_)));
         assert!(matches!(walk_parts(b"--XX\r\n\r\nabc", "XX"), Walk::Bad(_)));
+    }
+
+    #[test]
+    fn part_name_is_case_and_space_tolerant() {
+        let (n, f) = part_name("Content-Disposition: form-data; NAME = \"model\"");
+        assert_eq!((n.as_deref(), f), (Some("model"), false));
+        let (n, f) = part_name("content-disposition: form-data; name=\"file\"; FileName = \"a.wav\"");
+        assert_eq!((n.as_deref(), f), (Some("file"), true));
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! Idle policy: a session with no text/binary frame in either direction for `server.ws_idle_timeout_s` is closed (1001);
 //! pings go to both peers every half of that, so intermediaries keep the connection open but pongs do not count as traffic.
 //! Upstream `wss://` needs a TLS connector this build does not include: use `ws://` (plain, local) engines.
+use super::upload::rec;
 use super::{AppState, Attempt, Prep, authorize, err, prepare, priority, req_id, resolve_err};
 use crate::resolver::RouteCtx;
 use crate::scheduler::{ActivityGuard, InFlightGuard};
@@ -65,10 +66,12 @@ async fn ws_route(
         return r;
     }
     let prio = priority(&headers);
+    let mut tr = st.metrics.begin(req_id(&headers).to_string(), &super::alias_label(&cfg, &model), prio.label());
     let resolved = match crate::resolver::Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
         Ok(r) => r,
-        Err(e) => return resolve_err(e),
+        Err(e) => return rec(tr, resolve_err(e)),
     };
+    tr.set_alias(&resolved.alias);
     let act = st.sched.begin_request(prio);
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
@@ -81,11 +84,13 @@ async fn ws_route(
             }
             Err(Prep::Retry) => continue,
         };
-        match connect_upstream(&att, path).await {
+        match connect_upstream(&att, path, &upstream_query(&q, &att.upstream_model)).await {
             Ok(up) => {
                 let Attempt { backend, swap_ms, guard, .. } = att;
                 let idle = Duration::from_secs(cfg.server.ws_idle_timeout_s.max(1));
-                let mut resp = ws.on_upgrade(move |sock| relay(sock, up, guard, act, idle));
+                tr.set_backend(&backend, 0, swap_ms, cand != resolved.backend);
+                tr.set_status(101);
+                let mut resp = ws.on_upgrade(move |sock| relay(sock, up, guard, act, idle, tr));
                 let h = resp.headers_mut();
                 if let Ok(v) = HeaderValue::from_str(&backend) {
                     h.insert("x-resolved-model", v);
@@ -102,8 +107,33 @@ async fn ws_route(
     last
 }
 
-async fn connect_upstream(att: &Attempt, path: &str) -> Result<Upstream, String> {
-    let mut req = ws_url(&att.ep.base_url, path).into_client_request().map_err(|e| e.to_string())?;
+/// Query for the upstream socket: every client parameter except `model` is kept, `model` is the upstream model name.
+fn upstream_query(q: &HashMap<String, String>, upstream_model: &str) -> String {
+    fn enc(v: &str) -> String {
+        let mut o = String::with_capacity(v.len());
+        for b in v.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                o.push(b as char);
+            } else {
+                o.push_str(&format!("%{b:02X}"));
+            }
+        }
+        o
+    }
+    let mut keys: Vec<&String> = q.keys().filter(|k| k.as_str() != "model").collect();
+    keys.sort();
+    let mut out = format!("model={}", enc(upstream_model));
+    for k in keys {
+        out.push('&');
+        out.push_str(&enc(k));
+        out.push('=');
+        out.push_str(&enc(&q[k]));
+    }
+    out
+}
+
+async fn connect_upstream(att: &Attempt, path: &str, query: &str) -> Result<Upstream, String> {
+    let mut req = format!("{}?{query}", ws_url(&att.ep.base_url, path)).into_client_request().map_err(|e| e.to_string())?;
     if let Some((k, v)) = &att.ep.auth_header {
         if let (Ok(k), Ok(v)) = (header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
             req.headers_mut().insert(k, v);
@@ -151,10 +181,20 @@ fn close_msg(code: u16, reason: &str) -> (Message, UMsg) {
     )
 }
 
+/// A peer that stops reading must not freeze the relay loop (idle timer, grace timer, guards): every send is bounded.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn tsend<S, M>(sink: &mut S, m: M) -> bool
+where
+    S: futures_util::Sink<M> + Unpin,
+{
+    matches!(tokio::time::timeout(SEND_TIMEOUT, sink.send(m)).await, Ok(Ok(())))
+}
+
 /// How long to keep relaying after one side sent Close, so the closing handshake can complete.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
-async fn relay(client: WebSocket, up: Upstream, _guard: InFlightGuard, _act: ActivityGuard, idle: Duration) {
+async fn relay(client: WebSocket, up: Upstream, _guard: InFlightGuard, _act: ActivityGuard, idle: Duration, mut tr: crate::metrics::Trace) {
     let (mut ctx, mut crx) = client.split();
     let (mut utx, mut urx) = up.split();
     let mut last_data = Instant::now();
@@ -175,12 +215,15 @@ async fn relay(client: WebSocket, up: Upstream, _guard: InFlightGuard, _act: Act
                 if closing.is_none() {
                     if last_data.elapsed() >= idle {
                         let (c, u) = close_msg(1001, "idle timeout");
-                        let _ = ctx.send(c).await;
-                        let _ = utx.send(u).await;
+                        let _ = tsend(&mut ctx, c).await;
+                        let _ = tsend(&mut utx, u).await;
                         closing = Some(Instant::now() + CLOSE_GRACE);
                     } else {
-                        let _ = ctx.send(Message::Ping(Default::default())).await;
-                        let _ = utx.send(UMsg::Ping(Default::default())).await;
+                        let a = tsend(&mut ctx, Message::Ping(Default::default())).await;
+                        let b = tsend(&mut utx, UMsg::Ping(Default::default())).await;
+                        if !(a && b) {
+                            break;
+                        }
                     }
                 }
             }
@@ -190,7 +233,7 @@ async fn relay(client: WebSocket, up: Upstream, _guard: InFlightGuard, _act: Act
                     if matches!(m, Message::Text(_) | Message::Binary(_)) {
                         last_data = Instant::now();
                     }
-                    if utx.send(to_up(m)).await.is_err() {
+                    if !tsend(&mut utx, to_up(m)).await {
                         break;
                     }
                     if is_close {
@@ -202,7 +245,7 @@ async fn relay(client: WebSocket, up: Upstream, _guard: InFlightGuard, _act: Act
                 Some(Err(_)) | None => {
                     if closing.is_none() {
                         let (_, u) = close_msg(1001, "client went away");
-                        let _ = utx.send(u).await;
+                        let _ = tsend(&mut utx, u).await;
                     }
                     break;
                 }
@@ -214,7 +257,7 @@ async fn relay(client: WebSocket, up: Upstream, _guard: InFlightGuard, _act: Act
                         last_data = Instant::now();
                     }
                     if let Some(c) = to_client(m) {
-                        if ctx.send(c).await.is_err() {
+                        if !tsend(&mut ctx, c).await {
                             break;
                         }
                     }
@@ -227,7 +270,7 @@ async fn relay(client: WebSocket, up: Upstream, _guard: InFlightGuard, _act: Act
                 Some(Err(_)) | None => {
                     if closing.is_none() {
                         let (c, _) = close_msg(1011, "upstream connection lost");
-                        let _ = ctx.send(c).await;
+                        let _ = tsend(&mut ctx, c).await;
                     }
                     break;
                 }
@@ -238,6 +281,21 @@ async fn relay(client: WebSocket, up: Upstream, _guard: InFlightGuard, _act: Act
             break;
         }
     }
-    let _ = ctx.close().await;
-    let _ = utx.close().await;
+    let _ = tokio::time::timeout(SEND_TIMEOUT, ctx.close()).await;
+    let _ = tokio::time::timeout(SEND_TIMEOUT, utx.close()).await;
+    tr.complete();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_query_rewrites_model_and_keeps_the_rest() {
+        let mut q = HashMap::new();
+        q.insert("model".to_string(), "alias".to_string());
+        q.insert("language".to_string(), "it".to_string());
+        q.insert("voice".to_string(), "a b&c".to_string());
+        assert_eq!(upstream_query(&q, "real/model"), "model=real%2Fmodel&language=it&voice=a%20b%26c");
+    }
 }
