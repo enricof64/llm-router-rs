@@ -16,7 +16,16 @@ impl Config {
                 ));
             }
         }
+        if !(1..=crate::logring::MAX_LINES).contains(&self.server.log_ring_lines) {
+            e.push(format!("server.log_ring_lines must be 1..={}", crate::logring::MAX_LINES));
+        }
         for (n, m) in &self.models {
+            if m.tier != Tier::Remote && (m.daily_request_cap.is_some() || m.block_background) {
+                e.push(format!("model {n}: daily_request_cap and block_background are cloud spend guards and need tier = \"remote\""));
+            }
+            if m.daily_request_cap == Some(0) {
+                e.push(format!("model {n}: daily_request_cap must be >= 1 (omit it for no cap)"));
+            }
             match m.tier {
                 Tier::Remote => {
                     if m.base_url.is_none() {

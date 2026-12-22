@@ -240,6 +240,7 @@ button.chip{font-family:var(--f-mono);cursor:pointer;color:var(--fg)}
 #dr-body{overflow:auto;padding:var(--sp-4);flex:1}
 #dr-body h4{font:600 var(--fs-xs)/1.2 var(--f-body);letter-spacing:.14em;text-transform:uppercase;color:var(--mute);margin:var(--sp-5) 0 var(--sp-2)}
 #dr-body h4:first-child{margin-top:0}
+.logbox{margin:var(--sp-2) 0 0;padding:var(--sp-2) var(--sp-3);max-height:300px;overflow:auto;border:1px solid var(--line);border-radius:var(--r-2);font:var(--fs-xs)/1.45 var(--f-mono);white-space:pre-wrap;word-break:break-all}
 
 /* ===== dialogs, toasts ===================================================================================== */
 dialog{border:1px solid var(--line2);border-radius:var(--r-3);background:var(--bg2);color:var(--fg);padding:var(--sp-4);max-width:min(740px,94vw);width:94vw;box-shadow:var(--shadow)}
@@ -352,7 +353,7 @@ var state = {
   tf: {alias: "", cls: "", fb: false, auto: true, compact: false},
   cfg: {text: "", orig: "", loaded: false, report: null, applied: null, err: null, history: [], busy: false, draft: null},
   busy: {}, drawer: null, routeNow: {}, test: null, testErr: null, testAlias: "",
-  am: {q: "", strat: ""}, mm: {q: ""}, collapsed: {remote: true}
+  am: {q: "", strat: ""}, mm: {q: ""}, collapsed: {remote: true}, logs: {}
 };
 var PARKED = ["Unloaded", "Checkpointed", "Sleeping"];
 var TRANSIENT = ["Starting", "Draining", "Stopping"];
@@ -873,7 +874,7 @@ function renderDrawer() {
   if (!d || !state.status) return;
   var s = state.status, models = s.models || {}, bm = backendMap();
   var sig;
-  if (d.kind === "model") sig = js([bm[d.name], models[d.name], !!state.busy[d.name]]);
+  if (d.kind === "model") sig = js([bm[d.name], models[d.name], !!state.busy[d.name], state.logs[d.name]]);
   else sig = js([(state.aliases || []).filter(function (a) { return a.name === d.name; }), state.routeNow[d.name]]);
   if (sig === drawerSig) return;
   drawerSig = sig;
@@ -919,12 +920,50 @@ function drawerModel(body, bd, name, b, info) {
     isEmpty(info.depends_on) ? null : ["depends on", (info.depends_on || []).map(function (n) { return h("button", {class: "chip link", onclick: function () { openDrawer("model", n); }}, n); })],
     isEmpty(info.profiles) ? null : ["profiles", chips(info.profiles)],
     info.cpu_fallback ? ["cpu fallback", info.cpu_fallback] : null,
+    info.cloud_guard ? ["spend guard", guardText(info.cloud_guard)] : null,
     info.evict_all ? ["evict_all", "yes: stops every resident while running"] : null]));
+  if (!remote) body.appendChild(logPanel(name, b));
   var using = (state.aliases || []).filter(function (a) { return (a.targets || []).indexOf(name) >= 0 || (a.fallbacks || []).indexOf(name) >= 0 || a.preferred === name; });
   if (using.length) {
     body.appendChild(h("h4", null, "Used by aliases"));
     body.appendChild(h("div", null, using.map(function (a) { return h("button", {class: "chip link", onclick: function () { openDrawer("alias", a.name); }}, a.name); })));
   }
+}
+function guardText(g) {
+  var t = [];
+  if (g.daily_request_cap != null) t.push(g.requests_24h + "/" + g.daily_request_cap + " requests in 24 h (in memory)");
+  if (g.block_background) t.push("background requests blocked");
+  if (g.refused_cap_total || g.refused_background_total) t.push("refused: " + g.refused_cap_total + " cap, " + g.refused_background_total + " background");
+  return t.join("; ");
+}
+/* Engine log panel: state lives in state.logs[name] so the periodic drawer re-render keeps it. Lines are plain text nodes. */
+async function loadLogs(name) {
+  var cur = state.logs[name] || {};
+  state.logs[name] = {open: true, pending: true, lines: cur.lines, stream: cur.stream || "all"};
+  drawerSig = ""; renderDrawer();
+  try {
+    var r = await api("/admin/api/models/" + encodeURIComponent(name) + "/logs?n=200&stream=" + encodeURIComponent(state.logs[name].stream));
+    state.logs[name] = {open: true, lines: r.lines || [], stream: r.stream, at: Date.now()};
+  } catch (e) { state.logs[name] = {open: true, err: e.message, stream: state.logs[name].stream, at: Date.now()}; }
+  drawerSig = ""; renderDrawer();
+  var bx = document.querySelector("#dr-body .logbox"); if (bx) bx.scrollTop = bx.scrollHeight;
+}
+function logPanel(name, b) {
+  var L = state.logs[name];
+  var wrap = h("div", null, h("h4", null, "Engine log"));
+  if (!L && b.state === "Failed") { setTimeout(function () { loadLogs(name); }, 0); L = {open: true, pending: true}; state.logs[name] = L; }
+  var streamSel = h("select", {"aria-label": "log stream", onchange: function (ev) { state.logs[name] = {open: true, lines: (L || {}).lines, stream: ev.target.value}; loadLogs(name); }},
+    ["all", "stderr", "stdout"].map(function (x) { return h("option", {value: x, selected: x === ((L || {}).stream || "all")}, x); }));
+  wrap.appendChild(h("div", {class: "actions"},
+    h("button", {class: "btn sm", onclick: function () { if (L && L.open) { state.logs[name] = {open: false, lines: L.lines, stream: L.stream}; drawerSig = ""; renderDrawer(); } else loadLogs(name); }}, L && L.open ? "Hide" : "Show"),
+    L && L.open ? h("button", {class: "btn sm", disabled: !!L.pending, onclick: function () { loadLogs(name); }}, "Refresh") : null,
+    L && L.open ? streamSel : null));
+  if (!L || !L.open) { wrap.appendChild(h("p", {class: "mute", style: "margin:4px 0 0"}, "Last lines of the engine's stdout/stderr, kept in memory (secrets scrubbed).")); return wrap; }
+  if (L.err) wrap.appendChild(h("div", {class: "banner"}, L.err));
+  var txt = L.pending && !L.lines ? "loading..." : (L.lines || []).map(function (l) { return fmtTime(l.ts_ms) + " " + l.stream + "  " + l.text; }).join("\n");
+  wrap.appendChild(h("pre", {class: "logbox"}, txt || "no output captured yet (the engine has not run since the router started)"));
+  if (L.at) wrap.appendChild(h("p", {class: "faint", style: "margin:4px 0 0;font-size:12px"}, "loaded " + rel(L.at)));
+  return wrap;
 }
 function routeNowNode(name) {
   var r = state.routeNow[name];

@@ -110,8 +110,10 @@ async fn signal_group(pgid: i32, sig: nix::sys::signal::Signal) {
 
 fn forward(name: String, stream: &'static str, r: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let ring = crate::logring::ring(&name);
         let mut lines = BufReader::new(r).lines();
         while let Ok(Some(l)) = lines.next_line().await {
+            ring.push(stream, &l);
             tracing::info!(target: "engine", model = %name, stream, "{l}");
         }
     })
@@ -134,6 +136,7 @@ impl RuntimeDriver for ProcessDriver {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
+        crate::logring::ring(&self.name).mark_start();
         let mut child = c.spawn().map_err(|e| DriverError::Failed(format!("spawn {cmd}: {e}")))?;
         let mut fwd = Vec::new();
         if let Some(o) = child.stdout.take() {
