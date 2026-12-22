@@ -60,6 +60,7 @@ pub fn router_with_token(st: AppState, token: Option<String>) -> Router {
         .route("/admin/api/events", get(ops::events))
         .route("/admin/api/audit", get(ops::audit_log))
         .route("/admin/api/maintenance", get(ops::maintenance_get).post(ops::maintenance_set))
+        .route("/admin/api/test-mode", get(ops::test_mode_get).post(ops::test_mode_set))
         .route_layer(middleware::from_fn_with_state(a.clone(), auth));
     Router::new().route("/ui", get(ui)).merge(api).with_state(a)
 }

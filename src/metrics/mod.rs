@@ -389,6 +389,9 @@ impl Metrics {
         let _ = writeln!(o, "{pre}queue_depth{{lane=\"interactive\"}} {}", i.queue_interactive.load(Ordering::Relaxed).max(0));
         let _ = writeln!(o, "{pre}queue_depth{{lane=\"background\"}} {}", i.queue_background.load(Ordering::Relaxed).max(0));
 
+        header(&mut o, &format!("{pre}test_mode"), "1 while test mode (hold the pool) is on.", "gauge");
+        let _ = writeln!(o, "{pre}test_mode {}", u8::from(sched.test_mode_on()));
+
         let mut bs = sched.all_backends();
         bs.sort_by(|a, b| a.name.cmp(&b.name));
         header(&mut o, &format!("{pre}in_flight"), "Requests in flight per backend.", "gauge");

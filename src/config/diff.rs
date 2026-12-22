@@ -200,7 +200,9 @@ pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
             idle_window_s,
             default_park,
             home_model,
-            restore_order
+            restore_order,
+            test_mode_default_ttl_s,
+            test_mode_restart_crashed
         ]
     );
     d.server_changed = changed_fields!(

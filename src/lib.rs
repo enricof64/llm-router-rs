@@ -2,6 +2,7 @@
 pub mod admin;
 pub mod compat;
 pub mod config;
+pub mod ctl;
 pub mod drivers;
 pub mod events;
 pub mod gateway;

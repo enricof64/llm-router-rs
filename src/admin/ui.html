@@ -348,7 +348,7 @@ var HREF = {overview: "#/overview", aliases: "#/aliases", models: "#/models", te
 var TITLES = {overview: "Overview", aliases: "Aliases", models: "Models", test: "Test route", traffic: "Traffic", events: "Events", config: "Config", keys: "Keys", maintenance: "Maintenance and audit"};
 var state = {
   route: "overview", arg: "", status: null, aliases: null, error: null, stamp: 0, loading: false,
-  keys: null, events: null, audit: null, maint: null, traffic: [],
+  tm: {ttl: "2h", reason: ""}, keys: null, events: null, audit: null, maint: null, traffic: [],
   tf: {alias: "", cls: "", fb: false, auto: true, compact: false},
   cfg: {text: "", orig: "", loaded: false, report: null, applied: null, err: null, history: [], busy: false, draft: null},
   busy: {}, drawer: null, routeNow: {}, test: null, testErr: null, testAlias: "",
@@ -564,6 +564,8 @@ function renderBar() {
   } else box.appendChild(statusChip("hot", h("span", {class: "mute"}, "none"), ""));
   var tr = (s.backends || []).filter(function (x) { return TRANSIENT.indexOf(x.state) >= 0; });
   if (tr.length) box.appendChild(statusChip("swap", [h("span", {class: "led on pulse b-Draining"}), " ", tr.map(function (x) { return x.name + " " + x.state.toLowerCase(); }).join(", ")], "swap", "#/events", "a start/stop/drain is in progress"));
+  var tmo = s.test_mode;
+  if (tmo && tmo.on) box.appendChild(statusChip("testmode", "TEST MODE", "warn", "#/maintenance", "test mode: the router starts, swaps and restores nothing on its own until " + fmtDate(tmo.expires_ms)));
   var mt = state.maint;
   if (mt) box.appendChild(statusChip("maint", mt.on ? "ON" : "off", mt.on ? "warn" : "", "#/maintenance", "maintenance mode"));
   var k = state.keys;
@@ -1211,13 +1213,52 @@ async function setMaintenance(on, drain) {
   STAMPS = {};
   await refresh();
 }
+function ttlSeconds(t) {
+  var m = /^\s*(\d+)\s*([smhd]?)\s*$/i.exec(t || "");
+  if (!m) return null;
+  return Number(m[1]) * ({"": 1, s: 1, m: 60, h: 3600, d: 86400}[m[2].toLowerCase()]);
+}
+async function setTestMode(on) {
+  var body = {on: on};
+  if (on) {
+    var secs = ttlSeconds(state.tm.ttl);
+    if (!secs) { notify(false, "test mode: TTL must look like 30m, 2h or 1d"); return; }
+    body.ttl_s = secs;
+    if (state.tm.reason) body.reason = state.tm.reason;
+  }
+  try {
+    await api("/admin/api/test-mode", {method: "POST", body: body});
+    notify(true, "test mode " + (on ? "ON" : "OFF"));
+  } catch (e) { notify(false, "test mode change failed: " + e.message); }
+  STAMPS = {};
+  await refresh();
+}
 function buildMaintenance(root) {
+  root.appendChild(h("div", {id: "tm-card"}));
   root.appendChild(h("div", {id: "mt-card"}));
   root.appendChild(h("section", {class: "card"}, h("h3", null, "Audit log"),
     h("p", {class: "mute", style: "margin-top:0"}, "Every config apply, rollback, structured edit, key change and maintenance toggle. The actor is the free-text label from Session (sent as x-admin-actor); it is not an authenticated identity. No secrets are ever logged."),
     h("div", {class: "tw tall", id: "mt-audit"})));
 }
+function updateTestMode() {
+  var t = (state.status || {}).test_mode || {};
+  var cur = $("tm-card");
+  if (cur.contains(document.activeElement) && document.activeElement !== cur && document.activeElement.tagName === "INPUT") return; // do not eat what is being typed
+  var box = clear(cur);
+  var ttl = h("input", {type: "text", value: state.tm.ttl, size: "8", "aria-label": "test mode TTL"});
+  ttl.addEventListener("input", function () { state.tm.ttl = ttl.value; });
+  var why = h("input", {type: "text", value: state.tm.reason, size: "30", placeholder: "why (shown in status and audit)", "aria-label": "test mode reason"});
+  why.addEventListener("input", function () { state.tm.reason = why.value; });
+  box.appendChild(h("section", {class: "card"}, h("h3", null, "Test mode (hold the pool)"),
+    h("p", {style: "margin-top:0"}, t.on ? h("span", {class: "badge b-Draining"}, "ON") : h("span", {class: "badge b-Hot"}, "off"), " ",
+      t.on ? h("span", {class: "mute"}, "since " + fmtDate(t.since_ms) + ", expires " + fmtDate(t.expires_ms) + ", by " + (t.actor || "?") + (t.reason ? ": " + t.reason : "")) : null),
+    h("p", {class: "mute"}, "While on, the router starts, swaps, loads and restores nothing on its own: requests for a model that is not already Hot get 503 (test_mode, Retry-After 30), the watchdog neither restores the home model nor parks idle models, and crashed backends are not restarted. Operator start and stop still work. It turns itself off after the TTL (max 24h). Turning it off reloads nothing by itself; the watchdog restores the home model on its next tick."),
+    h("div", {class: "actions"}, h("label", null, "TTL ", ttl), " ", h("label", null, "reason ", why), " ",
+      h("button", {class: "btn primary", onclick: function () { confirmDo("Hold the pool? The router will not start or restore any model until it is turned off or the TTL passes.", function () { setTestMode(true); }); }}, t.on ? "Renew" : "Turn on"),
+      h("button", {class: "btn", disabled: !t.on, onclick: function () { setTestMode(false); }}, "Turn off"))));
+}
 function updateMaintenance() {
+  updateTestMode();
   var mt = state.maint || {};
   var box = clear($("mt-card"));
   box.appendChild(h("section", {class: "card"}, h("h3", null, "Maintenance mode"),

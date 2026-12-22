@@ -54,6 +54,8 @@ housekeeping_ms = 1000                   # period of the built-in watchdog: idle
 default_park = "unload"                  # "unload" | "sleep" | "checkpoint" | "stop"
 home_model = "qwen4-35b"                 # restored when the pool is empty (built-in watchdog)
 restore_order = ["embedder", "reranker", "whisper-cpp", "chatterbox", "qwen4-35b"]
+test_mode_default_ttl_s = 14400          # test mode (hold the pool): TTL when none is given; hard max 86400
+test_mode_restart_crashed = false        # while test mode is on, still restart crashed backends
 
 # --------------------------------------------------------------------------
 # A resident living in ANOTHER container, driven through the host helper (ARCHITECTURE §16.1).

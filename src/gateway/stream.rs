@@ -99,7 +99,8 @@ pub async fn route(
         .sched
         .backend(&resolved.backend)
         .is_some_and(|b| b.state() == BackendState::Hot && (!resolved.ride || b.in_flight() < b.cfg().max_concurrency as usize));
-    if fast {
+    // Test mode never starts a model: skip the keep-alive path (it exists to wait for a start) so a cold model gets the plain 503.
+    if fast || st.sched.test_mode_on() {
         return match dispatch(&st, &cfg, &headers, &v, path, &model, prio, est).await {
             Ok((up, att, alias)) => fast_response(up, att, &alias, act, tx, rx, idle, tr),
             Err(r) => fail_trace(tr, r),

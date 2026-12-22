@@ -38,6 +38,10 @@ impl Scheduler {
             return;
         }
         self.sync_sleeping().await;
+        // Test mode holds the pool: no idle parking, no restore of residents or the home model (ARCHITECTURE §12).
+        if self.test_mode_on() {
+            return;
+        }
         self.park_idle_models().await;
         self.restore_pool().await;
     }

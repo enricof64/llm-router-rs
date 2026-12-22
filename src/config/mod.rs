@@ -155,6 +155,15 @@ pub struct SchedulerCfg {
     /// Residents/models restored in this order, each waiting for Ready before the next.
     #[serde(default)]
     pub restore_order: Vec<String>,
+    /// Test mode (hold the pool): TTL used when the request gives none. Hard maximum is 86400.
+    #[serde(default = "d_test_ttl")]
+    pub test_mode_default_ttl_s: u64,
+    /// While test mode is on, still restart crashed resident/CPU backends (default: they just stay Failed).
+    #[serde(default)]
+    pub test_mode_restart_crashed: bool,
+}
+fn d_test_ttl() -> u64 {
+    14_400
 }
 impl Default for SchedulerCfg {
     fn default() -> Self {
@@ -169,6 +178,8 @@ impl Default for SchedulerCfg {
             default_park: Park::Unload,
             home_model: None,
             restore_order: Vec::new(),
+            test_mode_default_ttl_s: d_test_ttl(),
+            test_mode_restart_crashed: false,
         }
     }
 }

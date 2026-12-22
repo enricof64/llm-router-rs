@@ -8,11 +8,22 @@ struct Cli {
     /// Path to config.toml
     #[arg(short, long, default_value = "config.toml")]
     config: std::path::PathBuf,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(clap::Subcommand)]
+enum Cmd {
+    /// Talk to a running router's admin API (test mode, status).
+    Ctl(vram_router::ctl::CtlArgs),
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Some(Cmd::Ctl(args)) = cli.cmd {
+        std::process::exit(vram_router::ctl::run(args).await);
+    }
     let cfg = Arc::new(Config::load(&cli.config)?);
     let source_text = std::fs::read_to_string(&cli.config)?;
     tracing_subscriber::fmt().with_env_filter(cfg.server.log_level.as_str()).init();

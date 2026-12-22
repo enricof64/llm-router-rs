@@ -71,3 +71,45 @@ pub(super) async fn maintenance_set(State(a): State<Admin>, h: HeaderMap, Json(b
     }
     Json(json!({"on": b.on, "drained": drained, "in_flight": in_flight(&a), "waited_ms": t0.elapsed().as_millis() as u64})).into_response()
 }
+
+/// `GET /admin/api/test-mode`: the same object as `test_mode` in the status.
+pub(super) async fn test_mode_get(State(a): State<Admin>) -> Json<Value> {
+    Json(json!(a.st.sched.test_mode_info()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TestModeReq {
+    on: bool,
+    /// Seconds until it turns itself off; default `scheduler.test_mode_default_ttl_s`, capped at 86400.
+    #[serde(default)]
+    ttl_s: Option<u64>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// `POST /admin/api/test-mode {on, ttl_s?, reason?}`: hold the pool (ARCHITECTURE §12). While on, requests that would need a
+/// start/swap/load/unpark get 503 `test_mode`, housekeeping restores and parks nothing and crashed backends are not
+/// restarted (unless `scheduler.test_mode_restart_crashed`). Operator start/stop keep working. Turning it off reloads nothing
+/// by itself: the watchdog restores the home model on its next tick.
+pub(super) async fn test_mode_set(State(a): State<Admin>, h: HeaderMap, Json(b): Json<TestModeReq>) -> Response {
+    let actor = audit::actor(&h);
+    let sched = &a.st.sched;
+    if b.on {
+        let reason = b.reason.as_deref().unwrap_or("");
+        match sched.test_mode_enable(b.ttl_s, reason, &actor) {
+            Ok(info) => {
+                audit::record(&a, &actor, "test_mode", &format!("on ttl_s={:?} reason={reason}", b.ttl_s), "applied");
+                Json(json!(info)).into_response()
+            }
+            Err(e) => {
+                audit::record(&a, &actor, "test_mode", "on", &format!("rejected: {e}"));
+                jerr(StatusCode::BAD_REQUEST, e)
+            }
+        }
+    } else {
+        let was = sched.test_mode_disable(&actor);
+        audit::record(&a, &actor, "test_mode", "off", if was { "applied" } else { "applied (was already off)" });
+        Json(json!(sched.test_mode_info())).into_response()
+    }
+}
