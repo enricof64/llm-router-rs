@@ -24,6 +24,8 @@ mod audit2_tests;
 mod hard5_tests;
 #[cfg(test)]
 mod harden_tests;
+#[cfg(test)]
+mod rv1_tests;
 
 pub use crate::config::Priority;
 pub use test_mode::{MAX_TTL_S as TEST_MODE_MAX_TTL_S, TestModeInfo};
@@ -290,6 +292,34 @@ impl Backend {
 
 type TxnResult = Result<(), SchedError>;
 
+/// Bookkeeping of one spawned transaction (`ensure_hot`): its entry in `txns` and, for interactive ones, the pending
+/// count. Released by [`run`](Self::run) on the normal path and by `Drop` on any other (a panic unwinding the task).
+/// The result sender dies with the task, so joiners then see "transaction dropped" instead of waiting.
+struct TxnCleanup {
+    s: Arc<Scheduler>,
+    name: String,
+    interactive: bool,
+    done: bool,
+}
+
+impl TxnCleanup {
+    fn run(&mut self) {
+        if std::mem::replace(&mut self.done, true) {
+            return;
+        }
+        self.s.txns.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.name);
+        if self.interactive {
+            self.s.interactive_pending.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for TxnCleanup {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+
 pub struct Scheduler {
     /// Shared handle to the active config; `cfg.current()` is the snapshot for one decision/request.
     pub cfg: crate::config::ConfigHandle,
@@ -502,6 +532,10 @@ impl Scheduler {
                     let n = name.to_string();
                     // Scheduler-owned: survives the requester being dropped (client disconnect).
                     let h = tokio::spawn(async move {
+                        // Cleanup runs on every exit, a panic in the transaction included: otherwise the entry stays in
+                        // `txns` (later callers join a dead receiver) and `interactive_pending` never comes back down.
+                        let mut cleanup =
+                            TxnCleanup { s: s.clone(), name: n.clone(), interactive: prio == Priority::Interactive, done: false };
                         let pre = match prio {
                             Priority::Background if !home => s.wait_no_interactive().await.err(),
                             _ => None,
@@ -521,10 +555,7 @@ impl Scheduler {
                                 Ok(()) => s.run_txn(&n).await,
                             },
                         };
-                        s.txns.lock().unwrap().remove(&n);
-                        if prio == Priority::Interactive {
-                            s.interactive_pending.fetch_sub(1, Ordering::SeqCst);
-                        }
+                        cleanup.run();
                         let waiters = tx.receiver_count();
                         let ok = r.is_ok();
                         let _ = tx.send(Some(r));
@@ -710,6 +741,10 @@ impl Scheduler {
         // One model/driver snapshot for the whole transaction: reloads stage from here on (reload.rs).
         let _hold = self.hold_target(&target);
         if matches!(target.state(), BackendState::Stopped | BackendState::Failed) {
+            if target.unconfirmed.load(Ordering::SeqCst) && target.driver().stop().await.is_ok() {
+                // The leftover engine is gone now: the staged launch config may replace the driver.
+                target.unconfirmed.store(false, Ordering::SeqCst);
+            }
             self.apply_pending(&target);
         } else if target.state().is_parked() && target.reload.stale() {
             // A parked engine runs with the old launch config and is cold-started with the new one anyway: do it now, before planning.
@@ -795,7 +830,9 @@ impl Scheduler {
         }
         ev.phase(name, "park");
         // ---- everything after parking: any error must bring evicted residents back (no stranded suppression)
-        let must_restore = !target.cfg().evict_all && (left_evict_all || !self.evicted.lock().unwrap().is_empty());
+        // Never next to an engine that took the GPU for itself (a running `evict_all` model, an unconfirmed exclusive stop).
+        let must_restore =
+            !target.cfg().evict_all && (left_evict_all || !self.evicted.lock().unwrap().is_empty()) && !self.restore_blocked(&[]);
         tracing::debug!(%txn_id, phase = "start_backend", model = name, "transaction");
         let restore_tried = AtomicBool::new(false);
         let res: TxnResult = if let Some(e) = park_err {
@@ -827,7 +864,7 @@ impl Scheduler {
             .await
         };
         ev.phase(name, "start");
-        if res.is_err() && !restore_tried.load(Ordering::SeqCst) && !self.evicted.lock().unwrap().is_empty() {
+        if res.is_err() && !restore_tried.load(Ordering::SeqCst) && !self.evicted.lock().unwrap().is_empty() && !self.restore_blocked(&[]) {
             let _ = self.restore_residents().await; // best effort: the transaction already failed; failures stay tracked
         }
         if res.is_ok() {
@@ -837,6 +874,24 @@ impl Scheduler {
             }
         }
         res
+    }
+
+    /// Residents may only come back when no engine holds the GPU against them: a running (or still unconfirmed) `evict_all`
+    /// model, or any exclusive engine whose stop was not confirmed (it may still hold VRAM). Starting an on-demand helper
+    /// while an `evict_all` model is Hot, or aborting a swap after a failed stop, must leave the residents evicted.
+    /// `leaving` = backends about to be stopped by the plan being previewed (they no longer count).
+    pub(super) fn restore_blocked(&self, leaving: &[String]) -> bool {
+        self.all_backends().iter().filter(|b| !leaving.contains(&b.name)).any(|b| {
+            let c = b.cfg();
+            let unconfirmed = b.unconfirmed.load(Ordering::SeqCst);
+            (c.tier == Tier::GpuExclusive && unconfirmed)
+                || (c.evict_all
+                    && (unconfirmed
+                        || matches!(
+                            b.state(),
+                            BackendState::Starting | BackendState::Hot | BackendState::Draining | BackendState::Stopping
+                        )))
+        })
     }
 
     /// Victim selection shared by `run_txn` and `plan_preview`: which running backends must leave for `target` to start.
@@ -903,7 +958,11 @@ impl Scheduler {
             .collect();
         let evicted = self.evicted.lock().unwrap().clone();
         let left_evict_all = victims.iter().any(|v| v.cfg().evict_all);
-        let restores = if !target.cfg().evict_all && (left_evict_all || !evicted.is_empty()) { evicted } else { Vec::new() };
+        let restores = if !target.cfg().evict_all && (left_evict_all || !evicted.is_empty()) && !self.restore_blocked(&victim_names) {
+            evicted
+        } else {
+            Vec::new()
+        };
         Some(PlanPreview { state, suppressed, needs_start: true, victims: victim_names, dependencies_to_start, restores })
     }
 

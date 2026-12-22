@@ -319,7 +319,10 @@ impl Scheduler {
             *b.reload.pending.lock().unwrap() = if *cur == *m && !helper { None } else { Some(m.clone()) };
             return;
         }
-        let idle = matches!(*st, BackendState::Stopped | BackendState::Failed) && b.in_flight() == 0;
+        // A failed stop leaves the old engine's process handle in the old driver: it must not be replaced (nothing could kill
+        // that engine any more, and the new driver would launch a second one over it). The launch change stays staged.
+        let idle =
+            matches!(*st, BackendState::Stopped | BackendState::Failed) && b.in_flight() == 0 && !b.unconfirmed.load(Ordering::SeqCst);
         let remote = m.tier == Tier::Remote && cur.tier == Tier::Remote;
         // Parked backends (Unloaded/Checkpointed/Sleeping) keep a live process: they count as running here, and
         // `activate_backend` cold-starts them with the new config instead of restoring the old one.
@@ -355,7 +358,7 @@ impl Scheduler {
         let st = b.state.lock().unwrap();
         b.reload.held.store(false, Ordering::SeqCst);
         let Some(m) = b.reload.pending.lock().unwrap().clone() else { return };
-        if matches!(*st, BackendState::Stopped | BackendState::Failed) && b.in_flight() == 0 {
+        if matches!(*st, BackendState::Stopped | BackendState::Failed) && b.in_flight() == 0 && !b.unconfirmed.load(Ordering::SeqCst) {
             *b.driver.write().unwrap() = self.make_driver(&self.cfg.current(), &b.name, &m);
             *b.model.write().unwrap() = Arc::new(m);
             *b.reload.pending.lock().unwrap() = None;
@@ -368,6 +371,9 @@ impl Scheduler {
 
     /// At the start of a (re)start: swap in the pending launch config. Called with the backend already `Starting`.
     pub(super) fn apply_pending(&self, b: &Arc<Backend>) {
+        if b.unconfirmed.load(Ordering::SeqCst) {
+            return; // the old driver still owns an engine that may run: it starts (and clears) it first, the change waits
+        }
         let Some(m) = b.reload.pending.lock().unwrap().take() else { return };
         *b.driver.write().unwrap() = self.make_driver(&self.cfg.current(), &b.name, &m);
         *b.model.write().unwrap() = Arc::new(m);

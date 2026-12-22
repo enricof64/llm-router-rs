@@ -308,7 +308,13 @@ async fn prepare_inner(
     req: &str,
     t0: std::time::Instant,
 ) -> Result<Attempt, Prep> {
-    match st.sched.acquire_for(cand, prio, ride, Duration::from_millis(ride_wait_ms(cfg)), req).await {
+    // `ride` never swaps and keeps the short spillover wait. An ordinary request queues for a slot of a model held by
+    // `max_concurrency` up to the model's own budget (`queue_timeout_s`, default the request timeout), not the ride wait.
+    let slot_wait = match cfg.models.get(cand) {
+        Some(m) if !ride => m.queue_wait(cfg.server.request_timeout_s),
+        _ => Duration::from_millis(ride_wait_ms(cfg)),
+    };
+    match st.sched.acquire_for(cand, prio, ride, slot_wait, req).await {
         Ok((guard, swap_ms)) => {
             let b = st.sched.backend(cand).unwrap();
             Ok(Attempt {

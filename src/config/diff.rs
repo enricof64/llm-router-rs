@@ -127,6 +127,7 @@ pub fn model_fields_changed(a: &Model, b: &Model) -> Vec<String> {
             ready_json,
             cpu_fallback,
             max_concurrency,
+            queue_timeout_s,
             rideable,
             profiles,
             ttl_idle_s,
