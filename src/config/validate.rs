@@ -5,6 +5,17 @@ impl Config {
     pub fn validate(&self) -> Vec<String> {
         let mut e = Vec::new();
         let has = |n: &str| self.models.contains_key(n) || self.aliases.contains_key(n);
+        for k in self.server.api_keys.iter().filter(|k| k.admin) {
+            if k.key_env.is_none() && k.key_sha256.is_none() {
+                e.push(format!("api key {}: admin = true needs key_env or key_sha256", k.name));
+            }
+            if self.server.secret_key_env.is_none() {
+                e.push(format!(
+                    "api key {}: admin = true needs server.secret_key_env (the master secret that encrypts API model keys)",
+                    k.name
+                ));
+            }
+        }
         for (n, m) in &self.models {
             match m.tier {
                 Tier::Remote => {

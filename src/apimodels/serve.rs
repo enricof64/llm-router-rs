@@ -1,0 +1,352 @@
+//! Request path of API models: authorize (name or access group), pick a deployment under budget, call the provider, account
+//! the spend from `usage`. No pool lock, no model swap, no activity guard: a deployment is always Hot and independent of the
+//! local GPU pool. No retry or fallback to another deployment after a request was sent (spend would be ambiguous).
+use super::mgmt::lerr;
+use super::{Dep, cost_usd};
+use crate::config::Config;
+use crate::gateway::{AppState, authorize_groups, priority, req_id};
+use crate::metrics::Trace;
+use crate::providers::Provider;
+use crate::providers::anthropic::{self, StreamTranslator, ThinkingMode};
+use axum::Json;
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use futures_util::{Stream, StreamExt};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Bound on waiting for the provider's response headers / a whole non-streamed body.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn wants_stream(path: &str, v: &Value) -> bool {
+    crate::gateway::stream::wants_stream(path, v)
+}
+
+fn usage_of(v: &Value) -> Option<&Value> {
+    [v.get("usage"), v.pointer("/response/usage")].into_iter().flatten().find(|u| u.is_object())
+}
+
+/// Adds the spend of a request to its deployment when dropped (so a client that leaves mid-stream is still accounted for
+/// whatever usage was already seen).
+struct Meter {
+    dep: Arc<Dep>,
+    api: Arc<super::ApiModels>,
+    usage: Option<Value>,
+}
+impl Drop for Meter {
+    fn drop(&mut self) {
+        if let Some(u) = &self.usage {
+            self.dep.charge(self.api.now_ms(), cost_usd(&self.dep.prices, u));
+        }
+    }
+}
+
+/// Line-oriented SSE rewrite: records `usage`, drops the extra usage chunk when the client did not ask for it, and reports
+/// the deployment's `model_name` as `model`.
+struct SseProc {
+    buf: Vec<u8>,
+    strip_usage: bool,
+    skip_blank: bool,
+    model: String,
+    usage: Option<Value>,
+}
+
+impl SseProc {
+    fn line(&mut self, raw: &[u8]) -> Option<Vec<u8>> {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if line.is_empty() {
+            if std::mem::take(&mut self.skip_blank) {
+                return None;
+            }
+            return Some(b"\n".to_vec());
+        }
+        self.skip_blank = false;
+        if let Some(rest) = line.strip_prefix(b"data:") {
+            let payload = rest.strip_prefix(b" ").unwrap_or(rest);
+            if payload != b"[DONE]" {
+                if let Ok(mut v) = serde_json::from_slice::<Value>(payload) {
+                    if let Some(u) = usage_of(&v) {
+                        self.usage = Some(u.clone());
+                        if self.strip_usage {
+                            if v.get("choices").and_then(Value::as_array).is_none_or(|c| c.is_empty()) {
+                                self.skip_blank = true;
+                                return None;
+                            }
+                            v.as_object_mut().map(|o| o.remove("usage"));
+                        }
+                    }
+                    if v.get("model").is_some_and(Value::is_string) {
+                        v["model"] = json!(self.model);
+                    }
+                    return Some(format!("data: {v}\n").into_bytes());
+                }
+            }
+        }
+        let mut out = line.to_vec();
+        out.push(b'\n');
+        Some(out)
+    }
+
+    fn feed(&mut self, b: &[u8]) -> Vec<Bytes> {
+        self.buf.extend_from_slice(b);
+        let mut out = Vec::new();
+        while let Some(i) = self.buf.iter().position(|c| *c == b'\n') {
+            let raw: Vec<u8> = self.buf.drain(..=i).collect();
+            if let Some(l) = self.line(&raw[..raw.len() - 1]) {
+                out.push(Bytes::from(l));
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Vec<Bytes> {
+        let rest = std::mem::take(&mut self.buf);
+        if rest.is_empty() { vec![] } else { self.line(&rest).map(Bytes::from).into_iter().collect() }
+    }
+}
+
+type UpStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+
+struct StreamState {
+    up: UpStream,
+    proc: SseProc,
+    meter: Meter,
+    idle: Duration,
+    tr: Trace,
+    out: VecDeque<Bytes>,
+    done: bool,
+    /// Anthropic Messages SSE -> OpenAI chunks (its frames then go through `proc` like any OpenAI-compatible stream).
+    xlate: Option<StreamTranslator>,
+}
+
+fn thinking_mode(d: &Dep) -> ThinkingMode {
+    match d.info.get("anthropic_thinking").and_then(Value::as_str) {
+        Some("adaptive") => ThinkingMode::Adaptive,
+        Some("off") => ThinkingMode::Off,
+        _ => ThinkingMode::Budget,
+    }
+}
+
+fn error_event(kind: &str, msg: &str) -> Bytes {
+    Bytes::from(format!("data: {}\n\n", json!({"error": {"type": kind, "message": msg}})))
+}
+
+fn fail(mut tr: Trace, r: Response) -> Response {
+    tr.set_status(r.status().as_u16());
+    tr.complete();
+    r
+}
+
+pub async fn handle(
+    st: &AppState,
+    cfg: &Arc<Config>,
+    headers: &HeaderMap,
+    v: Value,
+    path: &'static str,
+    model: &str,
+    deps: Vec<Arc<Dep>>,
+) -> Response {
+    let prio = priority(headers);
+    let mut tr = st.metrics.begin(req_id(headers).to_string(), model, prio.label());
+    tr.set_alias(model);
+    // A key may use a deployment when its allowed list has the model name, `*`, or one of the deployment's access groups.
+    let mut denied = None;
+    let mut allowed = Vec::new();
+    for d in deps {
+        match authorize_groups(cfg, headers, model, &d.access_groups) {
+            None => allowed.push(d),
+            Some(r) => denied = Some(r),
+        }
+    }
+    if allowed.is_empty() {
+        return fail(
+            tr,
+            denied.unwrap_or_else(|| lerr(StatusCode::FORBIDDEN, "alias_not_allowed", format!("key not allowed for {model}"))),
+        );
+    }
+    let now = st.api.now_ms();
+    let mut budget_err = None;
+    let mut chosen = None;
+    for d in allowed {
+        match d.check_budget(now) {
+            Ok(()) => {
+                chosen = Some(d);
+                break;
+            }
+            Err(m) => {
+                budget_err.get_or_insert(m);
+            }
+        }
+    }
+    let Some(dep) = chosen else {
+        return fail(tr, lerr(StatusCode::BAD_REQUEST, "budget_exceeded", budget_err.unwrap_or_default()));
+    };
+    let anth = dep.provider == Provider::Anthropic;
+    if anth && path != "/chat/completions" {
+        return fail(tr, lerr(StatusCode::BAD_REQUEST, "invalid_request", "anthropic deployments only serve /v1/chat/completions"));
+    }
+    tr.set_backend(&format!("api:{}", dep.provider.name()), 0, 0, false);
+
+    let mut body = v;
+    let stream = wants_stream(path, &body);
+    let asked = body.pointer("/stream_options/include_usage").and_then(Value::as_bool) == Some(true);
+    let mut strip_usage = false;
+    let (url, req_headers) = if anth {
+        let opts = anthropic::Options { thinking: thinking_mode(&dep), ..Default::default() };
+        body = match anthropic::to_request_with(&body, &dep.upstream, &opts) {
+            Ok(b) => b,
+            Err(e) => return fail(tr, lerr(StatusCode::BAD_REQUEST, "invalid_request", e)),
+        };
+        strip_usage = stream && !asked;
+        let base = dep.base_url();
+        let url = if base.ends_with("/v1") { format!("{base}/messages") } else { format!("{base}/v1/messages") };
+        (url, anthropic::request_headers(&dep.key, &[]))
+    } else {
+        body["model"] = json!(dep.upstream);
+        if stream && matches!(path, "/chat/completions" | "/completions") && !asked {
+            match body.get_mut("stream_options").and_then(Value::as_object_mut) {
+                Some(o) => {
+                    o.insert("include_usage".into(), json!(true));
+                }
+                None => body["stream_options"] = json!({"include_usage": true}),
+            }
+            strip_usage = true;
+        }
+        (format!("{}{}", dep.base_url(), path), vec![("authorization".to_string(), format!("Bearer {}", dep.key))])
+    };
+    if stream {
+        tr.set_stream();
+    }
+    let mut rb = st.http.post(url).json(&body);
+    for (k, v) in req_headers {
+        rb = rb.header(k, v);
+    }
+    if let Some(a) = headers.get(header::ACCEPT) {
+        rb = rb.header(header::ACCEPT, a);
+    }
+    let up = match tokio::time::timeout(RESPONSE_TIMEOUT, rb.send()).await {
+        Err(_) => {
+            dep.note_error("upstream timeout");
+            return fail(tr, lerr(StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", format!("{model}: no response from the provider")));
+        }
+        Ok(Err(e)) => {
+            let m = e.without_url().to_string();
+            dep.note_error(&format!("unreachable: {m}"));
+            return fail(tr, lerr(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{model}: {m}")));
+        }
+        Ok(Ok(r)) => r,
+    };
+    let status = up.status();
+    tr.set_status(status.as_u16());
+    let ct = up.headers().get(header::CONTENT_TYPE).cloned();
+    let mut rb = Response::builder().status(status.as_u16());
+    if let Ok(hv) = HeaderValue::from_str(model) {
+        rb = rb.header("x-resolved-model", hv.clone()).header("x-alias", hv);
+    }
+    let meter = Meter { dep: dep.clone(), api: st.api.clone(), usage: None };
+    if !status.is_success() {
+        dep.note_error(&format!("HTTP {}", status.as_u16()));
+        let bytes = tokio::time::timeout(RESPONSE_TIMEOUT, up.bytes()).await.ok().and_then(Result::ok).unwrap_or_default();
+        tr.complete();
+        if anth {
+            let j: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let (code, out) = anthropic::translate_error(status.as_u16(), &j);
+            return (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY), Json(out)).into_response();
+        }
+        if let Some(ct) = ct {
+            rb = rb.header(header::CONTENT_TYPE, ct);
+        }
+        return rb.body(Body::from(bytes)).unwrap();
+    }
+    dep.clear_error();
+    if stream {
+        let st_ = StreamState {
+            up: Box::pin(up.bytes_stream()),
+            proc: SseProc { buf: vec![], strip_usage, skip_blank: false, model: model.to_string(), usage: None },
+            meter,
+            idle: Duration::from_secs(cfg.server.stream_idle_timeout_s.max(1)),
+            tr,
+            out: VecDeque::new(),
+            done: false,
+            xlate: anth.then(|| StreamTranslator::new(model, true)),
+        };
+        let s = futures_util::stream::unfold(st_, |mut s| async move {
+            loop {
+                if let Some(b) = s.out.pop_front() {
+                    s.tr.chunk(&b);
+                    return Some((Ok::<Bytes, std::io::Error>(b), s));
+                }
+                if s.done {
+                    s.tr.complete();
+                    return None;
+                }
+                match tokio::time::timeout(s.idle, s.up.next()).await {
+                    Err(_) => {
+                        s.out
+                            .push_back(error_event("stream_idle_timeout", &format!("no data from the provider for {}s", s.idle.as_secs())));
+                        s.done = true;
+                    }
+                    Ok(None) => {
+                        let mut rest = Vec::new();
+                        if let Some(x) = s.xlate.as_mut() {
+                            for f in x.finish() {
+                                rest.extend(s.proc.feed(&f));
+                            }
+                        }
+                        rest.extend(s.proc.finish());
+                        s.out.extend(rest);
+                        s.done = true;
+                    }
+                    Ok(Some(Ok(b))) => {
+                        let o = match s.xlate.as_mut() {
+                            Some(x) => x.push(&b).iter().flat_map(|f| s.proc.feed(f)).collect(),
+                            None => s.proc.feed(&b),
+                        };
+                        s.out.extend(o);
+                        s.meter.usage = s.proc.usage.clone();
+                    }
+                    Ok(Some(Err(e))) => {
+                        s.out.push_back(error_event("upstream_error", &format!("provider stream failed: {}", e.without_url())));
+                        s.done = true;
+                    }
+                }
+            }
+        });
+        return rb
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header("x-accel-buffering", "no")
+            .body(Body::from_stream(s))
+            .unwrap();
+    }
+    let mut meter = meter;
+    let bytes = match tokio::time::timeout(RESPONSE_TIMEOUT, up.bytes()).await {
+        Ok(Ok(b)) => b,
+        _ => {
+            dep.note_error("response body failed");
+            return fail(tr, lerr(StatusCode::BAD_GATEWAY, "upstream_error", format!("{model}: the provider response could not be read")));
+        }
+    };
+    let is_json = ct.as_ref().and_then(|c| c.to_str().ok()).is_some_and(|c| c.starts_with("application/json"));
+    let parsed = serde_json::from_slice::<Value>(&bytes).map(|j| if anth { anthropic::from_response(&j, model) } else { j });
+    let out = match (is_json, parsed) {
+        (true, Ok(mut j)) => {
+            meter.usage = usage_of(&j).cloned();
+            if j.get("model").is_some_and(Value::is_string) {
+                j["model"] = json!(model);
+            }
+            Bytes::from(j.to_string())
+        }
+        _ => bytes,
+    };
+    drop(meter);
+    tr.complete();
+    if let Some(ct) = ct {
+        rb = rb.header(header::CONTENT_TYPE, ct);
+    }
+    rb.body(Body::from(out)).unwrap().into_response()
+}

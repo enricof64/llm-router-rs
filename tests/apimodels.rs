@@ -1,0 +1,715 @@
+//! API models: LiteLLM-compatible management API, encrypted store, routing by name/access group, budgets and spend.
+mod common;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::response::IntoResponse;
+use axum::routing::post;
+use axum::{Json, Router};
+use common::*;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use vram_router::apimodels::store::Store;
+
+const SECRET: &str = "test-master-secret-0123456789";
+static N: AtomicUsize = AtomicUsize::new(0);
+
+fn sha(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+fn set_secret() {
+    unsafe { std::env::set_var("VR_APIM_SECRET", SECRET) };
+}
+
+/// Mock OpenAI-compatible provider.
+#[derive(Clone)]
+struct Up {
+    url: String,
+    seen: Arc<Mutex<Vec<(String, Value)>>>,
+    usage: Arc<Mutex<Value>>,
+    status: Arc<AtomicU16>,
+}
+
+impl Up {
+    fn hits(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+    fn last(&self) -> (String, Value) {
+        self.seen.lock().unwrap().last().cloned().unwrap()
+    }
+}
+
+async fn mock_up() -> Up {
+    #[derive(Clone)]
+    struct S(Up);
+    async fn chat(State(S(u)): State<S>, headers: axum::http::HeaderMap, Json(v): Json<Value>) -> axum::response::Response {
+        let auth = headers.get("authorization").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+        u.seen.lock().unwrap().push((auth, v.clone()));
+        let code = u.status.load(Ordering::SeqCst);
+        if code != 200 {
+            return (axum::http::StatusCode::from_u16(code).unwrap(), Json(json!({"error": {"message": "nope"}}))).into_response();
+        }
+        let usage = u.usage.lock().unwrap().clone();
+        if v.get("stream").and_then(Value::as_bool) == Some(true) {
+            let mut t = String::new();
+            t += "data: {\"id\":\"1\",\"model\":\"up-id\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+            t += "data: {\"id\":\"1\",\"model\":\"up-id\",\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\n";
+            if v.pointer("/stream_options/include_usage").and_then(Value::as_bool) == Some(true) {
+                t += &format!("data: {{\"id\":\"1\",\"model\":\"up-id\",\"choices\":[],\"usage\":{usage}}}\n\n");
+            }
+            t += "data: [DONE]\n\n";
+            let pieces: Vec<Result<Bytes, std::io::Error>> = t.as_bytes().chunks(7).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
+            return axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from_stream(futures_util::stream::iter(pieces)))
+                .unwrap();
+        }
+        Json(json!({"id": "1", "model": "up-id", "choices": [{"message": {"role": "assistant", "content": "hello"}}], "usage": usage}))
+            .into_response()
+    }
+    let up = Up {
+        url: String::new(),
+        seen: Default::default(),
+        usage: Arc::new(Mutex::new(json!({"prompt_tokens": 100, "completion_tokens": 50}))),
+        status: Arc::new(AtomicU16::new(200)),
+    };
+    let app = Router::new().route("/v1/chat/completions", post(chat)).with_state(S(up.clone()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    Up { url, ..up }
+}
+
+struct T {
+    rig: Rig,
+    up: Up,
+    dir: PathBuf,
+    text: String,
+    cfg_path: PathBuf,
+}
+
+const ADMIN: &str = "admin-key";
+const KA: &str = "key-a";
+const KB: &str = "key-b";
+
+fn cfg_text(dir: &std::path::Path, secret_env: &str) -> String {
+    let state = dir.join("state");
+    let mut t = CFG.replace(
+        "max_retryable_body_bytes = 1048576",
+        &format!("max_retryable_body_bytes = 1048576\nstate_dir = {:?}\nsecret_key_env = \"{secret_env}\"", state.to_str().unwrap()),
+    );
+    for (name, key, admin, allowed) in
+        [("root", ADMIN, true, r#"["*"]"#), ("ka", KA, false, r#"["paid"]"#), ("kb", KB, false, r#"["local-hot"]"#)]
+    {
+        t += &format!("\n[[server.api_keys]]\nname=\"{name}\"\nkey_sha256=\"{}\"\nadmin={admin}\nallowed_aliases={allowed}\n", sha(key));
+    }
+    t
+}
+
+async fn setup() -> T {
+    set_secret();
+    let dir = std::env::temp_dir().join(format!("vr-apim-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = cfg_text(&dir, "VR_APIM_SECRET");
+    boot(dir, text, mock_up().await).await
+}
+
+async fn boot(dir: PathBuf, text: String, up: Up) -> T {
+    let rig = rig_with(&text).await;
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, &text).unwrap();
+    rig.sched.cfg.set_source(cfg_path.clone(), text.clone());
+    T { rig, up, dir, text, cfg_path }
+}
+
+fn deployment(name: &str, id: &str, up: &Up, extra: Value) -> Value {
+    let mut params = json!({"model": "openai/up-id", "api_key": "sk-real-secret-1", "api_base": up.url,
+        "input_cost_per_token": 1e-5, "output_cost_per_token": 2e-5});
+    for (k, v) in extra["litellm_params"].as_object().cloned().unwrap_or_default() {
+        params[k] = v;
+    }
+    let mut info = json!({"id": id, "access_groups": ["paid"], "app_paid": true, "app_provider": "openai"});
+    for (k, v) in extra["model_info"].as_object().cloned().unwrap_or_default() {
+        info[k] = v;
+    }
+    json!({"model_name": name, "litellm_params": params, "model_info": info})
+}
+
+impl T {
+    async fn call(&self, m: reqwest::Method, path: &str, key: Option<&str>, body: Option<Value>) -> (u16, Value, String) {
+        let mut rb = self.rig.http.request(m, format!("{}{path}", self.rig.url));
+        if let Some(k) = key {
+            rb = rb.bearer_auth(k);
+        }
+        if let Some(b) = body {
+            rb = rb.json(&b);
+        }
+        let r = rb.send().await.unwrap();
+        let s = r.status().as_u16();
+        let t = r.text().await.unwrap();
+        (s, serde_json::from_str(&t).unwrap_or(Value::Null), t)
+    }
+    async fn new_model(&self, body: Value) -> (u16, Value, String) {
+        self.call(reqwest::Method::POST, "/model/new", Some(ADMIN), Some(body)).await
+    }
+    async fn info(&self) -> Value {
+        self.call(reqwest::Method::GET, "/model/info", Some(ADMIN), None).await.1
+    }
+    async fn chat_as(&self, key: &str, model: &str, extra: Value) -> (u16, Value, String) {
+        let mut b = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            b[k] = v;
+        }
+        self.call(reqwest::Method::POST, "/v1/chat/completions", Some(key), Some(b)).await
+    }
+    fn api(&self) -> Arc<vram_router::apimodels::ApiModels> {
+        self.rig.sched.cfg.api_models()
+    }
+    fn spend_of(info: &Value, id: &str) -> f64 {
+        info["data"].as_array().unwrap().iter().find(|d| d["model_info"]["id"] == id).unwrap()["model_info"]["spend"].as_f64().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_new_info_update_delete_never_returns_secrets() {
+    let t = setup().await;
+    let (s, v, raw) = t.new_model(deployment("paid-a", "dep-1", &t.up, json!({}))).await;
+    assert_eq!(s, 200, "{raw}");
+    assert_eq!(v["model_info"]["id"], "dep-1");
+    assert_eq!(v["litellm_params"]["api_key"], "***redacted***");
+    assert!(!raw.contains("sk-real-secret-1"));
+    // duplicate id -> 409, config name -> 409, bad provider -> 400, missing key -> 400
+    assert_eq!(t.new_model(deployment("paid-b", "dep-1", &t.up, json!({}))).await.0, 409);
+    assert_eq!(t.new_model(deployment("qwen", "dep-x", &t.up, json!({}))).await.0, 409);
+    let mut bad = deployment("paid-c", "dep-c", &t.up, json!({}));
+    bad["litellm_params"]["model"] = json!("nope/x");
+    assert_eq!(t.new_model(bad).await.0, 400);
+    let mut nokey = deployment("paid-c", "dep-c", &t.up, json!({}));
+    nokey["litellm_params"].as_object_mut().unwrap().remove("api_key");
+    assert_eq!(t.new_model(nokey).await.0, 400);
+    let mut secretish = deployment("paid-c", "dep-c", &t.up, json!({}));
+    secretish["litellm_params"]["client_secret"] = json!("zzz");
+    assert_eq!(t.new_model(secretish).await.0, 400);
+
+    let (s, info, raw) = t.call(reqwest::Method::GET, "/model/info", Some(ADMIN), None).await;
+    assert_eq!(s, 200);
+    assert!(!raw.contains("sk-real-secret-1"));
+    let d = &info["data"][0];
+    assert_eq!(d["model_name"], "paid-a");
+    assert_eq!(d["model_info"]["access_groups"], json!(["paid"]));
+    assert_eq!(d["model_info"]["app_paid"], true);
+    assert_eq!(d["model_info"]["app_provider"], "openai");
+    assert_eq!(d["litellm_params"]["api_key"], "***redacted***");
+    assert_eq!(info["data"].as_array().unwrap().len(), 1);
+    // /v1/model/info and the id filter
+    let (_, one, _) = t.call(reqwest::Method::GET, "/v1/model/info?litellm_model_id=nope", Some(ADMIN), None).await;
+    assert_eq!(one["data"].as_array().unwrap().len(), 0);
+
+    // inference uses the key stored at creation
+    assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200);
+    assert_eq!(t.up.last().0, "Bearer sk-real-secret-1");
+    assert_eq!(t.up.last().1["model"], "up-id");
+
+    // partial update: rotate the key, change budget + groups; secrets are not echoed
+    let patch = json!({"litellm_params": {"api_key": "sk-rotated-2", "max_budget": 5.0, "budget_duration": "7d"},
+                       "model_info": {"access_groups": ["paid", "extra"], "note": "x"}});
+    let (s, v, raw) = t.call(reqwest::Method::PATCH, "/model/dep-1/update", Some(ADMIN), Some(patch)).await;
+    assert_eq!(s, 200, "{raw}");
+    assert!(!raw.contains("sk-rotated-2") && !raw.contains("sk-real-secret-1"));
+    assert_eq!(v["litellm_params"]["max_budget"], 5.0);
+    assert_eq!(v["model_info"]["access_groups"], json!(["paid", "extra"]));
+    assert_eq!(v["model_info"]["app_paid"], true, "untouched fields are kept");
+    assert_eq!(v["litellm_params"]["input_cost_per_token"], 1e-5);
+    assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200);
+    assert_eq!(t.up.last().0, "Bearer sk-rotated-2");
+    assert_eq!(t.call(reqwest::Method::PATCH, "/model/nope/update", Some(ADMIN), Some(json!({}))).await.0, 404);
+    let (s, ..) = t.call(reqwest::Method::PATCH, "/model/dep-1/update", Some(ADMIN), Some(json!({"model_info": {"id": "other"}}))).await;
+    assert_eq!(s, 400);
+
+    // delete
+    assert_eq!(t.call(reqwest::Method::POST, "/model/delete", Some(ADMIN), Some(json!({"id": "dep-1"}))).await.0, 200);
+    assert_eq!(t.call(reqwest::Method::POST, "/model/delete", Some(ADMIN), Some(json!({"id": "dep-1"}))).await.0, 404);
+    assert_eq!(t.info().await["data"].as_array().unwrap().len(), 0);
+    assert_eq!(t.chat_as(ADMIN, "paid-a", json!({})).await.0, 404);
+
+    // audit log: names only, never a key
+    let audit = std::fs::read_to_string(format!("{}.audit.jsonl", t.cfg_path.display())).unwrap();
+    for a in ["api_model_create", "api_model_update", "api_model_delete"] {
+        assert!(audit.contains(a), "missing {a}");
+    }
+    assert!(!audit.contains("sk-real") && !audit.contains("sk-rotated"));
+}
+
+#[tokio::test]
+async fn keys_are_encrypted_at_rest_and_a_wrong_secret_fails_clearly() {
+    let t = setup().await;
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, json!({}))).await.0, 200);
+    let state = t.dir.join("state");
+    for f in std::fs::read_dir(&state).unwrap() {
+        let bytes = std::fs::read(f.unwrap().path()).unwrap();
+        assert!(!bytes.windows(14).any(|w| w == b"sk-real-secret"), "plaintext key found on disk");
+    }
+    let db = Store::open(Some(&state), SECRET).unwrap();
+    let rows = db.load_models().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, "sk-real-secret-1");
+    assert!(!rows[0].params.contains_key("api_key"));
+    let err = Store::open(Some(&state), "another-secret").err().expect("wrong secret must fail");
+    assert!(err.contains("different secret key"), "{err}");
+}
+
+#[tokio::test]
+async fn routing_by_slashed_name_never_touches_the_local_pool() {
+    let t = setup().await;
+    assert_eq!(t.new_model(deployment("vendor/model-x:free", "dep-s", &t.up, json!({}))).await.0, 200);
+    let before = t.rig.events();
+    let r = t
+        .rig
+        .http
+        .post(format!("{}/v1/chat/completions", t.rig.url))
+        .bearer_auth(KA)
+        .json(&json!({"model": "vendor/model-x:free", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-resolved-model"], "vendor/model-x:free");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["model"], "vendor/model-x:free", "the client sees the deployment name, not the upstream id");
+    assert_eq!(t.up.last().1["model"], "up-id");
+    assert_eq!(t.rig.events(), before, "no start/stop/swap");
+    // an unknown model: 403 for a key without it (existing authorize-first semantics), 404 for a wildcard key
+    assert_eq!(t.chat_as(KA, "vendor/unknown", json!({})).await.0, 403);
+    assert_eq!(t.chat_as(ADMIN, "vendor/unknown", json!({})).await.0, 404);
+    // no key at all -> 401
+    let (s, ..) = t.call(reqwest::Method::POST, "/v1/chat/completions", None, Some(json!({"model": "vendor/model-x:free"}))).await;
+    assert_eq!(s, 401);
+}
+
+#[tokio::test]
+async fn access_groups_and_key_overlay() {
+    let t = setup().await;
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, json!({}))).await.0, 200);
+    assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200, "group member");
+    assert_eq!(t.chat_as(KB, "paid-a", json!({})).await.0, 403, "not in the group");
+    assert_eq!(t.chat_as(ADMIN, "paid-a", json!({})).await.0, 200, "wildcard");
+    // key/info of the caller
+    let (s, v, _) = t.call(reqwest::Method::GET, "/key/info", Some(KB), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["info"]["models"], json!(["local-hot"]));
+    assert_eq!(v["info"]["key_alias"], "kb");
+    assert_eq!(t.call(reqwest::Method::GET, "/key/info", Some("bogus"), None).await.0, 401);
+    // /key/update: admin only, non-empty, known key
+    let upd = |models: Value| json!({"key": KB, "models": models});
+    assert_eq!(t.call(reqwest::Method::POST, "/key/update", Some(KB), Some(upd(json!(["paid"])))).await.0, 403);
+    assert_eq!(t.call(reqwest::Method::POST, "/key/update", Some(ADMIN), Some(upd(json!([])))).await.0, 400);
+    assert_eq!(t.call(reqwest::Method::POST, "/key/update", Some(ADMIN), Some(json!({"key": KB}))).await.0, 400);
+    assert_eq!(t.call(reqwest::Method::POST, "/key/update", Some(ADMIN), Some(json!({"key": "nobody", "models": ["x"]}))).await.0, 404);
+    let (s, _, raw) = t.call(reqwest::Method::POST, "/key/update", Some(ADMIN), Some(upd(json!(["paid"])))).await;
+    assert_eq!(s, 200, "{raw}");
+    assert!(!raw.contains(KB));
+    assert_eq!(t.chat_as(KB, "paid-a", json!({})).await.0, 200, "overlay grants the group");
+    assert_eq!(t.chat_as(KB, "local-hot", json!({})).await.0, 403, "overlay replaces the file list");
+    assert_eq!(t.call(reqwest::Method::GET, "/key/info", Some(KB), None).await.1["info"]["models"], json!(["paid"]));
+    // a config reload keeps the overlay (the new snapshot adopts it)
+    t.rig.sched.reload_from_file().await.unwrap();
+    assert_eq!(t.chat_as(KB, "paid-a", json!({})).await.0, 200);
+    assert_eq!(t.chat_as(KB, "local-hot", json!({})).await.0, 403);
+    // model name itself also works as an allowed entry
+    t.call(reqwest::Method::POST, "/key/update", Some(ADMIN), Some(upd(json!(["paid-a"])))).await;
+    assert_eq!(t.chat_as(KB, "paid-a", json!({})).await.0, 200);
+}
+
+#[tokio::test]
+async fn admin_endpoints_need_an_admin_key() {
+    let t = setup().await;
+    let body = deployment("paid-a", "dep-1", &t.up, json!({}));
+    let (s, v, _) = t.call(reqwest::Method::POST, "/model/new", Some(KA), Some(body.clone())).await;
+    assert_eq!(s, 403);
+    assert_eq!(v["error"]["type"], "admin_required");
+    assert_eq!(t.call(reqwest::Method::POST, "/model/new", None, Some(body.clone())).await.0, 401);
+    assert_eq!(t.call(reqwest::Method::GET, "/model/info", Some(KB), None).await.0, 403);
+    assert_eq!(t.call(reqwest::Method::POST, "/model/delete", Some(KB), Some(json!({"id": "x"}))).await.0, 403);
+    assert_eq!(t.call(reqwest::Method::PATCH, "/model/x/update", Some(KB), Some(json!({}))).await.0, 403);
+    assert_eq!(t.info().await["data"].as_array().unwrap().len(), 0);
+    // existing keys keep working for inference
+    assert_eq!(t.chat_as(KB, "local-hot", json!({})).await.0, 200);
+}
+
+#[tokio::test]
+async fn budget_window_cost_and_streamed_usage() {
+    let t = setup().await;
+    // cost per request: 100 * 1e-5 + 50 * 2e-5 = 0.002
+    let extra = json!({"litellm_params": {"max_budget": 0.0099, "budget_duration": "1h"}});
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, extra)).await.0, 200);
+    for i in 0..5 {
+        assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200, "request {i}");
+    }
+    let hits = t.up.hits();
+    let info = t.info().await;
+    assert!((T::spend_of(&info, "dep-1") - 0.01).abs() < 1e-9);
+    assert!(info["data"][0]["model_info"]["budget_reset_at"].is_string());
+    assert_eq!(info["data"][0]["model_info"]["max_budget"], 0.0099);
+    let (s, v, _) = t.chat_as(KA, "paid-a", json!({})).await;
+    assert_eq!(s, 400);
+    assert_eq!(v["error"]["type"], "budget_exceeded");
+    assert_eq!(v["error"]["code"], "400");
+    assert!(v["error"]["message"].as_str().unwrap().starts_with("Budget has been exceeded!"));
+    let (s, ..) = t.chat_as(KA, "paid-a", json!({"stream": true})).await;
+    assert_eq!(s, 400);
+    assert_eq!(t.up.hits(), hits, "refused before calling the provider");
+    // metrics (admin listener) expose the spend
+    let admin = serve_admin(&t.rig, None).await;
+    let m = t.rig.http.get(format!("{admin}/metrics")).send().await.unwrap().text().await.unwrap();
+    assert!(m.contains("vram_router_api_spend_usd{model=\"paid-a\"} 0.01"), "{m}");
+
+    // window elapses -> spend resets and the model answers again
+    t.api().advance_clock(3_601_000);
+    assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200);
+    let info = t.info().await;
+    assert!((T::spend_of(&info, "dep-1") - 0.002).abs() < 1e-9, "window spend restarted");
+    assert!((info["data"][0]["model_info"]["spend_total"].as_f64().unwrap() - 0.012).abs() < 1e-9);
+
+    // streamed request without stream_options: usage is requested upstream but the extra chunk is hidden from the client
+    let r = t
+        .rig
+        .http
+        .post(format!("{}/v1/chat/completions", t.rig.url))
+        .bearer_auth(KA)
+        .json(&json!({"model": "paid-a", "stream": true, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    assert_eq!(t.up.last().1["stream_options"]["include_usage"], true);
+    assert!(text.contains("\"content\":\"hi\"") && text.contains("data: [DONE]"));
+    assert!(!text.contains("usage"), "the extra usage chunk is stripped: {text}");
+    assert!(text.contains("\"model\":\"paid-a\""));
+    assert!(!text.contains("\n\n\n"), "no stray blank line where the chunk was removed: {text:?}");
+    let mut spend = 0.0;
+    for _ in 0..100 {
+        spend = T::spend_of(&t.info().await, "dep-1");
+        if (spend - 0.004).abs() < 1e-9 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!((spend - 0.004).abs() < 1e-9, "streamed usage accounted: {spend}");
+    // client asked for usage itself: it keeps the chunk
+    let r = t
+        .rig
+        .http
+        .post(format!("{}/v1/chat/completions", t.rig.url))
+        .bearer_auth(KA)
+        .json(&json!({"model": "paid-a", "stream": true, "stream_options": {"include_usage": true}, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.text().await.unwrap().contains("\"usage\""));
+}
+
+#[tokio::test]
+async fn cache_prices_apply_when_the_provider_reports_cached_tokens() {
+    let t = setup().await;
+    let extra = json!({"litellm_params": {"cache_read_input_token_cost": 1e-6, "cache_creation_input_token_cost": 1.25e-5}});
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, extra)).await.0, 200);
+    *t.up.usage.lock().unwrap() = json!({"prompt_tokens": 1000, "completion_tokens": 10,
+        "prompt_tokens_details": {"cached_tokens": 400}, "cache_creation_input_tokens": 100});
+    assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200);
+    // 400 read * 1e-6 + 100 created * 1.25e-5 + 500 plain * 1e-5 + 10 out * 2e-5
+    let want = 400.0 * 1e-6 + 100.0 * 1.25e-5 + 500.0 * 1e-5 + 10.0 * 2e-5;
+    assert!((T::spend_of(&t.info().await, "dep-1") - want).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn upstream_errors_are_passed_through_and_shown_as_last_error() {
+    let t = setup().await;
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, json!({}))).await.0, 200);
+    t.up.status.store(401, Ordering::SeqCst);
+    let (s, v, _) = t.chat_as(KA, "paid-a", json!({})).await;
+    assert_eq!(s, 401);
+    assert_eq!(v["error"]["message"], "nope");
+    assert_eq!(t.info().await["data"][0]["model_info"]["last_error"], "HTTP 401");
+    t.up.status.store(200, Ordering::SeqCst);
+    assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200);
+    assert!(t.info().await["data"][0]["model_info"]["last_error"].is_null());
+}
+
+/// Mock Anthropic Messages server.
+#[derive(Clone)]
+struct An {
+    base: String,
+    seen: Arc<Mutex<Vec<(axum::http::HeaderMap, Value)>>>,
+    status: Arc<AtomicU16>,
+}
+
+async fn mock_an() -> An {
+    #[derive(Clone)]
+    struct S(An);
+    async fn messages(State(S(a)): State<S>, headers: axum::http::HeaderMap, Json(v): Json<Value>) -> axum::response::Response {
+        a.seen.lock().unwrap().push((headers, v.clone()));
+        let code = a.status.load(Ordering::SeqCst);
+        if code != 200 {
+            return (
+                axum::http::StatusCode::from_u16(code).unwrap(),
+                Json(json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})),
+            )
+                .into_response();
+        }
+        let usage = json!({"input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 400, "cache_creation_input_tokens": 100});
+        let tools = v.get("tools").is_some();
+        let tool_result_back = v.to_string().contains("tool_result");
+        if v.get("stream").and_then(Value::as_bool) == Some(true) {
+            let ev = |n: &str, d: Value| format!("event: {n}\ndata: {d}\n\n");
+            let mut t = ev(
+                "message_start",
+                json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-x", "content": [], "usage": {"input_tokens": 100, "cache_read_input_tokens": 400, "cache_creation_input_tokens": 100, "output_tokens": 1}}}),
+            );
+            t += &ev(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            );
+            t += &ev(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "let me check"}}),
+            );
+            t += &ev("content_block_stop", json!({"type": "content_block_stop", "index": 0}));
+            if tools {
+                t += &ev(
+                    "content_block_start",
+                    json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}}),
+                );
+                t += &ev(
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"city\":"}}),
+                );
+                t += &ev(
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "\"Paris\"}"}}),
+                );
+                t += &ev("content_block_stop", json!({"type": "content_block_stop", "index": 1}));
+            }
+            let stop = if tools { "tool_use" } else { "end_turn" };
+            t += &ev("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 50}}));
+            t += &ev("message_stop", json!({"type": "message_stop"}));
+            let pieces: Vec<Result<Bytes, std::io::Error>> = t.as_bytes().chunks(11).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
+            return axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from_stream(futures_util::stream::iter(pieces)))
+                .unwrap();
+        }
+        let (content, stop) = if tools && !tool_result_back {
+            (json!([{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}]), "tool_use")
+        } else {
+            (json!([{"type": "text", "text": "hello"}]), "end_turn")
+        };
+        Json(json!({"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-x", "content": content, "stop_reason": stop, "usage": usage})).into_response()
+    }
+    let a = An { base: String::new(), seen: Default::default(), status: Arc::new(AtomicU16::new(200)) };
+    let app = Router::new().route("/v1/messages", post(messages)).with_state(S(a.clone()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    An { base, ..a }
+}
+
+fn claude(an: &An, extra: Value) -> Value {
+    let mut d = deployment("claude-x", "dep-an", &mock_up_stub(), extra);
+    d["litellm_params"]["model"] = json!("anthropic/claude-x-up");
+    d["litellm_params"]["api_base"] = json!(an.base);
+    d["litellm_params"]["api_key"] = json!("sk-ant-secret-9");
+    d["litellm_params"]["cache_read_input_token_cost"] = json!(1e-6);
+    d["litellm_params"]["cache_creation_input_token_cost"] = json!(1.25e-5);
+    d
+}
+
+fn mock_up_stub() -> Up {
+    Up { url: String::new(), seen: Default::default(), usage: Default::default(), status: Arc::new(AtomicU16::new(200)) }
+}
+
+// cost of the mock usage: 400 read + 100 created + 100 plain input + 50 output
+const AN_COST: f64 = 400.0 * 1e-6 + 100.0 * 1.25e-5 + 100.0 * 1e-5 + 50.0 * 2e-5;
+
+#[tokio::test]
+async fn anthropic_non_stream_headers_spend_and_tool_round_trip() {
+    let t = setup().await;
+    let an = mock_an().await;
+    let (s, v, raw) = t.new_model(claude(&an, json!({}))).await;
+    assert_eq!(s, 200, "{raw}");
+    assert_eq!(v["model_info"]["provider"], "anthropic");
+    let (s, v, raw) = t.chat_as(KA, "claude-x", json!({"max_tokens": 64})).await;
+    assert_eq!(s, 200, "{raw}");
+    assert_eq!(v["choices"][0]["message"]["content"], "hello");
+    assert_eq!(v["model"], "claude-x");
+    assert!(!raw.contains("sk-ant-secret-9"));
+    {
+        let seen = an.seen.lock().unwrap();
+        let (h, b) = &seen[0];
+        assert_eq!(h["x-api-key"], "sk-ant-secret-9");
+        assert!(h.get("authorization").is_none());
+        assert!(h.contains_key("anthropic-version"));
+        assert_eq!(b["model"], "claude-x-up");
+    }
+    assert!((T::spend_of(&t.info().await, "dep-an") - AN_COST).abs() < 1e-9);
+    assert_eq!(t.up.hits(), 0);
+
+    // tool call and the tool result coming back
+    let tools = json!([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]);
+    let (s, v, raw) = t.chat_as(KA, "claude-x", json!({"tools": tools})).await;
+    assert_eq!(s, 200, "{raw}");
+    let call = &v["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(call["function"]["name"], "get_weather");
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+    let msgs = json!([{"role": "user", "content": "weather?"},
+        {"role": "assistant", "content": null, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": "sunny"}]);
+    let (s, v, raw) = t.chat_as(KA, "claude-x", json!({"tools": tools, "messages": msgs})).await;
+    assert_eq!(s, 200, "{raw}");
+    assert_eq!(v["choices"][0]["message"]["content"], "hello");
+    let body = an.seen.lock().unwrap().last().unwrap().1.to_string();
+    assert!(body.contains("tool_result") && body.contains("sunny"), "{body}");
+}
+
+#[tokio::test]
+async fn anthropic_stream_with_tool_call_strips_usage_and_accounts_spend() {
+    let t = setup().await;
+    let an = mock_an().await;
+    assert_eq!(t.new_model(claude(&an, json!({}))).await.0, 200);
+    let tools = json!([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]);
+    let r = t
+        .rig
+        .http
+        .post(format!("{}/v1/chat/completions", t.rig.url))
+        .bearer_auth(KA)
+        .json(&json!({"model": "claude-x", "stream": true, "tools": tools, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("let me check") && text.contains("get_weather") && text.contains("Paris"), "{text}");
+    assert!(text.contains("\"tool_calls\"") && text.trim_end().ends_with("data: [DONE]"));
+    assert!(!text.contains("\"usage\":{"), "extra usage chunk stripped: {text}");
+    assert!(!text.contains("sk-ant-secret-9"));
+    let mut spend = 0.0;
+    for _ in 0..100 {
+        spend = T::spend_of(&t.info().await, "dep-an");
+        if (spend - AN_COST).abs() < 1e-9 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!((spend - AN_COST).abs() < 1e-9, "stream spend {spend}");
+    // client asked for usage: it is kept
+    let r = t.rig.http.post(format!("{}/v1/chat/completions", t.rig.url)).bearer_auth(KA)
+        .json(&json!({"model": "claude-x", "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert!(r.text().await.unwrap().contains("\"usage\":{"));
+}
+
+#[tokio::test]
+async fn anthropic_errors_budget_and_thinking_selection() {
+    let t = setup().await;
+    let an = mock_an().await;
+    let mut d = claude(&an, json!({"model_info": {"anthropic_thinking": "adaptive"}, "litellm_params": {"max_budget": 0.003}}));
+    d["litellm_params"]["input_cost_per_token"] = json!(1e-5);
+    d["litellm_params"]["output_cost_per_token"] = json!(2e-5);
+    assert_eq!(t.new_model(d).await.0, 200);
+    // error mapping: 529 overloaded -> 503, shown as last_error
+    an.status.store(529, Ordering::SeqCst);
+    let (s, v, raw) = t.chat_as(KA, "claude-x", json!({})).await;
+    assert_eq!(s, 503, "{raw}");
+    assert_eq!(v["error"]["code"], "overloaded_error");
+    assert_eq!(t.info().await["data"][0]["model_info"]["last_error"], "HTTP 529");
+    an.status.store(200, Ordering::SeqCst);
+    // adaptive thinking is what reaches the provider
+    assert_eq!(t.chat_as(KA, "claude-x", json!({"reasoning_effort": "high"})).await.0, 200);
+    assert_eq!(an.seen.lock().unwrap().last().unwrap().1["thinking"]["type"], "adaptive");
+    // one request cost AN_COST (> 0.003): the next one is refused before the provider is called
+    let hits = an.seen.lock().unwrap().len();
+    let (s, v, _) = t.chat_as(KA, "claude-x", json!({})).await;
+    assert_eq!(s, 400);
+    assert_eq!(v["error"]["type"], "budget_exceeded");
+    assert_eq!(an.seen.lock().unwrap().len(), hits);
+    // invalid selector is refused at registration; other paths are not served
+    let mut bad = claude(&an, json!({"model_info": {"anthropic_thinking": "sometimes"}}));
+    bad["model_info"]["id"] = json!("dep-bad");
+    bad["model_name"] = json!("claude-bad");
+    assert_eq!(t.new_model(bad).await.0, 400);
+}
+
+#[tokio::test]
+async fn persistence_across_restart_keeps_models_spend_and_overlays() {
+    let t = setup().await;
+    assert_eq!(
+        t.new_model(deployment("paid-a", "dep-1", &t.up, json!({"litellm_params": {"max_budget": 1.0, "budget_duration": "30d"}}))).await.0,
+        200
+    );
+    assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200);
+    t.call(reqwest::Method::POST, "/key/update", Some(ADMIN), Some(json!({"key": KB, "models": ["paid"]}))).await;
+    t.api().flush();
+    // "restart": a new router on the same state dir
+    let t2 = boot(t.dir.clone(), t.text.clone(), t.up.clone()).await;
+    let info = t2.info().await;
+    assert_eq!(info["data"].as_array().unwrap().len(), 1);
+    assert!((T::spend_of(&info, "dep-1") - 0.002).abs() < 1e-9, "spend survived");
+    assert_eq!(info["data"][0]["litellm_params"]["max_budget"], 1.0);
+    assert_eq!(t2.chat_as(KB, "paid-a", json!({})).await.0, 200, "overlay survived and the key decrypts");
+    assert_eq!(t2.up.last().0, "Bearer sk-real-secret-1");
+    assert_eq!(t2.chat_as(KB, "local-hot", json!({})).await.0, 403);
+    assert_eq!(t2.call(reqwest::Method::POST, "/model/delete", Some(ADMIN), Some(json!({"id": "dep-1"}))).await.0, 200);
+    let t3 = boot(t.dir.clone(), t.text.clone(), t.up.clone()).await;
+    assert_eq!(t3.info().await["data"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn management_refuses_without_the_master_secret() {
+    let dir = std::env::temp_dir().join(format!("vr-apim-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = cfg_text(&dir, "VR_APIM_SECRET_UNSET_VAR");
+    let up = mock_up().await;
+    let t = boot(dir.clone(), text, up).await;
+    let (s, v, raw) = t.new_model(deployment("paid-a", "dep-1", &t.up, json!({}))).await;
+    assert_eq!(s, 503);
+    assert_eq!(v["error"]["type"], "management_unavailable");
+    assert!(raw.contains("secret_key_env"));
+    assert!(!dir.join("state").exists(), "nothing was written");
+    assert!(t.api().init_error().is_some());
+    // config validation: an admin key needs secret_key_env
+    let cfg = vram_router::config::Config::parse(&t.text.replace("secret_key_env = \"VR_APIM_SECRET_UNSET_VAR\"", "")).unwrap();
+    assert!(cfg.validate().iter().any(|e| e.contains("secret_key_env")), "{:?}", cfg.validate());
+}
+
+#[tokio::test]
+async fn admin_ui_lists_and_deletes_api_models() {
+    let t = setup().await;
+    assert_eq!(
+        t.new_model(deployment("paid-a", "dep-1", &t.up, json!({"litellm_params": {"max_budget": 2.0, "budget_duration": "30d"}}))).await.0,
+        200
+    );
+    let admin = serve_admin(&t.rig, None).await;
+    let (s, raw): (u16, String) = {
+        let r = t.rig.http.get(format!("{admin}/admin/api/api-models")).send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    assert_eq!(s, 200);
+    assert!(!raw.contains("sk-real-secret-1"));
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["enabled"], true);
+    assert_eq!(v["data"][0]["model_info"]["id"], "dep-1");
+    let r = t.rig.http.delete(format!("{admin}/admin/api/api-models/dep-1")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(t.rig.http.delete(format!("{admin}/admin/api/api-models/dep-1")).send().await.unwrap().status(), 404);
+    assert_eq!(t.info().await["data"].as_array().unwrap().len(), 0);
+    // UI shell: the page, its route and its API
+    let html = t.rig.http.get(format!("{admin}/ui")).send().await.unwrap().text().await.unwrap();
+    for m in ["#/api-models", "api-models", "/admin/api/api-models", "buildApiModels", "updateApiModels", "access groups", "budget"] {
+        assert!(html.contains(m), "missing UI marker {m}");
+    }
+    assert!(!html.contains("http://") && !html.contains("https://"));
+    assert!(!html.contains("innerHTML"));
+}

@@ -342,13 +342,13 @@ var NAV = [
   ["Overview", [["overview", "Overview"]]],
   ["Routing", [["aliases", "Aliases"], ["models", "Models"], ["test", "Test route"]]],
   ["Activity", [["traffic", "Traffic"], ["events", "Events"]]],
-  ["Admin", [["config", "Config"], ["keys", "Keys"], ["maintenance", "Maintenance"]]]
+  ["Admin", [["config", "Config"], ["keys", "Keys"], ["api-models", "API models"], ["maintenance", "Maintenance"]]]
 ];
-var HREF = {overview: "#/overview", aliases: "#/aliases", models: "#/models", test: "#/test", traffic: "#/traffic", events: "#/events", config: "#/config", keys: "#/keys", maintenance: "#/maintenance"};
-var TITLES = {overview: "Overview", aliases: "Aliases", models: "Models", test: "Test route", traffic: "Traffic", events: "Events", config: "Config", keys: "Keys", maintenance: "Maintenance and audit"};
+var HREF = {overview: "#/overview", aliases: "#/aliases", models: "#/models", test: "#/test", traffic: "#/traffic", events: "#/events", config: "#/config", keys: "#/keys", "api-models": "#/api-models", maintenance: "#/maintenance"};
+var TITLES = {overview: "Overview", aliases: "Aliases", models: "Models", test: "Test route", traffic: "Traffic", events: "Events", config: "Config", keys: "Keys", "api-models": "API models", maintenance: "Maintenance and audit"};
 var state = {
   route: "overview", arg: "", status: null, aliases: null, error: null, stamp: 0, loading: false,
-  tm: {ttl: "2h", reason: ""}, keys: null, events: null, audit: null, maint: null, traffic: [],
+  tm: {ttl: "2h", reason: ""}, keys: null, apim: null, events: null, audit: null, maint: null, traffic: [],
   tf: {alias: "", cls: "", fb: false, auto: true, compact: false},
   cfg: {text: "", orig: "", loaded: false, report: null, applied: null, err: null, history: [], busy: false, draft: null},
   busy: {}, drawer: null, routeNow: {}, test: null, testErr: null, testAlias: "",
@@ -528,6 +528,7 @@ async function refresh() {
     state.aliases = (await api("/admin/api/aliases")).aliases;
     var r = state.route;
     await soft("keys", r === "keys" ? 0 : 10000, async function () { state.keys = await api("/admin/api/keys"); });
+    await soft("apim", r === "api-models" ? 0 : 30000, async function () { state.apim = await api("/admin/api/api-models"); });
     var live = r === "overview" || r === "events" || r === "maintenance";
     await soft("events", live ? 0 : 8000, async function () { state.events = (await api("/admin/api/events?limit=100")).events; });
     await soft("maint", live ? 0 : 8000, async function () { state.maint = await api("/admin/api/maintenance"); });
@@ -1408,6 +1409,37 @@ function updateKeys() {
   tb.appendChild(h("table", null, h("thead", null, h("tr", null, [["name", ""], ["kind", "hide-s"], ["allowed aliases", ""], ["last seen", "hide-s"], ["", ""]].map(function (x) { return h("th", {class: x[1]}, x[0]); }))),
     h("tbody", null, rows.length ? rows : h("tr", null, h("td", {colspan: 5}, empty("No keys yet."))))));
 }
+/* ===== 15b. API models (remote deployments managed through the LiteLLM-style API) ===================== */
+function money(x) { return x == null ? "n/a" : "$" + Number(x).toFixed(x < 1 ? 4 : 2); }
+function buildApiModels(root) {
+  root.appendChild(h("div", {id: "am-top"}));
+  root.appendChild(h("div", {class: "card", style: "padding:0"}, h("div", {class: "tw", id: "am-table"})));
+}
+function updateApiModels() {
+  var a = state.apim, top = clear($("am-top")), tb = clear($("am-table"));
+  if (!a) { top.appendChild(SOFTERR.apim ? h("div", {class: "banner"}, "could not load API models: " + SOFTERR.apim) : h("p", {class: "mute"}, "loading...")); return; }
+  top.appendChild(h("div", null,
+    a.enabled ? h("div", {class: "note"}, "Remote deployments are created, changed and removed by an admin client through the management API on the main listener (POST /model/new, PATCH /model/{id}/update, POST /model/delete). API keys are stored encrypted and are never shown here.")
+      : h("div", {class: "warnbox"}, "API models are not active: " + (a.error || "no admin key is configured (server.api_keys with admin = true) and no store exists yet."))));
+  var rows = (a.data || []).map(function (d) {
+    var mi = d.model_info || {}, lp = d.litellm_params || {};
+    var budget = mi.max_budget == null ? money(mi.spend) + " (no limit)" : money(mi.spend) + " / " + money(mi.max_budget);
+    return h("tr", null, h("td", null, h("strong", null, d.model_name), h("div", {class: "mute"}, mi.id)),
+      h("td", null, h("span", {class: "badge plain"}, mi.provider || "?"), " ", h("span", {class: "mute"}, String(lp.model || ""))),
+      h("td", {class: "num"}, budget), h("td", {class: "hide-s mute"}, mi.budget_reset_at ? fmtDate(Date.parse(mi.budget_reset_at)) : "no window"),
+      h("td", {class: "wrap"}, chips(mi.access_groups)),
+      h("td", {class: "hide-s " + (mi.last_error ? "" : "mute")}, mi.last_error || "none"),
+      h("td", {style: "white-space:nowrap;text-align:right"},
+        h("button", {class: "btn sm danger", onclick: function () {
+          confirmDo("Delete the API model " + d.model_name + " (" + mi.id + ")? Clients using it will get 404.", async function () {
+            try { await api("/admin/api/api-models/" + encodeURIComponent(mi.id), {method: "DELETE"}); notify(true, "API model " + d.model_name + " deleted"); } catch (e) { notify(false, "delete failed: " + e.message); }
+            STAMPS = {}; await refresh();
+          });
+        }}, "Delete")));
+  });
+  tb.appendChild(h("table", null, h("thead", null, h("tr", null, [["model", ""], ["provider", ""], ["budget used / limit", ""], ["window resets", "hide-s"], ["access groups", ""], ["last error", "hide-s"], ["", ""]].map(function (x) { return h("th", {class: x[1]}, x[0]); }))),
+    h("tbody", null, rows.length ? rows : h("tr", null, h("td", {colspan: 7}, empty("No API models yet."))))));
+}
 function aliasChoices(selected) {
   var names = ["*"].concat((state.aliases || []).map(function (a) { return a.name; })).concat(Object.keys((state.status || {}).models || {}));
   var boxes = names.map(function (n) { var c = chk(n === "*" ? "* (all aliases)" : n, selected.indexOf(n) >= 0); c.input.value = n; return c; });
@@ -1514,11 +1546,12 @@ var PAGES = {
   events: {build: buildEvents, update: updateEvents},
   config: {build: buildConfig, update: cfgUpdate},
   keys: {build: buildKeys, update: updateKeys},
+  "api-models": {build: buildApiModels, update: updateApiModels},
   maintenance: {build: buildMaintenance, update: updateMaintenance}
 };
 var BUILT = {};
 function parseHash() {
-  var m = /^#\/([a-z]+)(?:\/([^?]*))?/.exec(location.hash || "");
+  var m = /^#\/([a-z-]+)(?:\/([^?]*))?/.exec(location.hash || "");
   var r = m && PAGES[m[1]] ? m[1] : "overview";
   return {route: r, arg: m && m[2] ? decodeURIComponent(m[2]) : ""};
 }

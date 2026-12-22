@@ -449,6 +449,7 @@ impl Metrics {
         if let Ok(b) = sched.hw().mem_available_mib() {
             let _ = writeln!(o, "{pre}host_ram_available_bytes {}", b as f64 * mib);
         }
+        sched.cfg.api_models().render_metrics(&mut o);
         o
     }
 }
