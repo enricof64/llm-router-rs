@@ -32,9 +32,22 @@ pub(super) fn reload_err(e: ReloadError) -> Response {
         ReloadError::Invalid(errors) => {
             (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"ok": false, "applied": false, "errors": errors}))).into_response()
         }
-        ReloadError::NoSource => jerr(StatusCode::CONFLICT, e),
+        ReloadError::NoSource | ReloadError::Conflict(_) => jerr(StatusCode::CONFLICT, e),
         ReloadError::BadBackup | ReloadError::NotFound(_) => jerr(StatusCode::NOT_FOUND, e),
         ReloadError::Io(_) => jerr(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// Config text bodies must declare `application/json` or `application/toml`: neither is a CORS-safelisted type, so a page on
+/// another origin cannot send them without a preflight (which the admin listener never answers). `text/plain` and form types
+/// are the classic cross-site POST and are refused.
+fn require_declared_type(h: &HeaderMap) -> Result<(), Response> {
+    let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let essence = ct.split(';').next().unwrap_or("").trim();
+    if matches!(essence, "application/json" | "application/toml") {
+        Ok(())
+    } else {
+        Err(jerr(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json or application/toml"))
     }
 }
 
@@ -93,7 +106,10 @@ pub(super) async fn reload(State(a): State<Admin>, h: HeaderMap) -> Response {
 }
 
 /// No side effects: validator errors plus the structured diff against the active config.
-pub(super) async fn validate(State(a): State<Admin>, body: Bytes) -> Response {
+pub(super) async fn validate(State(a): State<Admin>, h: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = require_declared_type(&h) {
+        return r;
+    }
     match body_text(&body) {
         Ok(t) => {
             let mut r = a.st.sched.validate_text(&t);
@@ -105,6 +121,9 @@ pub(super) async fn validate(State(a): State<Admin>, body: Bytes) -> Response {
 }
 
 pub(super) async fn apply(State(a): State<Admin>, h: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = require_declared_type(&h) {
+        return r;
+    }
     let text = match body_text(&body) {
         Ok(t) => t,
         Err(r) => return r,

@@ -17,6 +17,10 @@ shutdown_drain_s = 60
 request_timeout_s = 900                  # total timeout of NON-streaming proxied requests (504 upstream_timeout); 0 = off
 upstream_header_timeout_s = 300          # request sent -> response headers, all proxied requests except streamed uploads (504); 0 = off
 default_max_tokens = 32768               # injected into chat/completions of config models without max_tokens/max_completion_tokens; 0 = off
+stream_write_timeout_s = 60              # SSE: a client that stops reading for this long is dropped and its slot/guards released; 0 = off
+max_unauth_body_bytes = 16777216         # body cap for requests without a valid key (open gateway, keyless compat clients); with keys configured, unknown/missing keys get 401 before the body is read
+header_read_timeout_s = 30               # time to receive a complete request head (slowloris; also bounds an idle keep-alive wait); 0 = off; restart to change
+# admin_allowed_origins = ["http://admin.internal:8084"]   # extra origins/hosts for mutating admin requests; default: same host only. With no admin token, Host must also be an IP, localhost or listed here
 # allow_open_admin = false               # UNSAFE: allow a non-loopback admin_listen without admin_token_env (startup is refused otherwise)
 log_ring_lines = 300                    # engine stdout/stderr lines kept in memory per backend (1..=5000) for GET /admin/api/models/{name}/logs; scrubbed of bearer tokens/keys; restart to change
 traffic_buffer = 500                     # finished-request summaries kept in memory for /admin/api/traffic (never any prompt/response content)

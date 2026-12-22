@@ -460,10 +460,10 @@ routes on `compat_listen`. Only OpenAI-compatible backends are supported. Key im
 
 **Keyless internal clients.** With `compat_auth = "none"` every request on the compat listener is marked trusted-internal (a request
 extension set by a compat middleware, turned into an internal header after any client-sent copy is stripped; never settable from the main
-listener). `authorize` then lets a request *without a bearer token* use config aliases and models only. API-model deployments, the
+listener). `authorize` then lets a request *without a bearer token* use LOCAL config aliases and models only (nothing that can reach a remote model). API-model deployments, the
 management routes (`/model/*`, `/key/*`) and the admin API still need a valid key even on the compat port; a presented key is validated
 normally; `compat_auth = "bearer"` is unchanged. `/upstream/{m}/*` is GET/HEAD only, first path segment `slots|props|metrics|health|stats`
-or `v1/models`, everything else 403, and the router's own engine credential is attached only when the caller sent an `Authorization` header.
+or `v1/models`, everything else 403 (also any `%`, backslash or dot segment in the path); remote models are never proxied raw.
 The rerank endpoint is served as `/rerank`, `/reranking`, `/v1/rerank`, `/v1/reranking` on both listeners.
 
 **Gateway policy.** `server.request_timeout_s` (900): total timeout of non-streaming proxied requests. `server.upstream_header_timeout_s` (300):
@@ -659,6 +659,9 @@ Known limits: chat/completions apply JSON `overrides`/`appends` but not the firs
 ---
 
 ## 20. Implementation status
+
+**Gateway security pass (fix/review-gateway-security; review findings 3, 5, 6, 13-17; `tests/review_gateway_sec.rs`, `tests/serve_timeouts.rs`, additions to `tests/uied.rs`):**
+(#3) a keyless trusted-internal compat client (`compat_auth = "none"`) may use a model or alias only when every model it can reach (target, fallbacks, candidates, overflow, `cpu_fallback`, followed through nested aliases) is non-remote (`gateway/preauth.rs::local_only`); everything else needs a key. `/api/models/unload/{m}` stops `gpu_exclusive` models only (403 for residents, CPU helpers, remote); `/unload` already did. (#5) `server.stream_write_timeout_s` (60, 0 = off): every chunk, keep-alive and error frame sent to an SSE client has a write deadline; a client that stopped reading is dropped and the in-flight/activity guards released. Not covered: non-SSE responses (`GuardedStream`) and audio bodies, which hyper polls only while the socket accepts data. (#6) the public router authenticates from headers before any body is read (`preauth::pre_auth`): with keys configured, no valid key = 401 (the model name is peeked only from a JSON body of at most 64 KiB, for metrics labels); keyless callers (open gateway, trusted compat) are capped at `server.max_unauth_body_bytes` (16 MiB; audio uploads exempt, the handler has its own caps); valid keys keep the large limits. This also covers chunked STT uploads (authenticated before anything is buffered). (#13) structured config edits answer 409 when the file on disk differs from the active text (reload first). (#14) `/upstream/{m}/*` refuses `%`, backslash, NUL and dot segments in the path and never proxies remote models. (#15) the shared HTTP client uses `redirect::Policy::none()`: a 3xx from an engine or provider is returned, never followed. (#16) admin mutating requests with an `Origin` must match `Host` or `server.admin_allowed_origins`; with no admin token `Host` must be an IP, `localhost` or listed (DNS rebinding); `config/apply` and `config/validate` need `Content-Type: application/json` or `application/toml` (415 otherwise; the UI sends `application/toml`). (#17) `src/serve.rs` replaces `axum::serve` with a hyper accept loop that applies `server.header_read_timeout_s` (30) and keeps graceful shutdown. **Not yet:** body-read idle timeouts for slow authenticated uploads, write deadlines for non-SSE responses, an idle timeout for HTTP/2 connections.
 
 Done and tested against mock engines: config validation; `HardwareMonitor` (mock, system+cgroup, NVML feature); `ProcessDriver` (own process group,
 group kill, log forwarding, `ready_json`), `RemoteHttpDriver`, `MockDriver`; scheduler (singleflight transactions, `try_admit` with slot reservation,

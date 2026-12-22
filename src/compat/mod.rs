@@ -95,7 +95,15 @@ fn sched_err(e: SchedError) -> Response {
     }
 }
 
+/// Config-free rule: the llama-swap compatible unload only ever stops `gpu_exclusive` models. Residents, CPU helpers and remote
+/// models are not stopped from here (an operator stop is not a crash: nothing would bring a resident back).
 async fn unload_one(State(st): State<AppState>, Path(model): Path<String>) -> Response {
+    let Some(b) = st.sched.backend(&model) else {
+        return jerr(StatusCode::NOT_FOUND, "model_not_found", format!("unknown model {model}"));
+    };
+    if b.cfg().tier != Tier::GpuExclusive {
+        return jerr(StatusCode::FORBIDDEN, "forbidden", format!("{model} is not a gpu_exclusive model: only those can be unloaded here"));
+    }
     match st.sched.stop_model(&model).await {
         Ok(()) => Json(json!({"status": "ok"})).into_response(),
         Err(e) => sched_err(e),
@@ -125,7 +133,9 @@ impl<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin> Stream for Guarded
 
 /// Engine paths the passthrough may reach (first path segment, or the `v1/models` prefix): read-only introspection.
 fn upstream_path_allowed(path: &str) -> bool {
-    if path.split('/').any(|s| s == "..") {
+    // The path arrives percent-decoded once and is pasted into a URL that the client library normalises again: a `%` or a
+    // backslash (an encoded dot/slash that survived the first decoding) and any dot segment are refused outright.
+    if path.contains(['%', '\\', '\0']) || path.split('/').any(|s| s == ".." || s == ".") {
         return false;
     }
     let first = path.split('/').next().unwrap_or("");
@@ -140,6 +150,10 @@ async fn upstream(State(st): State<AppState>, Path((model, path)): Path<(String,
     let Some(b) = st.sched.backend(&model) else {
         return jerr(StatusCode::NOT_FOUND, "model_not_found", format!("unknown model {model}"));
     };
+    if b.cfg().tier == Tier::Remote {
+        // A raw passthrough would carry the router's provider credential to a path of the caller's choosing.
+        return jerr(StatusCode::FORBIDDEN, "forbidden", "remote models are not proxied raw");
+    }
     let guard = match b.try_admit(false) {
         Admit::Admitted(g) => g,
         _ => return jerr(StatusCode::SERVICE_UNAVAILABLE, "not_ready", format!("{model} is not running")),
@@ -187,4 +201,21 @@ async fn upstream(State(st): State<AppState>, Path((model, path)): Path<(String,
         resp = resp.header(k, v);
     }
     resp.body(Body::from_stream(Guarded { inner: Box::pin(up.bytes_stream()), _g: (guard, act) })).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upstream_path_allowed;
+
+    #[test]
+    fn upstream_paths_reject_dots_percent_and_foreign_prefixes() {
+        for ok in ["slots", "slots/0", "props", "metrics", "health", "v1/models", "v1/models/x"] {
+            assert!(upstream_path_allowed(ok), "{ok}");
+        }
+        for bad in
+            ["slots/../x", "slots/./x", "..", "slots/%2e%2e/x", "slots/%252e%252e/x", "slots\\x", "chat/completions", "v1/chat/completions"]
+        {
+            assert!(!upstream_path_allowed(bad), "{bad}");
+        }
+    }
 }

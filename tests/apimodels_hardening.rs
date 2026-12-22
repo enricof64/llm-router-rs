@@ -95,7 +95,7 @@ impl T {
     async fn admin(&self, m: reqwest::Method, path: &str, body: Option<String>) -> (u16, String) {
         let mut rb = self.rig.http.request(m, format!("{}{path}", self.admin_url));
         if let Some(b) = body {
-            rb = rb.body(b);
+            rb = rb.header("content-type", "application/toml").body(b);
         }
         let r = rb.send().await.unwrap();
         (r.status().as_u16(), r.text().await.unwrap())

@@ -250,7 +250,11 @@ pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
             request_timeout_s,
             upstream_header_timeout_s,
             default_max_tokens,
-            allow_open_admin
+            allow_open_admin,
+            stream_write_timeout_s,
+            admin_allowed_origins,
+            max_unauth_body_bytes,
+            header_read_timeout_s
         ]
     );
     d.hardware_changed =
@@ -276,6 +280,7 @@ pub fn restart_required(boot: &Config, new: &Config) -> Vec<String> {
         "state_dir",
         "secret_key_env",
         "allow_open_admin",
+        "header_read_timeout_s",
     ];
     for f in &d.server_changed {
         if server_restart.contains(&f.as_str()) {

@@ -22,6 +22,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
 # `rustls-tls-webpki-roots`: upstream `wss://` with the same rustls/ring stack as reqwest; the default connector trusts the webpki roots.
 tokio-tungstenite = { version = "=0.29.0", features = ["rustls-tls-webpki-roots"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 tower-http = { version = "0.6", features = ["trace"] }
 reqwest = { version = "0.12", default-features = false, features = ["stream", "multipart", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

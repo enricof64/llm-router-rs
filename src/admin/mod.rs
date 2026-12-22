@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub(crate) mod audit;
 mod config_api;
+mod csrf;
 mod edit;
 mod ops;
 mod stats;
@@ -66,7 +67,8 @@ pub fn router_with_token(st: AppState, token: Option<String>) -> Router {
         .route("/admin/api/test-mode", get(ops::test_mode_get).post(ops::test_mode_set))
         .route("/admin/api/api-models", get(api_models_list))
         .route("/admin/api/api-models/{id}", axum::routing::delete(api_models_delete))
-        .route_layer(middleware::from_fn_with_state(a.clone(), auth));
+        .route_layer(middleware::from_fn_with_state(a.clone(), auth))
+        .route_layer(middleware::from_fn_with_state(a.clone(), csrf::guard));
     Router::new().route("/ui", get(ui)).merge(api).with_state(a)
 }
 

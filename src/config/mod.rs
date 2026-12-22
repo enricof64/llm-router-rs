@@ -133,6 +133,21 @@ pub struct Server {
     /// UNSAFE: allow a non-loopback `admin_listen` without `admin_token_env` (the admin API would be open to the network).
     #[serde(default)]
     pub allow_open_admin: bool,
+    /// Per-chunk write deadline of a streamed (SSE) response: a client that stops reading for this long is dropped and its
+    /// slot / activity guards are released. 0 = off.
+    #[serde(default = "d_stream_write")]
+    pub stream_write_timeout_s: u64,
+    /// Origins (`scheme://host[:port]`) or bare hosts besides the admin listener's own host that may send mutating admin
+    /// requests (and, with no admin token, be addressed in `Host`). Default empty = same host only.
+    #[serde(default)]
+    pub admin_allowed_origins: Vec<String>,
+    /// Body cap of requests that carry no valid API key (open gateway, trusted keyless compat clients). Requests with an
+    /// invalid or missing key while keys are configured are refused before the body is read.
+    #[serde(default = "d_unauth_body")]
+    pub max_unauth_body_bytes: u64,
+    /// Time a client has to send the complete request head (also bounds an idle keep-alive connection). 0 = off.
+    #[serde(default = "d_header_read")]
+    pub header_read_timeout_s: u64,
 }
 
 impl Server {
@@ -632,6 +647,15 @@ impl Config {
     }
 }
 
+fn d_stream_write() -> u64 {
+    60
+}
+fn d_unauth_body() -> u64 {
+    16 * 1024 * 1024
+}
+fn d_header_read() -> u64 {
+    30
+}
 fn d_header_timeout() -> u64 {
     300
 }

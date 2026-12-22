@@ -1,6 +1,6 @@
 use clap::Parser;
 use std::sync::{Arc, atomic::AtomicU64};
-use vram_router::{compat, config::Config, drivers, gateway, hardware, scheduler::Scheduler};
+use vram_router::{compat, config::Config, drivers, gateway, hardware, scheduler::Scheduler, serve::serve};
 
 #[derive(Parser)]
 #[command(version, about = "VRAM-aware model router")]
@@ -92,28 +92,28 @@ async fn main() -> anyhow::Result<()> {
     let shutdown = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
         let _ = rx.wait_for(|v| *v).await;
     };
-    let a = axum::serve(main_l, gateway::public_router(st.clone())).with_graceful_shutdown(shutdown(stop_rx.clone()));
-    let b = axum::serve(admin_l, gateway::admin_router(st.clone())).with_graceful_shutdown(shutdown(stop_rx.clone()));
+    let hr = (cfg.server.header_read_timeout_s > 0).then(|| std::time::Duration::from_secs(cfg.server.header_read_timeout_s));
+    let a = serve(main_l, gateway::public_router(st.clone()), hr, shutdown(stop_rx.clone()));
+    let b = serve(admin_l, gateway::admin_router(st.clone()), hr, shutdown(stop_rx.clone()));
     let c = async {
-        match compat_l {
-            Some(l) => axum::serve(l, compat::compat_router(st)).with_graceful_shutdown(shutdown(stop_rx)).into_future().await,
-            None => Ok(()),
+        if let Some(l) = compat_l {
+            serve(l, compat::compat_router(st), hr, shutdown(stop_rx)).await
         }
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut serve = Box::pin(async { tokio::try_join!(a.into_future(), b.into_future(), c) });
+    let mut serving = Box::pin(async { tokio::join!(a, b, c) });
     // On a signal the listeners are NOT dropped: they stop accepting (graceful shutdown) and finish the requests in flight
     // while the scheduler drains and stops the backends, so no client is cut off mid-stream.
     let mut served = false;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
-        r = &mut serve => { served = true; r?; }
+        _ = &mut serving => { served = true; }
     }
     let _ = stop_tx.send(true);
     let drain = std::time::Duration::from_secs(sched.cfg.current().server.shutdown_drain_s);
     let finish_serving = async {
-        if !served && tokio::time::timeout(drain + std::time::Duration::from_secs(1), &mut serve).await.is_err() {
+        if !served && tokio::time::timeout(drain + std::time::Duration::from_secs(1), &mut serving).await.is_err() {
             tracing::warn!("connections still open after the shutdown deadline: closing them");
         }
     };

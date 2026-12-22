@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod guards;
 pub mod headers;
+pub mod preauth;
 pub mod responses;
 pub mod rewrite;
 pub mod session;
@@ -49,7 +50,12 @@ impl AppState {
     /// hot reload reaches the gateway too. The resolver is built per request from the request's snapshot.
     pub fn new(_cfg: impl Into<ConfigHandle>, sched: Arc<Scheduler>) -> Self {
         // No total timeout: streams can be long. Connect timeout only (per-phase timeouts: ARCHITECTURE §19 rule 3).
-        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().unwrap();
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            // Provider/engine redirects are never followed: a 3xx must not move a request (and its credential headers) elsewhere.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
         Self { cfg: sched.cfg.clone(), metrics: sched.metrics.clone(), api: sched.cfg.api_models(), sched, http, audio: Default::default() }
     }
 }
@@ -73,7 +79,8 @@ pub fn public_router(st: AppState) -> Router {
         .route("/v1/models", get(models))
         .merge(crate::apimodels::mgmt::routes())
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
-        .layer(DefaultBodyLimit::max(limit));
+        .layer(DefaultBodyLimit::max(limit))
+        .layer(axum::middleware::from_fn_with_state(st.clone(), preauth::pre_auth));
     if boot.server.metrics_public {
         r = r.route("/metrics", get(|State(st): State<AppState>| async move { metrics_response(&st) }));
     }
@@ -188,9 +195,9 @@ pub(crate) fn find_token<'a>(cfg: &'a Config, tok: &str) -> Option<(&'a crate::c
 
 /// None = allowed.
 pub(crate) fn authorize(cfg: &Config, h: &HeaderMap, alias: &str) -> Option<Response> {
-    // Keyless trusted-internal callers (compat listener, `compat_auth = "none"`) may use config aliases/models only: never API
+    // Keyless trusted-internal callers (compat listener, `compat_auth = "none"`) may use LOCAL config aliases/models only (never remote models or aliases reaching one), never API
     // models (they go through `authorize_groups`), never management routes. A presented key is validated normally.
-    if h.contains_key(TRUSTED_HDR) && bearer(h).is_none() && (cfg.aliases.contains_key(alias) || cfg.models.contains_key(alias)) {
+    if h.contains_key(TRUSTED_HDR) && bearer(h).is_none() && preauth::local_only(cfg, alias) {
         return None;
     }
     authorize_groups(cfg, h, alias, &[])

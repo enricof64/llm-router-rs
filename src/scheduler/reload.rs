@@ -87,6 +87,9 @@ pub enum ReloadError {
     /// A structured edit named an alias/model/key that does not exist.
     #[error("{0}")]
     NotFound(String),
+    /// A structured edit found the config file different from the active text (hand edit not reloaded yet).
+    #[error("{0}")]
+    Conflict(String),
 }
 
 /// Result of a structured edit: the dry-run preview, or the applied reload report.
@@ -168,6 +171,17 @@ impl Scheduler {
         let path = self.source_path()?;
         let _l = self.cfg.meta.lock.lock().await;
         let base = self.config_text().ok_or(ReloadError::NoSource)?;
+        // An edit rewrites the whole file from the ACTIVE text: a hand edit that was never reloaded would silently vanish
+        // (it would survive only in the `.bak-*` copy). Refuse and make the operator reload (or discard) it first.
+        match std::fs::read_to_string(&path) {
+            Ok(on_disk) if on_disk == base => {}
+            Ok(_) => {
+                return Err(ReloadError::Conflict(
+                    "the config file changed on disk since it was loaded: reload it (POST /admin/api/config/reload or SIGHUP) before editing".into(),
+                ));
+            }
+            Err(e) => return Err(ReloadError::Io(format!("{}: {e}", path.display()))),
+        }
         let new_text = edit(&base)?;
         if dry_run {
             return Ok(EditOutcome::Preview(self.validate_text(&new_text)));

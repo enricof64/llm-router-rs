@@ -409,7 +409,7 @@ function actor() { try { return sessionStorage.getItem("vr_actor") || ""; } catc
 async function api(path, opts) {
   opts = opts || {};
   var headers = {};
-  if (opts.text != null) headers["Content-Type"] = "text/plain";
+  if (opts.text != null) headers["Content-Type"] = "application/toml";
   else if (opts.body !== undefined) headers["Content-Type"] = "application/json";
   if (token()) headers["Authorization"] = "Bearer " + token();
   if (actor()) headers["x-admin-actor"] = actor();
