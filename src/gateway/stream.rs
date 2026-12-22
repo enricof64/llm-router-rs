@@ -8,7 +8,7 @@ use super::{AppState, Attempt, dispatch, resolve_err};
 use crate::config::Priority;
 use crate::metrics::Trace;
 use crate::resolver::RouteCtx;
-use crate::scheduler::{ActivityGuard, BackendState};
+use crate::scheduler::{ActivityGuard, Admit, Slots};
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
@@ -139,14 +139,18 @@ pub async fn route(
     let idle = Duration::from_secs(cfg.server.stream_idle_timeout_s.max(1));
     let wt = write_timeout(&cfg);
     let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(16);
-    // Fast path: the primary is Hot and (for ride aliases, which never swap) has a free slot. Nothing to wait for.
-    let fast = st.sched.backend(&resolved.backend).is_some_and(|b| {
-        b.state() == BackendState::Hot
-            && (if resolved.ride { b.in_flight() < b.cfg().slots() } else { b.cfg().slot_limit().is_none_or(|l| b.in_flight() < l) })
+    // Fast path: the primary is Hot and (for ride aliases, which never swap) has a free slot. Nothing to wait for. The slot is
+    // claimed atomically here (claim, then dispatch with the claim) so two requests cannot both pass a free-slot check for one
+    // slot; the loser sees `SlotsFull` and takes the queued path below, which sends keep-alives while it waits.
+    let slots = if resolved.ride { Slots::Ride } else { Slots::Ordinary };
+    let claim = st.sched.backend(&resolved.backend).and_then(|b| match b.try_admit_slots(slots) {
+        Admit::Admitted(g) => Some(g),
+        _ => None,
     });
+    let fast = claim.is_some();
     // Test mode never starts a model: skip the keep-alive path (it exists to wait for a start) so a cold model gets the plain 503.
     if fast || st.sched.test_mode_on() {
-        return match dispatch(&st, &cfg, &headers, &v, path, &model, prio, est).await {
+        return match dispatch(&st, &cfg, &headers, &v, path, &model, prio, est, claim).await {
             Ok((up, att, alias)) => fast_response(up, att, &alias, act, tx, rx, idle, wt, tr),
             Err(r) => fail_trace(tr, r),
         };
@@ -159,7 +163,7 @@ pub async fn route(
         async move {
             let _act = act;
             let mut tr = tr;
-            let disp = dispatch(&st, &cfg, &headers, &v, path, &model, prio, est);
+            let disp = dispatch(&st, &cfg, &headers, &v, path, &model, prio, est, None);
             tokio::pin!(disp);
             let mut tick = tokio::time::interval(interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

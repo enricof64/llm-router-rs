@@ -89,6 +89,9 @@ pub struct Backend {
     suppressed: AtomicBool,
     /// Admissions since the last transaction started: lets the transaction hold the pool until its waiters got in.
     claims: AtomicUsize,
+    /// Requests currently inside `acquire_for` (waiting for the transaction or a slot): when this drops to zero the claim
+    /// grace has nobody left to wait for (every waiter claimed or disconnected), so the pool is released at once.
+    seekers: AtomicUsize,
     /// Bumped on every intentional start/stop so a crash supervisor can tell its own generation is over.
     epoch: AtomicU64,
     epoch_notify: Notify,
@@ -130,6 +133,28 @@ pub struct InFlightGuard {
     backend: Arc<Backend>,
 }
 
+impl InFlightGuard {
+    pub fn backend_name(&self) -> &str {
+        &self.backend.name
+    }
+}
+
+/// Counts a request inside `acquire_for`; dropped on every exit, a cancelled (disconnected) request included.
+struct Seeker(Arc<Backend>);
+
+impl Seeker {
+    fn new(b: &Arc<Backend>) -> Self {
+        b.seekers.fetch_add(1, Ordering::SeqCst);
+        Self(b.clone())
+    }
+}
+
+impl Drop for Seeker {
+    fn drop(&mut self) {
+        self.0.seekers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.backend.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -150,6 +175,7 @@ impl Backend {
             notify: Notify::new(),
             suppressed: AtomicBool::new(false),
             claims: AtomicUsize::new(0),
+            seekers: AtomicUsize::new(0),
             epoch: AtomicU64::new(0),
             epoch_notify: Notify::new(),
             last_error: Mutex::new(None),
@@ -588,7 +614,11 @@ impl Scheduler {
                             let deadline = Instant::now() + Duration::from_millis(1500);
                             // Waiters beyond an explicit slot limit queue for a slot after the transaction: not awaited here.
                             let waiters = b.cfg().slot_limit().map_or(waiters, |l| waiters.min(l));
-                            while b.claims.load(Ordering::SeqCst) < waiters && Instant::now() < deadline {
+                            // Nobody left inside `acquire_for` (all claimed or disconnected): nothing to wait for.
+                            while b.claims.load(Ordering::SeqCst) < waiters
+                                && b.seekers.load(Ordering::SeqCst) > 0
+                                && Instant::now() < deadline
+                            {
                                 tokio::time::sleep(Duration::from_millis(5)).await;
                             }
                         }
@@ -705,6 +735,7 @@ impl Scheduler {
     ) -> Result<(InFlightGuard, u64), SchedError> {
         let b = self.backend(name).ok_or_else(|| SchedError::Unknown(name.into()))?;
         let _queued = self.metrics.queue_guard(name, prio == Priority::Interactive);
+        let _seeker = Seeker::new(&b);
         let mut total = 0;
         for _ in 0..8 {
             if ride {
