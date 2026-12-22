@@ -182,6 +182,7 @@ impl Config {
                 w.push(format!("model {n}: park = {:?} is ignored (stop is used) until park_verified = true", m.park.unwrap()));
             }
         }
+        w.extend(self.ops_warnings());
         w
     }
 
@@ -245,7 +246,7 @@ upstream_model="m"
         c.models.get_mut("m").unwrap().driver = DriverKind::CapyFlash;
         assert!(c.warnings().iter().any(|x| x.contains("unload-endpoints")));
         c.models.get_mut("m").unwrap().args = vec!["--unload-endpoints".into()];
-        assert!(c.warnings().is_empty());
+        assert!(!c.warnings().iter().any(|x| x.contains("unload-endpoints")));
     }
     #[test]
     fn detects_problems() {
