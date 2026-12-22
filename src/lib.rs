@@ -9,5 +9,6 @@ pub mod gateway;
 pub mod hardware;
 pub mod helper;
 pub mod metrics;
+pub mod providers;
 pub mod resolver;
 pub mod scheduler;
