@@ -121,23 +121,29 @@ fn lookup<'a>(st: &'a HelperState, alias: &str, verb: Verb) -> Result<&'a Contai
     }
 }
 
-/// Run the docker CLI with a fixed argv. Returns stdout on success, stderr text on failure.
-async fn docker(bin: &str, args: Vec<String>) -> Result<String, String> {
-    let bin = bin.to_string();
-    tokio::task::spawn_blocking(move || {
-        let out = std::process::Command::new(&bin)
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("spawn {bin}: {e}"))?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+/// Bound for the quick docker verbs (`inspect`, `start`); `stop` adds its own `-t` seconds on top.
+const DOCKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Run the docker CLI with a fixed argv. Returns stdout on success, stderr text on failure. A hung daemon cannot pile up
+/// blocked threads: the call is async, bounded by `timeout`, and the child is killed when the future is dropped.
+async fn docker(bin: &str, args: Vec<String>, timeout: std::time::Duration) -> Result<String, String> {
+    let child = tokio::process::Command::new(bin)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("spawn {bin}: {e}"))?;
+    let out = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| format!("{bin} timed out after {}s", timeout.as_secs_f32()))?
+        .map_err(|e| format!("{bin}: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
 }
 
 /// `docker inspect` mapped to `{status, health}`. Format output is `<status>|<health or empty>`.
@@ -148,7 +154,8 @@ async fn inspect(st: &HelperState, alias: &str, rule: &ContainerRule) -> Result<
         "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}".into(),
         rule.name.clone(),
     ];
-    let out = docker(&st.cfg.docker_bin, args).await.map_err(|e| err(StatusCode::BAD_GATEWAY, format!("inspect failed: {e}")))?;
+    let out =
+        docker(&st.cfg.docker_bin, args, DOCKER_TIMEOUT).await.map_err(|e| err(StatusCode::BAD_GATEWAY, format!("inspect failed: {e}")))?;
     let (s, h) = out.split_once('|').unwrap_or((out.as_str(), ""));
     let status = match s {
         "running" | "exited" | "restarting" | "created" | "paused" | "removing" | "dead" => s,
@@ -173,7 +180,7 @@ async fn start(State(st): State<Arc<HelperState>>, h: HeaderMap, Path(alias): Pa
     let rule = lookup(&st, &alias, Verb::Start)?;
     tracing::info!(%alias, container = %rule.name, "start");
     // `docker start` on a running container succeeds, so the verb is idempotent.
-    docker(&st.cfg.docker_bin, vec!["start".into(), rule.name.clone()])
+    docker(&st.cfg.docker_bin, vec!["start".into(), rule.name.clone()], DOCKER_TIMEOUT)
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("start failed: {e}")))?;
     inspect(&st, &alias, rule).await.map(Json)
@@ -198,9 +205,13 @@ async fn stop(
     }
     .min(st.cfg.max_stop_timeout_s);
     tracing::info!(%alias, container = %rule.name, timeout_s = secs, "stop");
-    docker(&st.cfg.docker_bin, vec!["stop".into(), "-t".into(), secs.to_string(), rule.name.clone()])
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("stop failed: {e}")))?;
+    docker(
+        &st.cfg.docker_bin,
+        vec!["stop".into(), "-t".into(), secs.to_string(), rule.name.clone()],
+        DOCKER_TIMEOUT + std::time::Duration::from_secs(secs),
+    )
+    .await
+    .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("stop failed: {e}")))?;
     inspect(&st, &alias, rule).await.map(Json)
 }
 
@@ -241,4 +252,20 @@ pub async fn serve_until(
     let r = axum::serve(listener, router(st)).with_graceful_shutdown(shutdown).await;
     let _ = std::fs::remove_file(socket);
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Audit-2 #16: a hung docker CLI is cut by the timeout instead of blocking forever.
+    #[tokio::test]
+    async fn docker_call_times_out() {
+        let t = Instant::now();
+        let e = docker("sleep", vec!["30".into()], Duration::from_millis(300)).await.unwrap_err();
+        assert!(e.contains("timed out"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert_eq!(docker("echo", vec!["hi".into()], Duration::from_secs(5)).await.unwrap(), "hi");
+    }
 }
