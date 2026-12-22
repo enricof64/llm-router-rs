@@ -41,7 +41,7 @@ impl EngineSleepDriver {
     }
 
     /// POST `body` to `path`. 409 = a request or transition is running, 503 = no RAM / not loaded / engine failure,
-    /// 501 = the engine cannot suspend. A 200 whose JSON names a different `status` than `want` is a failure.
+    /// 501 = the engine cannot suspend. A 200 is only accepted when its JSON carries exactly `status == want`; anything else is a failure.
     async fn post(&self, path: &str, body: &serde_json::Value, want: &str, timeout: Duration) -> DriverResult<()> {
         let r = self
             .http
@@ -54,10 +54,16 @@ impl EngineSleepDriver {
         let code = r.status().as_u16();
         match code {
             200..=299 => {
+                // Only an explicit, exactly matching acknowledgement counts. An empty body, invalid JSON, `{}` or a non-string
+                // `status` leaves the engine in an unknown state (it may still hold its VRAM): an ambiguous failure, which the
+                // scheduler resolves by stopping the process.
                 let v = r.json::<serde_json::Value>().await.ok();
                 match v.as_ref().and_then(|v| v.get("status")).and_then(|s| s.as_str()) {
-                    Some(s) if s != want => Err(DriverError::Failed(format!("{} POST {path}: status {s:?}, expected {want:?}", self.name))),
-                    _ => Ok(()),
+                    Some(s) if s == want => Ok(()),
+                    Some(s) => Err(DriverError::Failed(format!("{} POST {path}: status {s:?}, expected {want:?}", self.name))),
+                    None => {
+                        Err(DriverError::Failed(format!("{} POST {path}: no valid `status` acknowledgement, expected {want:?}", self.name)))
+                    }
                 }
             }
             409 => Err(DriverError::Busy(format!("{} POST {path}: busy", self.name))),
