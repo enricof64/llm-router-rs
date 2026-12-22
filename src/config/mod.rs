@@ -680,4 +680,15 @@ mod tests {
             assert!(cfg.aliases.contains_key(a), "missing alias {a}");
         }
     }
+
+    #[test]
+    fn non_finite_voice_timeouts_are_rejected() {
+        for bad in [f64::INFINITY, f64::NAN, -1.0] {
+            let mut cfg = Config::parse(include_str!("../../config.example.toml")).unwrap();
+            cfg.models.get_mut("whisper-cpp").unwrap().request_timeout_base_s = bad;
+            let mut e = Vec::new();
+            cfg.validate_voice(&mut e);
+            assert!(!e.is_empty(), "{bad} must be rejected");
+        }
+    }
 }

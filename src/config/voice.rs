@@ -16,8 +16,9 @@ impl Config {
             for (k, v) in &m.response_headers {
                 header_ok(n, k, v, "model", e);
             }
-            if m.request_timeout_base_s < 0.0 || m.request_timeout_per_audio_s < 0.0 || m.fallback_max_audio_s < 0.0 {
-                e.push(format!("model {n}: timeouts and fallback_max_audio_s must not be negative"));
+            let bad = |v: f64| !v.is_finite() || v < 0.0;
+            if bad(m.request_timeout_base_s) || bad(m.request_timeout_per_audio_s) || bad(m.fallback_max_audio_s) {
+                e.push(format!("model {n}: timeouts and fallback_max_audio_s must be finite and not negative"));
             }
             if m.api == ModelApi::FormTts {
                 match &m.form_tts {
