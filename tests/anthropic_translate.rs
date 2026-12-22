@@ -395,7 +395,12 @@ fn response_thinking() {
     assert_eq!(o["choices"][0]["message"]["reasoning_content"], "Let me think. More.");
     assert_eq!(o["choices"][0]["message"]["content"], "42");
     assert_eq!(o["usage"]["completion_tokens_details"]["reasoning_tokens"], 5);
-    assert!(!o.to_string().contains("EqQB"), "signature must not leak");
+    // signed blocks travel in `thinking_blocks` (never in reasoning_content / content), in order
+    let tb = o["choices"][0]["message"]["thinking_blocks"].as_array().unwrap();
+    assert_eq!(tb.len(), 3);
+    assert_eq!(tb[0], json!({"type":"thinking","thinking":"Let me think.","signature":"EqQB"}));
+    assert_eq!(tb[1], json!({"type":"redacted_thinking","data":"abc"}));
+    assert!(!o["choices"][0]["message"]["reasoning_content"].to_string().contains("EqQB"));
 }
 
 #[test]
@@ -644,7 +649,13 @@ fn stream_tools_and_thinking() {
     assert!(done);
     let reasoning: String = f.iter().filter_map(|c| c["choices"][0]["delta"]["reasoning_content"].as_str()).collect();
     assert_eq!(reasoning, "I should call tools.");
-    assert!(!whole.contains("EqQBCgIY"), "signature must not leak");
+    // the signature appears only inside the whole `thinking_blocks` chunk, never in reasoning/content
+    assert!(!reasoning.contains("EqQBCgIY"));
+    let sigs = f
+        .iter()
+        .filter(|c| c["choices"][0]["delta"]["thinking_blocks"][0]["signature"].as_str().is_some_and(|s| s.starts_with("EqQBCgIY")))
+        .count();
+    assert_eq!(sigs, 1);
     let text: String = f.iter().filter_map(|c| c["choices"][0]["delta"]["content"].as_str()).collect();
     assert_eq!(text, "Okay.");
     // tool calls: indexes 0 and 1, args concatenate to valid JSON, empty-args call gets {}
@@ -789,4 +800,143 @@ fn request_output_always_serializes_to_valid_json_roundtrip() {
     let v = req(tool_round_trip());
     let s = serde_json::to_string(&v).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&s).unwrap(), v);
+}
+
+// ---------------------------------------------------------------- thinking round trip
+// Rules: https://platform.claude.com/docs/en/build-with-claude/thinking/reference/tool-use and
+// .../thinking/reference/blocks (blocks first, unchanged, redacted ones included, signature opaque).
+
+fn adaptive() -> Options {
+    Options { thinking: ThinkingMode::Adaptive, ..Options::default() }
+}
+
+fn tool_history(thinking_blocks: Value) -> Value {
+    let mut asst = json!({"role":"assistant","content":"Checking.","tool_calls":[
+        {"id":"toolu_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]});
+    if !thinking_blocks.is_null() {
+        asst["thinking_blocks"] = thinking_blocks;
+        asst["reasoning_content"] = json!("plain text copy");
+    }
+    json!({"reasoning_effort":"medium","temperature":0.2,"top_p":0.5,"messages":[
+        {"role":"user","content":"Weather in Paris?"}, asst,
+        {"role":"tool","tool_call_id":"toolu_1","content":"20C"}]})
+}
+
+#[test]
+fn single_turn_response_exposes_signed_block() {
+    let a = json!({"id":"msg_1","content":[
+        {"type":"thinking","thinking":"hmm","signature":"SIG1"},{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{}});
+    let m = &from_response_at(&a, "m", 0)["choices"][0]["message"];
+    assert_eq!(m["reasoning_content"], "hmm");
+    assert_eq!(m["thinking_blocks"], json!([{"type":"thinking","thinking":"hmm","signature":"SIG1"}]));
+}
+
+#[test]
+fn tool_turn_round_trip_puts_blocks_first_unchanged() {
+    let a = json!({"id":"msg_2","content":[
+        {"type":"thinking","thinking":"","signature":"SIGA"},
+        {"type":"redacted_thinking","data":"ENC"},
+        {"type":"text","text":"Checking."},
+        {"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"Paris"}}],"stop_reason":"tool_use","usage":{}});
+    let m = from_response_at(&a, "m", 0)["choices"][0]["message"].clone();
+    // the client echoes the assistant message as it got it
+    let body = json!({"reasoning_effort":"medium","messages":[
+        {"role":"user","content":"Weather?"}, m, {"role":"tool","tool_call_id":"toolu_1","content":"20C"}]});
+    let (r, notes) = to_request_notes(&body, "m", &adaptive()).unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(r["thinking"], json!({"type":"adaptive"}));
+    let c = r["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(c[0], json!({"type":"thinking","thinking":"","signature":"SIGA"}));
+    assert_eq!(c[1], json!({"type":"redacted_thinking","data":"ENC"}));
+    assert_eq!(c[2]["type"], "text");
+    assert_eq!(c[3]["type"], "tool_use");
+    assert_eq!(c.len(), 4);
+}
+
+#[test]
+fn missing_blocks_with_thinking_and_tool_history_disables_thinking() {
+    let (r, notes) = to_request_notes(&tool_history(Value::Null), "m", &adaptive()).unwrap();
+    assert_eq!(notes, vec![NOTE_THINKING_DISABLED_MISSING_BLOCKS]);
+    assert!(r.get("thinking").is_none() && r.get("output_config").is_none());
+    // sampling is no longer suppressed once thinking is off
+    assert_eq!(r["temperature"], 0.2);
+    assert_eq!(r["top_p"], 0.5);
+    // budget mode degrades the same way
+    let (r, notes) = to_request_notes(&tool_history(Value::Null), "m", &Options::default()).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert!(r.get("thinking").is_none());
+    // reasoning_content text alone is never replayed
+    assert!(!r["messages"][1]["content"].to_string().contains("plain text copy"));
+}
+
+#[test]
+fn malformed_blocks_are_dropped_as_a_whole() {
+    // a thinking block without a signature cannot be replayed: all-or-nothing, then degrade
+    let bad = json!([{"type":"thinking","thinking":"x","signature":"S"},{"type":"thinking","thinking":"y"}]);
+    let (r, notes) = to_request_notes(&tool_history(bad), "m", &adaptive()).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert!(r.get("thinking").is_none());
+    assert_eq!(r["messages"][1]["content"][0]["type"], "text");
+}
+
+#[test]
+fn blocks_kept_with_thinking_and_sampling_still_suppressed() {
+    let good = json!([{"type":"thinking","thinking":"t","signature":"S"}]);
+    let (r, notes) = to_request_notes(&tool_history(good), "m", &Options::default()).unwrap();
+    assert!(notes.is_empty());
+    assert_eq!(r["thinking"]["type"], "enabled");
+    assert!(r.get("temperature").is_none() && r.get("top_p").is_none());
+    assert_eq!(r["messages"][1]["content"][0], json!({"type":"thinking","thinking":"t","signature":"S"}));
+}
+
+#[test]
+fn blocks_stripped_when_thinking_is_off_and_old_turns_without_blocks_are_fine() {
+    let good = json!([{"type":"thinking","thinking":"t","signature":"S"}]);
+    let mut body = tool_history(good);
+    body.as_object_mut().unwrap().remove("reasoning_effort");
+    let r = to_request_with(&body, "m", &adaptive()).unwrap();
+    assert!(r.get("thinking").is_none());
+    assert_eq!(r["messages"][1]["content"][0]["type"], "text");
+    // a finished earlier tool loop without blocks, then a new user question: no degradation
+    let body = json!({"reasoning_effort":"low","messages":[
+        {"role":"user","content":"a"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"t","type":"function","function":{"name":"f","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"t","content":"r"},
+        {"role":"assistant","content":"done"},
+        {"role":"user","content":"next question"}]});
+    let (r, notes) = to_request_notes(&body, "m", &adaptive()).unwrap();
+    assert!(notes.is_empty() && r["thinking"]["type"] == "adaptive");
+}
+
+#[test]
+fn stream_thinking_signature_and_redacted_blocks_surface_whole() {
+    let s = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\",\"usage\":{\"input_tokens\":1}}}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Plan \"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"it.\"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"AB\"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"CD\"}}\n\n\
+data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"ENC\"}}\n\n\
+data: {\"type\":\"content_block_stop\",\"index\":1}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"f\",\"input\":{}}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n\
+data: {\"type\":\"content_block_stop\",\"index\":2}\n\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":4}}\n\n\
+data: {\"type\":\"message_stop\"}\n\n";
+    let whole = run(s, 100_000, false);
+    assert_eq!(whole, run(s, 1, false), "chunking must not change the output");
+    let (f, done) = frames(&whole);
+    assert!(done);
+    let reasoning: String = f.iter().filter_map(|c| c["choices"][0]["delta"]["reasoning_content"].as_str()).collect();
+    assert_eq!(reasoning, "Plan it.");
+    let blocks: Vec<Value> = f.iter().filter_map(|c| c["choices"][0]["delta"]["thinking_blocks"].as_array()).flatten().cloned().collect();
+    assert_eq!(
+        blocks,
+        vec![json!({"type":"thinking","thinking":"Plan it.","signature":"ABCD"}), json!({"type":"redacted_thinking","data":"ENC"})]
+    );
+    // accumulating the stream the way a client would yields something replayable
+    let msg = json!({"role":"assistant","content":"x","thinking_blocks":blocks});
+    let r = to_request_with(&json!({"reasoning_effort":"low","messages":[{"role":"user","content":"q"},msg]}), "m", &adaptive()).unwrap();
+    assert_eq!(r["messages"][1]["content"][1]["data"], "ENC");
 }

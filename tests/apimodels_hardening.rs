@@ -101,7 +101,7 @@ impl T {
         (r.status().as_u16(), r.text().await.unwrap())
     }
     async fn model(&self, id: &str, base: &str, provider: &str, extra: Value) -> (u16, Value, String) {
-        let mut p = json!({"model": format!("{provider}/up-id"), "api_key": "sk-real-secret-1", "api_base": base,
+        let mut p = json!({"model": format!("{provider}/up-id"), "api_key": "sk-real-secret-1", "api_base": base, "allow_custom_api_base": true,
             "input_cost_per_token": 1e-5, "output_cost_per_token": 2e-5,
             "cache_read_input_token_cost": 1e-6, "cache_creation_input_token_cost": 1.25e-5});
         for (k, v) in extra.as_object().cloned().unwrap_or_default() {

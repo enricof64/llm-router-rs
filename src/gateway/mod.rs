@@ -81,7 +81,9 @@ pub fn public_router(st: AppState) -> Router {
 
 /// Prometheus text exposition of the shared registry (also served by the admin listener).
 pub fn metrics_response(st: &AppState) -> Response {
-    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], st.metrics.render(&st.sched)).into_response()
+    let mut body = st.metrics.render(&st.sched);
+    body.push_str(&crate::cloudguard::render(&st.cfg.current()));
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")], body).into_response()
 }
 
 /// Accepts a sane client `x-request-id` or generates one, exposes it to handlers (request header), tracing spans and the response.
@@ -96,13 +98,21 @@ async fn request_id(State(st): State<AppState>, mut req: axum::extract::Request,
         return r;
     }
     let hv = HeaderValue::from_str(&id).unwrap();
+    // Per-key metrics labels (`metrics.per_key_labels`): the configured key NAME of the bearer token, or `none`. Never the token.
+    let key = st.cfg.current();
+    let key =
+        key.metrics.per_key_labels.then(|| find_key(&key, req.headers()).map(|(k, _)| k.name.clone()).unwrap_or_else(|| "none".into()));
     req.headers_mut().insert("x-request-id", hv.clone());
     // Trusted-internal marker: only the compat listener's middleware sets the request extension; a client-sent header is dropped.
     req.headers_mut().remove(TRUSTED_HDR);
     if req.extensions().get::<TrustedInternal>().is_some() {
         req.headers_mut().insert(TRUSTED_HDR, HeaderValue::from_static("1"));
     }
-    let mut resp = next.run(req).instrument(tracing::info_span!("request", request_id = %id)).await;
+    let run = next.run(req).instrument(tracing::info_span!("request", request_id = %id));
+    let mut resp = match key {
+        Some(k) => crate::metrics::REQUEST_KEY.scope(k, run).await,
+        None => run.await,
+    };
     resp.headers_mut().insert("x-request-id", hv);
     resp
 }
@@ -262,7 +272,42 @@ enum Prep {
 
 /// Make `cand` Hot, admit (slot reservation for ride aliases), and return what is needed to call it.
 async fn prepare(st: &AppState, cfg: &Config, cand: &str, prio: Priority, ride: bool, req: &str) -> Result<Attempt, Prep> {
+    // Cloud spend guard (opt-in per remote model): refused as primary, skipped as fallback (the caller tries the next one).
+    let guard = cfg.models.get(cand).filter(|m| crate::cloudguard::guarded(m));
+    if let Some(m) = guard {
+        if let Err(r) = crate::cloudguard::admit(cand, m, prio) {
+            let (status, msg) = match &r {
+                crate::cloudguard::Refusal::DailyCap { cap, .. } => {
+                    (StatusCode::TOO_MANY_REQUESTS, format!("{cand}: daily request cap of {cap} reached (rolling 24 h)"))
+                }
+                crate::cloudguard::Refusal::Background => {
+                    (StatusCode::FORBIDDEN, format!("{cand} does not serve background requests (block_background)"))
+                }
+            };
+            let mut resp = err(status, r.code(), msg);
+            if let crate::cloudguard::Refusal::DailyCap { retry_after_s, .. } = r {
+                resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(retry_after_s));
+            }
+            return Err(Prep::Fail(resp));
+        }
+    }
     let t0 = std::time::Instant::now();
+    let r = prepare_inner(st, cfg, cand, prio, ride, req, t0).await;
+    if guard.is_some() && r.is_err() {
+        crate::cloudguard::unreserve(cand);
+    }
+    r
+}
+
+async fn prepare_inner(
+    st: &AppState,
+    cfg: &Config,
+    cand: &str,
+    prio: Priority,
+    ride: bool,
+    req: &str,
+    t0: std::time::Instant,
+) -> Result<Attempt, Prep> {
     match st.sched.acquire_for(cand, prio, ride, Duration::from_millis(ride_wait_ms(cfg)), req).await {
         Ok((guard, swap_ms)) => {
             let b = st.sched.backend(cand).unwrap();

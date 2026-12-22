@@ -2,7 +2,7 @@
 //! the spend from `usage`. No pool lock, no model swap, no activity guard: a deployment is always Hot and independent of the
 //! local GPU pool. No retry or fallback to another deployment after a request was sent (spend would be ambiguous).
 use super::mgmt::lerr;
-use super::{Dep, cost_usd};
+use super::{Dep, Reservation, cost_usd};
 use crate::config::Config;
 use crate::gateway::{AppState, authorize_groups, priority, req_id};
 use crate::metrics::Trace;
@@ -76,18 +76,86 @@ fn usage_of(v: &Value) -> Option<&Value> {
     [v.get("usage"), v.pointer("/response/usage")].into_iter().flatten().find(|u| u.is_object())
 }
 
-/// Adds the spend of a request to its deployment when dropped (so a client that leaves mid-stream is still accounted for
-/// whatever usage was already seen).
+/// Output assumed when the client sets no `max_tokens`-style limit (reserved against the budget, and the cap of the
+/// no-usage fallback). Without a client limit the reservation is a heuristic, not a bound.
+const DEFAULT_MAX_OUT_TOKENS: u64 = 4096;
+const MAX_OUT_TOKENS_CAP: u64 = 1_000_000;
+
+/// Rough token estimates: ~3 bytes/characters per token is deliberately on the cautious (high) side for English and code.
+fn tokens_of(len: usize) -> u64 {
+    (len as u64).div_ceil(3)
+}
+
+/// `(input tokens, output cap)` estimated from the client's request body.
+fn estimate_tokens(body: &Value) -> (u64, u64) {
+    let input = tokens_of(body.to_string().len());
+    let out = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+        .iter()
+        .find_map(|k| body.get(*k).and_then(Value::as_u64))
+        .unwrap_or(DEFAULT_MAX_OUT_TOKENS)
+        .clamp(1, MAX_OUT_TOKENS_CAP);
+    (input, out)
+}
+
+/// Characters of generated text in a chunk (`delta`) or a complete response (`message`): content, reasoning, tool calls.
+fn text_chars(v: &Value) -> usize {
+    fn s(v: Option<&Value>) -> usize {
+        match v {
+            Some(Value::String(t)) => t.len(),
+            Some(Value::Array(a)) => a.iter().map(|p| s(p.get("text"))).sum(),
+            _ => 0,
+        }
+    }
+    let Some(choices) = v.get("choices").and_then(Value::as_array) else { return 0 };
+    choices
+        .iter()
+        .map(|c| {
+            let m = c.get("delta").or_else(|| c.get("message"));
+            let direct = s(c.get("text"));
+            let msg = m.map_or(0, |m| {
+                s(m.get("content"))
+                    + s(m.get("reasoning_content"))
+                    + s(m.get("reasoning"))
+                    + m.get("tool_calls")
+                        .and_then(Value::as_array)
+                        .map_or(0, |t| t.iter().map(|t| s(t.pointer("/function/name")) + s(t.pointer("/function/arguments"))).sum())
+            });
+            direct + msg
+        })
+        .sum()
+}
+
+/// Settles the budget reservation of a request when dropped, so a client that leaves mid-stream (or any other end of the
+/// stream) is still accounted for: the real `usage` when the provider reported it, otherwise an estimate from what was
+/// sent and received (input estimate + generated characters / 3, never more than the output cap that was reserved).
 struct Meter {
     dep: Arc<Dep>,
     api: Arc<super::ApiModels>,
+    resv: Option<Reservation>,
     usage: Option<Value>,
+    in_tokens: u64,
+    max_out: u64,
+    out_chars: usize,
+}
+impl Meter {
+    fn sync(&mut self, p: &SseProc) {
+        if p.usage.is_some() {
+            self.usage = p.usage.clone();
+        }
+        self.out_chars = p.out_chars;
+    }
 }
 impl Drop for Meter {
     fn drop(&mut self) {
-        if let Some(u) = &self.usage {
-            self.dep.charge(self.api.now_ms(), cost_usd(&self.dep.prices, u));
-        }
+        let Some(resv) = self.resv.take() else { return };
+        let cost = match &self.usage {
+            Some(u) => cost_usd(&self.dep.prices, u),
+            None => {
+                let out = tokens_of(self.out_chars).min(self.max_out);
+                self.in_tokens as f64 * self.dep.prices.input + out as f64 * self.dep.prices.output
+            }
+        };
+        resv.settle(self.api.now_ms(), cost);
     }
 }
 
@@ -99,6 +167,8 @@ struct SseProc {
     skip_blank: bool,
     model: String,
     usage: Option<Value>,
+    /// Generated characters seen so far (the no-usage fallback of `Meter`).
+    out_chars: usize,
 }
 
 impl SseProc {
@@ -115,6 +185,7 @@ impl SseProc {
             let payload = rest.strip_prefix(b" ").unwrap_or(rest);
             if payload != b"[DONE]" {
                 if let Ok(mut v) = serde_json::from_slice::<Value>(payload) {
+                    self.out_chars = self.out_chars.saturating_add(text_chars(&v));
                     if let Some(u) = usage_of(&v) {
                         self.usage = Some(u.clone());
                         if self.strip_usage {
@@ -224,12 +295,14 @@ pub async fn handle(
         );
     }
     let now = st.api.now_ms();
+    let (in_tokens, max_out) = estimate_tokens(&v);
     let mut budget_err = None;
     let mut chosen = None;
     for d in allowed {
-        match d.check_budget(now) {
-            Ok(()) => {
-                chosen = Some(d);
+        let est = in_tokens as f64 * d.prices.input + max_out as f64 * d.prices.output;
+        match d.reserve(now, est) {
+            Ok(r) => {
+                chosen = Some((d, r));
                 break;
             }
             Err(m) => {
@@ -237,7 +310,8 @@ pub async fn handle(
             }
         }
     }
-    let Some(dep) = chosen else {
+    // The reservation lives until the request ends: every early return below releases it without charging.
+    let Some((dep, resv)) = chosen else {
         return fail(tr, lerr(StatusCode::BAD_REQUEST, "budget_exceeded", budget_err.unwrap_or_default()));
     };
     let anth = dep.provider == Provider::Anthropic;
@@ -302,7 +376,6 @@ pub async fn handle(
     if let Ok(hv) = HeaderValue::from_str(model) {
         rb = rb.header("x-resolved-model", hv.clone()).header("x-alias", hv);
     }
-    let meter = Meter { dep: dep.clone(), api: st.api.clone(), usage: None };
     if !status.is_success() {
         dep.note_error(&format!("HTTP {}", status.as_u16()));
         let bytes = match tokio::time::timeout(RESPONSE_TIMEOUT, read_capped(up, MAX_ERROR_BYTES)).await {
@@ -327,10 +400,11 @@ pub async fn handle(
         return rb.body(Body::from(bytes)).unwrap();
     }
     dep.clear_error();
+    let meter = Meter { dep: dep.clone(), api: st.api.clone(), resv: Some(resv), usage: None, in_tokens, max_out, out_chars: 0 };
     if stream {
         let st_ = StreamState {
             up: Box::pin(up.bytes_stream()),
-            proc: SseProc { buf: vec![], strip_usage, skip_blank: false, model: model.to_string(), usage: None },
+            proc: SseProc { buf: vec![], strip_usage, skip_blank: false, model: model.to_string(), usage: None, out_chars: 0 },
             meter,
             idle: Duration::from_secs(cfg.server.stream_idle_timeout_s.max(1)),
             tr,
@@ -365,7 +439,7 @@ pub async fn handle(
                         rest.extend(s.proc.finish());
                         s.out.extend(rest);
                         // usage that only appears while flushing at EOF (translator `finish()`, a last frame without newline)
-                        s.meter.usage = s.proc.usage.clone().or(s.meter.usage.take());
+                        s.meter.sync(&s.proc);
                         s.done = true;
                     }
                     Ok(Some(Ok(b))) => {
@@ -375,7 +449,7 @@ pub async fn handle(
                             // dropping the state drops the upstream connection; whatever usage was seen is still charged
                             s.out.push_back(error_event("upstream_response_too_large", "the provider sent an oversized stream line"));
                             s.done = true;
-                            s.meter.usage = s.proc.usage.clone().or(s.meter.usage.take());
+                            s.meter.sync(&s.proc);
                             continue;
                         }
                         let o = match s.xlate.as_mut() {
@@ -383,7 +457,7 @@ pub async fn handle(
                             None => s.proc.feed(&b),
                         };
                         s.out.extend(o);
-                        s.meter.usage = s.proc.usage.clone();
+                        s.meter.sync(&s.proc);
                     }
                     Ok(Some(Err(e))) => {
                         s.out.push_back(error_event("upstream_error", &format!("provider stream failed: {}", e.without_url())));
@@ -419,12 +493,16 @@ pub async fn handle(
     let out = match parsed {
         Ok(mut j) => {
             meter.usage = usage_of(&j).cloned();
+            meter.out_chars = text_chars(&j);
             if j.get("model").is_some_and(Value::is_string) {
                 j["model"] = json!(model);
             }
             Bytes::from(j.to_string())
         }
-        _ => bytes,
+        _ => {
+            meter.out_chars = bytes.len();
+            bytes
+        }
     };
     drop(meter);
     tr.complete();

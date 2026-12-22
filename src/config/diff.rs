@@ -151,6 +151,8 @@ pub fn model_fields_changed(a: &Model, b: &Model) -> Vec<String> {
             request_timeout_base_s,
             request_timeout_per_audio_s,
             fallback_max_audio_s,
+            daily_request_cap,
+            block_background,
             api,
             form_tts,
             warmup,
@@ -232,6 +234,7 @@ pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
             ws_idle_timeout_s,
             max_upload_bytes,
             traffic_buffer,
+            log_ring_lines,
             metrics_public,
             helper_socket,
             helper_token_env,
@@ -266,6 +269,7 @@ pub fn restart_required(boot: &Config, new: &Config) -> Vec<String> {
         "log_level",
         "admin_token_env",
         "traffic_buffer",
+        "log_ring_lines",
         "metrics_public",
         "state_dir",
         "secret_key_env",
@@ -281,6 +285,12 @@ pub fn restart_required(boot: &Config, new: &Config) -> Vec<String> {
     }
     if d.hardware_changed.iter().any(|f| f == "backend") {
         v.push("hardware.backend".into());
+    }
+    if boot.metrics.persist != new.metrics.persist
+        || boot.metrics.retention_days != new.metrics.retention_days
+        || boot.metrics.flush_interval_s != new.metrics.flush_interval_s
+    {
+        v.push("metrics.persist".into());
     }
     v
 }

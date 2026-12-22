@@ -131,7 +131,7 @@ fn dep_count(info: &Value) -> usize {
 }
 
 fn deployment(name: &str, id: &str, up: &Up, extra: Value) -> Value {
-    let mut params = json!({"model": "openai/up-id", "api_key": "sk-real-secret-1", "api_base": up.url,
+    let mut params = json!({"model": "openai/up-id", "api_key": "sk-real-secret-1", "api_base": up.url, "allow_custom_api_base": true,
         "input_cost_per_token": 1e-5, "output_cost_per_token": 2e-5});
     for (k, v) in extra["litellm_params"].as_object().cloned().unwrap_or_default() {
         params[k] = v;
@@ -790,4 +790,277 @@ async fn api_models_are_refused_when_no_api_keys_are_configured() {
     assert_eq!(t.up.hits(), 0);
     let (s, _, _) = t.chat_as("anything", "local-hot", json!({})).await;
     assert_eq!(s, 200, "config models stay open without keys");
+}
+
+// ---- spend accounting: reservations, disconnects, PATCH, api_base policy, history after delete ----
+
+/// Mock provider under test control: non-streamed calls wait for a permit (`gate`) and every arrival is counted; streamed
+/// calls emit content forever (never any usage) until the client goes away.
+struct Gated {
+    url: String,
+    hits: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+async fn mock_gated() -> Gated {
+    #[derive(Clone)]
+    struct G(Arc<AtomicUsize>, Arc<tokio::sync::Semaphore>);
+    async fn chat(State(G(hits, gate)): State<G>, Json(v): Json<Value>) -> axum::response::Response {
+        hits.fetch_add(1, Ordering::SeqCst);
+        if v.get("stream").and_then(Value::as_bool) == Some(true) {
+            let s = futures_util::stream::unfold(0u32, |n| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let line = "data: {\"id\":\"1\",\"model\":\"up-id\",\"choices\":[{\"delta\":{\"content\":\"abcdefghijkl\"}}]}\n\n";
+                Some((Ok::<Bytes, std::io::Error>(Bytes::from(line)), n + 1))
+            });
+            return axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from_stream(s))
+                .unwrap();
+        }
+        gate.acquire().await.unwrap().forget();
+        Json(json!({"id": "1", "model": "up-id", "choices": [{"message": {"role": "assistant", "content": "hello"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 50}}))
+        .into_response()
+    }
+    let hits = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let app = Router::new().route("/v1/chat/completions", post(chat)).with_state(G(hits.clone(), gate.clone()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    Gated { url, hits, gate }
+}
+
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+fn spawn_chat(t: &T, key: &str, model: &str, extra: Value) -> tokio::task::JoinHandle<u16> {
+    let http = t.rig.http.clone();
+    let url = format!("{}/v1/chat/completions", t.rig.url);
+    let mut b = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        b[k] = v;
+    }
+    let key = key.to_string();
+    tokio::spawn(async move { http.post(url).bearer_auth(key).json(&b).send().await.unwrap().status().as_u16() })
+}
+
+fn reserved_of(t: &T, id: &str) -> f64 {
+    t.api().get(id).unwrap().state_copy(t.api().now_ms()).reserved
+}
+
+#[tokio::test]
+async fn concurrent_requests_cannot_overshoot_the_budget() {
+    let t = setup().await;
+    let g = mock_gated().await;
+    let up = Up { url: g.url.clone(), ..t.up.clone() };
+    // estimate per request ~ 0.0202 (1000 reserved output tokens * 2e-5 + input); budget fits two reservations, not three
+    let extra = json!({"litellm_params": {"max_budget": 0.05}});
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &up, extra)).await.0, 200);
+    let hs: Vec<_> = (0..6).map(|_| spawn_chat(&t, KA, "paid-a", json!({"max_tokens": 1000}))).collect();
+    until("4 refusals and 2 admitted calls", || hs.iter().filter(|h| h.is_finished()).count() == 4 && g.hits.load(Ordering::SeqCst) == 2)
+        .await;
+    assert!(reserved_of(&t, "dep-1") > 0.04, "two reservations held");
+    g.gate.add_permits(2);
+    let mut codes = Vec::new();
+    for h in hs {
+        codes.push(h.await.unwrap());
+    }
+    codes.sort();
+    assert_eq!(codes, vec![200, 200, 400, 400, 400, 400], "only what the budget can hold was sent upstream");
+    assert_eq!(g.hits.load(Ordering::SeqCst), 2);
+    let info = t.info().await;
+    assert!((T::spend_of(&info, "dep-1") - 0.004).abs() < 1e-9, "settled with the real usage, not the estimate");
+    assert!(reserved_of(&t, "dep-1") < 1e-12, "reservations released");
+    // the budget is free again for the next request
+    g.gate.add_permits(1);
+    assert_eq!(t.chat_as(KA, "paid-a", json!({"max_tokens": 1000})).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_failed_or_refused_upstream_call_releases_its_reservation_without_charge() {
+    let t = setup().await;
+    let extra = json!({"litellm_params": {"max_budget": 1.0}});
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, extra)).await.0, 200);
+    t.up.status.store(500, Ordering::SeqCst);
+    assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 500);
+    assert!(reserved_of(&t, "dep-1") < 1e-12);
+    assert_eq!(T::spend_of(&t.info().await, "dep-1"), 0.0);
+}
+
+#[tokio::test]
+async fn a_client_leaving_mid_stream_is_still_charged_an_estimate() {
+    let t = setup().await;
+    let g = mock_gated().await;
+    let up = Up { url: g.url.clone(), ..t.up.clone() };
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &up, json!({"litellm_params": {"max_budget": 10.0}}))).await.0, 200);
+    let mut r = t
+        .rig
+        .http
+        .post(format!("{}/v1/chat/completions", t.rig.url))
+        .bearer_auth(KA)
+        .json(&json!({"model": "paid-a", "stream": true, "max_tokens": 500, "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert!(r.chunk().await.unwrap().is_some());
+    }
+    drop(r); // the provider never reports usage; it keeps generating until the router hangs up
+    let api = t.api();
+    until("the abandoned stream to be charged", || api.get("dep-1").unwrap().state_copy(api.now_ms()).spend_total > 0.0).await;
+    let st = api.get("dep-1").unwrap().state_copy(api.now_ms());
+    assert!(st.reserved < 1e-12, "reservation released");
+    // at least the input estimate (~14 tokens), at most input + the reserved output cap (500 tokens)
+    assert!(st.spend_total > 1e-4 && st.spend_total <= 14.0 * 1e-5 + 500.0 * 2e-5 + 1e-4, "{}", st.spend_total);
+}
+
+#[tokio::test]
+async fn patch_while_a_request_is_in_flight_neither_loses_nor_doubles_spend() {
+    let t = setup().await;
+    let g = mock_gated().await;
+    let up = Up { url: g.url.clone(), ..t.up.clone() };
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &up, json!({"litellm_params": {"max_budget": 5.0}}))).await.0, 200);
+    let h = spawn_chat(&t, KA, "paid-a", json!({}));
+    until("the request to reach the provider", || g.hits.load(Ordering::SeqCst) == 1).await;
+    for budget in [6.0, 7.0] {
+        let (s, v, _) = t
+            .call(
+                reqwest::Method::PATCH,
+                "/model/dep-1/update",
+                Some(ADMIN),
+                Some(json!({"litellm_params": {"max_budget": budget}, "model_info": {"note": "edited"}})),
+            )
+            .await;
+        assert_eq!(s, 200, "{v}");
+    }
+    g.gate.add_permits(1);
+    assert_eq!(h.await.unwrap(), 200);
+    let info = t.info().await;
+    assert!((T::spend_of(&info, "dep-1") - 0.002).abs() < 1e-9, "the in-flight request was charged to the edited deployment");
+    assert!((info["data"][0]["model_info"]["spend_total"].as_f64().unwrap() - 0.002).abs() < 1e-9);
+    assert_eq!(info["data"][0]["litellm_params"]["max_budget"], 7.0);
+    // persisted once, not twice: a restart sees the same figure
+    t.api().flush();
+    let t2 = boot(t.dir.clone(), t.text.clone(), t.up.clone()).await;
+    assert!((T::spend_of(&t2.info().await, "dep-1") - 0.002).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn spend_history_survives_delete_and_re_add_of_the_same_id_or_name() {
+    let t = setup().await;
+    let extra = json!({"litellm_params": {"max_budget": 1.0, "budget_duration": "30d"}});
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, extra.clone())).await.0, 200);
+    assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200);
+    let del = |id: &'static str| t.call(reqwest::Method::POST, "/model/delete", Some(ADMIN), Some(json!({"id": id})));
+    assert_eq!(del("dep-1").await.0, 200);
+    assert_eq!(dep_count(&t.info().await), 0);
+    // same id, in the same window: the 0.002 is still there
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, extra.clone())).await.0, 200);
+    assert!((T::spend_of(&t.info().await, "dep-1") - 0.002).abs() < 1e-9);
+    // also across a flush and a restart while deleted
+    assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200);
+    assert_eq!(del("dep-1").await.0, 200);
+    t.api().flush();
+    let t2 = boot(t.dir.clone(), t.text.clone(), t.up.clone()).await;
+    assert_eq!(t2.new_model(deployment("paid-a", "dep-1", &t2.up, extra.clone())).await.0, 200);
+    assert!((T::spend_of(&t2.info().await, "dep-1") - 0.004).abs() < 1e-9);
+    // no explicit id: the single deleted deployment of that name lends its id back
+    assert_eq!(t2.call(reqwest::Method::POST, "/model/delete", Some(ADMIN), Some(json!({"id": "dep-1"}))).await.0, 200);
+    let mut anon = deployment("paid-a", "x", &t2.up, extra);
+    anon["model_info"].as_object_mut().unwrap().remove("id");
+    let (s, v, _) = t2.new_model(anon).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["model_info"]["id"], "dep-1");
+    assert!((v["model_info"]["spend"].as_f64().unwrap() - 0.004).abs() < 1e-9);
+}
+
+#[test]
+fn deleted_spend_history_is_purged_after_the_retention() {
+    let s = Store::open(None, SECRET).unwrap();
+    s.save_spend(&[("d".into(), "n".into(), 1, 0.5, 2.0)]).unwrap();
+    s.delete_model("d", "n", 1_000, (1, 0.5, 2.0)).unwrap();
+    assert_eq!(s.load_spend("d", 1_000).unwrap(), Some((1, 0.5, 2.0)));
+    assert_eq!(s.tombstones_named("n", 0).unwrap(), vec!["d".to_string()]);
+    assert_eq!(s.load_spend("d", 1_001).unwrap(), None, "older than the retention");
+    s.purge_spend(1_001).unwrap();
+    assert!(s.tombstones_named("n", 0).unwrap().is_empty());
+    // a late flush of a live ledger never revives a tombstone
+    s.save_spend(&[("e".into(), "m".into(), 1, 1.0, 1.0)]).unwrap();
+    s.delete_model("e", "m", 5, (1, 1.0, 1.0)).unwrap();
+    s.save_spend(&[("e".into(), "m".into(), 1, 1.5, 1.5)]).unwrap();
+    assert_eq!(s.tombstones_named("m", 0).unwrap(), vec!["e".to_string()]);
+}
+
+#[tokio::test]
+async fn api_base_must_not_silently_receive_the_stored_key() {
+    let t = setup().await;
+    let mk = |name: &str, id: &str, base: &str, confirm: Option<bool>| {
+        let mut d = deployment(name, id, &t.up, json!({}));
+        d["litellm_params"]["api_base"] = json!(base);
+        let o = d["litellm_params"].as_object_mut().unwrap();
+        o.remove("allow_custom_api_base");
+        if let Some(c) = confirm {
+            o.insert("allow_custom_api_base".into(), json!(c));
+        }
+        d
+    };
+    // a custom origin (loopback, private, another host) needs the confirmation
+    for base in ["http://127.0.0.1:9/v1", "http://192.0.2.3/v1", "https://proxy.example.com/v1", "http://api.openai.com/v1"] {
+        let (s, v, _) = t.new_model(mk("paid-x", "dep-x", base, None)).await;
+        assert_eq!(s, 400, "{base}: {v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("allow_custom_api_base"), "{v}");
+        assert_eq!(t.new_model(mk("paid-x", "dep-x", base, Some(false))).await.0, 400);
+    }
+    // never, even confirmed: metadata / link-local / unspecified, user information, query strings
+    for base in [
+        "http://169.254.169.254/v1",
+        "http://[fe80::1]/v1",
+        "http://0.0.0.0/v1",
+        "https://user:pw@proxy.example.com/v1",
+        "https://proxy.example.com/v1?token=abc",
+    ] {
+        assert_eq!(t.new_model(mk("paid-x", "dep-x", base, Some(true))).await.0, 400, "{base}");
+    }
+    // the provider's own endpoint needs nothing
+    assert_eq!(t.new_model(mk("paid-d", "dep-d", "https://api.openai.com/v1", None)).await.0, 200);
+    // confirmed custom origin
+    assert_eq!(t.new_model(mk("paid-a", "dep-1", &t.up.url, Some(true))).await.0, 200);
+
+    let patch = |id: &str, body: Value| {
+        let path = format!("/model/{id}/update");
+        let t = &t;
+        async move { t.call(reqwest::Method::PATCH, &path, Some(ADMIN), Some(body)).await }
+    };
+    // unrelated edits of a confirmed deployment keep working
+    assert_eq!(patch("dep-1", json!({"litellm_params": {"max_budget": 3.0}})).await.0, 200);
+    // moving the stored key to another host: refused unless confirmed again in the same request, or a new key comes along
+    let (s, v, _) = patch("dep-1", json!({"litellm_params": {"api_base": "https://other.example.com/v1"}})).await;
+    assert_eq!(s, 400, "{v}");
+    assert_eq!(
+        patch("dep-1", json!({"litellm_params": {"api_base": "https://other.example.com/v1", "allow_custom_api_base": false}})).await.0,
+        400
+    );
+    assert_eq!(
+        patch("dep-1", json!({"litellm_params": {"api_base": "https://other.example.com/v1", "allow_custom_api_base": true}})).await.0,
+        200
+    );
+    assert_eq!(
+        patch("dep-1", json!({"litellm_params": {"api_base": "https://third.example.com/v1", "api_key": "sk-new"}})).await.0,
+        200,
+        "a new key in the same request is a deliberate move"
+    );
+    // back to the provider default: fine
+    assert_eq!(patch("dep-1", json!({"litellm_params": {"api_base": "https://api.openai.com/v1"}})).await.0, 200);
+    // changing the provider keeps another provider's key: needs a new one
+    assert_eq!(patch("dep-d", json!({"litellm_params": {"model": "mistral/m"}})).await.0, 400);
+    assert_eq!(patch("dep-d", json!({"litellm_params": {"model": "mistral/m", "api_key": "sk-m", "api_base": null}})).await.0, 200);
 }

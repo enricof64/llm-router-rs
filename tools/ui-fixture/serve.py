@@ -136,6 +136,12 @@ class H(BaseHTTPRequestHandler):
         routes = {"/admin/api/status": status, "/admin/status": status, "/admin/api/aliases": aliases, "/admin/api/traffic": traffic, "/admin/api/events": events,
                   "/admin/api/audit": lambda: AUDIT, "/admin/api/keys": lambda: KEYS, "/admin/api/config/history": lambda: HISTORY, "/admin/api/maintenance": lambda: MAINT}
         if p in routes: return self.send(200, routes[p]())
+        m = re.match(r"/admin/api/models/([^/]+)/logs$", p)
+        if m:
+            n = m.group(1)
+            if n not in MODELS: return self.send(404, {"error": f"unknown model {n}"})
+            ls = [{"ts_ms": NOW - 60000 + i * 900, "stream": "router" if i == 0 else ("stderr" if i % 3 else "stdout"), "text": "--- engine start ---" if i == 0 else f"fixture engine line {i}: loading tensors, api_key=<redacted>"} for i in range(40)]
+            return self.send(200, {"model": n, "stream": "all", "lines": ls, "total_seen": 40})
         if p == "/admin/api/config": return self.send(200, Path("config.example.toml").read_text() if Path("config.example.toml").exists() else "# config\n", "text/plain")
         self.send(404, {"error": "not found"})
     def body(self):

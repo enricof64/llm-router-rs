@@ -17,6 +17,9 @@ pub struct Config {
     pub hardware: Hardware,
     #[serde(default)]
     pub scheduler: SchedulerCfg,
+    /// Metrics extras: per-key labels and the persisted daily statistics (`[metrics]`).
+    #[serde(default)]
+    pub metrics: MetricsCfg,
     #[serde(default)]
     pub models: BTreeMap<String, Model>,
     #[serde(default)]
@@ -24,6 +27,28 @@ pub struct Config {
     /// Runtime key permissions set through `POST /key/update` (API models). Not part of the file: carried over on reload.
     #[serde(skip)]
     pub overlay: crate::apimodels::KeyOverlay,
+}
+
+/// `[metrics]`: everything optional. `persist` is read at startup only (listed in `restart_required`).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetricsCfg {
+    /// Add `vram_router_key_*` series labelled by API key NAME (never by secret or hash). Off by default: it multiplies
+    /// series by the number of keys. Only keys that exist in the config get their own label; at most 256 distinct names
+    /// are tracked per process, the rest collapse to `other`; unauthenticated callers are `none`.
+    pub per_key_labels: bool,
+    /// Persist daily aggregates under `server.state_dir` (`metrics.sqlite`). Unset = on when `server.state_dir` is set.
+    pub persist: Option<bool>,
+    /// Days of daily statistics kept (older rows are pruned). Clamped to 1..=3650.
+    pub retention_days: u32,
+    /// How often pending aggregates are written to SQLite (seconds, 1..=3600).
+    pub flush_interval_s: u64,
+}
+
+impl Default for MetricsCfg {
+    fn default() -> Self {
+        Self { per_key_labels: false, persist: None, retention_days: 90, flush_interval_s: 30 }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -64,6 +89,9 @@ pub struct Server {
     /// How many finished-request summaries the in-memory traffic ring keeps (no prompt/response content).
     #[serde(default = "d_traffic")]
     pub traffic_buffer: usize,
+    /// Engine stdout/stderr lines kept in memory per backend for `GET /admin/api/models/{name}/logs` (1..=5000).
+    #[serde(default = "d_log_ring")]
+    pub log_ring_lines: usize,
     /// Also serve `/metrics` on the main listener (default: admin listener only).
     #[serde(default)]
     pub metrics_public: bool,
@@ -256,6 +284,17 @@ pub enum Priority {
     Background,
 }
 
+impl Model {
+    /// Parallel slots a `ride` request counts against (unset = 1).
+    pub fn slots(&self) -> usize {
+        self.max_concurrency.unwrap_or(1) as usize
+    }
+    /// Cap on in-flight ordinary requests: only an explicit non-zero `max_concurrency` limits them.
+    pub fn slot_limit(&self) -> Option<usize> {
+        self.max_concurrency.filter(|n| *n > 0).map(|n| n as usize)
+    }
+}
+
 impl Priority {
     /// Stable lowercase name used in metrics and logs.
     pub fn label(self) -> &'static str {
@@ -368,9 +407,10 @@ pub struct Model {
     /// Free-form `model_info` returned by `GET /model/info` when the model is listed (e.g. `max_input_tokens`).
     #[serde(default)]
     pub model_info: BTreeMap<String, serde_json::Value>,
-    /// Parallel request slots; a `ride` alias needs a free one.
-    #[serde(default = "d_one")]
-    pub max_concurrency: u32,
+    /// Parallel request slots. A `ride` alias needs a free one (unset = 1). Ordinary requests are held to it only when it
+    /// is set explicitly and is not 0 (unset or 0 = no limit on ordinary requests): see [`Model::slot_limit`].
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
     /// May serve `mode = "ride"` aliases (needs per-request thinking control and >1 slot).
     #[serde(default)]
     pub rideable: bool,
@@ -417,6 +457,12 @@ pub struct Model {
     /// As a fallback candidate this model is skipped for audio longer than this many seconds. 0 = no limit.
     #[serde(default)]
     pub fallback_max_audio_s: f64,
+    /// Cloud spend guard (tier `remote` only, opt-in): at most this many requests per rolling 24 h. Over the cap the model is
+    /// skipped as a fallback candidate and refused as primary (`429 daily_cap_exceeded`). Counted in memory (reset on restart).
+    pub daily_request_cap: Option<u64>,
+    /// Cloud spend guard: requests with `X-Priority: background` are never sent to this model (primary or fallback).
+    #[serde(default)]
+    pub block_background: bool,
     /// Wire protocol the gateway speaks to this model: `form_tts` for `/v1/audio/speech`, `chat_only` for `/v1/responses`.
     #[serde(default)]
     pub api: ModelApi,
@@ -584,6 +630,9 @@ fn d_default_max_tokens() -> u64 {
 fn d_traffic() -> usize {
     500
 }
+fn d_log_ring() -> usize {
+    crate::logring::DEFAULT_LINES
+}
 fn d_ws_idle() -> u64 {
     300
 }
@@ -622,9 +671,6 @@ fn d_vram_wait() -> u64 {
 }
 fn d_true() -> bool {
     true
-}
-fn d_one() -> u32 {
-    1
 }
 fn d_keepalive_ms() -> u64 {
     10_000

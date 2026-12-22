@@ -99,13 +99,26 @@ impl Scheduler {
             return;
         }
         // 1. residents an evict_all model pushed out, in restore_order, each waiting for Ready.
-        if !self.evicted.lock().unwrap().is_empty() {
+        let backed_off = self.restore_backoff.lock().unwrap().1.is_some_and(|until| Instant::now() < until);
+        if !backed_off && !self.evicted.lock().unwrap().is_empty() {
             let Ok(_pool) = self.pool.try_lock() else { return };
             if !self.pool_quiet() || self.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            self.restore_residents().await;
+            let r = self.restore_residents().await;
             self.recompute_reserve();
+            let mut bo = self.restore_backoff.lock().unwrap();
+            match r {
+                Ok(()) => *bo = (0, None),
+                Err(e) => {
+                    // Failed residents stay tracked and are retried, but not on every pass.
+                    bo.0 = bo.0.saturating_add(1);
+                    let base = Duration::from_millis(self.cfg.current().scheduler.restart_backoff_ms.max(1));
+                    let delay = base.saturating_mul(1u32 << bo.0.min(16)).min(MAX_HOME_BACKOFF);
+                    bo.1 = Some(Instant::now() + delay);
+                    tracing::warn!(failures = bo.0, retry_in_ms = delay.as_millis() as u64, "resident restore failed: {e}");
+                }
+            }
         }
         // 2. the home model, as a background transaction.
         let Some(home) = self.cfg.current().scheduler.home_model.clone() else { return };

@@ -50,6 +50,12 @@ async fn main() -> anyhow::Result<()> {
     sched.cfg.set_source(cli.config.clone(), source_text);
     let st = gateway::AppState::new(cfg.clone(), sched.clone());
     let api = st.api.clone();
+    let metrics = st.metrics.clone();
+    match metrics.start_persistence(&cfg) {
+        Ok(true) => tracing::info!("daily metrics persisted under server.state_dir"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!("daily metrics persistence disabled: {e}"),
+    }
     if cfg.server.api_keys.iter().any(|k| k.admin) {
         if let Some(why) = st.api.init_error() {
             anyhow::bail!("management API (admin key) cannot start: {why}");
@@ -112,5 +118,6 @@ async fn main() -> anyhow::Result<()> {
     };
     tokio::join!(sched.shutdown(), finish_serving);
     api.flush();
+    metrics.flush_persistence().await;
     Ok(())
 }

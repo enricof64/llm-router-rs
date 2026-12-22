@@ -18,6 +18,7 @@ request_timeout_s = 900                  # total timeout of NON-streaming proxie
 upstream_header_timeout_s = 300          # request sent -> response headers, all proxied requests except streamed uploads (504); 0 = off
 default_max_tokens = 32768               # injected into chat/completions of config models without max_tokens/max_completion_tokens; 0 = off
 # allow_open_admin = false               # UNSAFE: allow a non-loopback admin_listen without admin_token_env (startup is refused otherwise)
+log_ring_lines = 300                    # engine stdout/stderr lines kept in memory per backend (1..=5000) for GET /admin/api/models/{name}/logs; scrubbed of bearer tokens/keys; restart to change
 traffic_buffer = 500                     # finished-request summaries kept in memory for /admin/api/traffic (never any prompt/response content)
 public_base_url = "http://router.internal:8083"   # how engines reach THIS router (builds the voice URLs handed to form_tts engines)
 assets_dir = "/var/lib/vram-router/assets"        # flat directory served read-only at GET /assets/{file} (reference voices)
@@ -32,6 +33,8 @@ secret_key_env = "ROUTER_SECRET_KEY"
 # Static bearer keys. Empty = open (bind to loopback/LAN only). Budgets exist only for API models (per deployment).
 # `admin = true` allows /model/new, /model/delete, /model/{id}/update, /model/info and /key/update; other keys are inference-only.
 # A key may also be allowed an API model through its access groups (entries of `allowed_aliases` naming a group).
+# API model deployments may only use a custom `api_base` (not the provider's own endpoint) with `litellm_params.allow_custom_api_base = true`;
+# link-local/metadata addresses, user info and query strings in `api_base` are always refused (ARCHITECTURE.md, API models).
 [[server.api_keys]]
 name = "admin"
 key_env = "ROUTER_ADMIN_KEY"
@@ -47,6 +50,15 @@ allowed_aliases = ["*"]
 name = "example-client"
 key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 allowed_aliases = ["local-nothink", "local-embed"]
+
+[metrics]
+# Optional. Everything here has a default; the section can be left out.
+per_key_labels = false      # true adds vram_router_key_* series labelled by API key NAME (never the secret or its hash); off by default
+                            # because it multiplies series by the number of keys (max 256 distinct names per process, then "other")
+# persist = true            # daily aggregates (requests, error classes, fallbacks, tokens, mean TTFT, swaps) in <state_dir>/metrics.sqlite;
+                            # unset = on when server.state_dir is set; false = in-memory only. Read at startup (restart_required)
+retention_days = 90         # days of daily statistics kept (served at GET /admin/api/stats/daily?days=N)
+flush_interval_s = 30       # how often pending aggregates are written to SQLite (a crash loses at most this much)
 
 [hardware]
 backend = "nvml"                         # "nvml" | "mock"
@@ -206,7 +218,7 @@ depends_on = ["whisper-cpp", "chatterbox"]   # wait for residents to be Ready be
 port = 9201
 health_path = "/health"
 upstream_model = "qwen4-35b"
-max_concurrency = 3
+max_concurrency = 3                          # parallel slots: held for ordinary requests too (they wait up to the slot wait, then 503); unset or 0 = unlimited for ordinary requests, 1 slot for ride
 rideable = true
 profiles = { nothink = { cache_prompt = false, chat_template_kwargs = { enable_thinking = false } } }   # keys used by common OpenAI-compatible clients
 min_free_mib = { gpu0 = 9000, gpu1 = 9000 }   # router-side check against real NVML free
@@ -332,6 +344,9 @@ capabilities = ["chat"]
 base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 upstream_model = "anthropic/claude-sonnet-4.5"     # placeholder id
+# Cloud spend guard (remote models only, both opt-in, default off). Counters are in memory: they reset on restart.
+# daily_request_cap = 500               # rolling 24 h; over it: skipped as a fallback, 429 daily_cap_exceeded as primary
+# block_background = true               # X-Priority: background is never sent here (403 background_blocked if nothing else answers)
 
 # A remote or local engine that only speaks chat/completions: `/v1/responses` is translated for it (request -> chat, reply and SSE
 # stream -> Responses events; function tools and function calls included; no previous_response_id, hosted tools are dropped).

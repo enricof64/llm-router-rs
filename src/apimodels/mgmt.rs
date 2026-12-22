@@ -9,7 +9,7 @@
 //! wins at routing time, so the deployment would be unreachable). Errors use LiteLLM's body shape
 //! `{"error":{"message","type","param","code"}}`. API keys are never returned: `litellm_params.api_key` reads as
 //! `***redacted***`, and nothing secret reaches logs or the audit log.
-use super::{Dep, DepState, PutError};
+use super::{Dep, PutError, policy};
 use crate::admin::audit;
 use crate::gateway::{AppState, find_key, find_token};
 use axum::body::Bytes;
@@ -120,8 +120,12 @@ async fn model_new(State(st): State<AppState>, headers: HeaderMap, body: Bytes) 
         Some(Value::String(s)) => s,
         _ => return lerr(StatusCode::BAD_REQUEST, "invalid_request", "litellm_params.api_key is required"),
     };
+    // Held until the deployment is inserted: the id choice and the ledger adoption must not race another create or delete.
+    let _g = st.api.mgmt.lock().unwrap();
     if !info.contains_key("id") {
-        info.insert("id".into(), json!(random_id()));
+        // a re-created deployment of the same name picks up the spend history of the one deleted before (when unambiguous)
+        let id = st.api.reusable_id(name).unwrap_or_else(random_id);
+        info.insert("id".into(), json!(id));
     }
     if name_taken_by_config(&st, name) {
         return lerr(
@@ -131,15 +135,16 @@ async fn model_new(State(st): State<AppState>, headers: HeaderMap, body: Bytes) 
         );
     }
     let now = st.api.now_ms();
-    let dep = match Dep::build(name, params, info, key, now, DepState { window_start_ms: now, dirty: true, ..Default::default() }) {
+    let id = info.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let ledger = st.api.ledger_for(&id, name, now);
+    let dep = match Dep::build(name, params, info, key, now, ledger) {
         Ok(d) => d,
         Err(e) => return lerr(StatusCode::BAD_REQUEST, "invalid_request", e),
     };
-    let res = {
-        let _g = st.api.mgmt.lock().unwrap();
-        st.api.insert(dep)
-    };
-    match res {
+    if let Err(e) = policy::check(dep.provider, dep.api_base.as_deref(), &dep.params) {
+        return lerr(StatusCode::BAD_REQUEST, "invalid_request", e);
+    }
+    match st.api.insert(dep) {
         Ok(d) => {
             audit::record_in(
                 &st.cfg,
@@ -206,6 +211,7 @@ async fn model_update(State(st): State<AppState>, headers: HeaderMap, Path(id): 
     let Some(old) = st.api.get(&id) else {
         return lerr(StatusCode::NOT_FOUND, "not_found", format!("no deployment with id {id}"));
     };
+    let asked_confirm = lp.get(policy::CONFIRM_FIELD) == Some(&Value::Bool(true));
     let mut params = old.params.clone();
     let mut key = old.key.clone();
     let mut changed: Vec<String> = Vec::new();
@@ -250,12 +256,38 @@ async fn model_update(State(st): State<AppState>, headers: HeaderMap, Path(id): 
         return lerr(StatusCode::CONFLICT, "conflict", format!("{name} is already a config alias or model"));
     }
     let now = st.api.now_ms();
-    let mut state = old.state_copy(now);
-    state.dirty = true;
-    let dep = match Dep::build(&name, params, info, key, old.created_ms, state) {
+    // The revision shares the old one's ledger: spend, in-flight reservations and requests still being served stay one thing.
+    old.ledger.lock().unwrap().dirty = true;
+    let dep = match Dep::build(&name, params, info, key, old.created_ms, old.ledger()) {
         Ok(d) => d,
         Err(e) => return lerr(StatusCode::BAD_REQUEST, "invalid_request", e),
     };
+    if let Err(e) = policy::check(dep.provider, dep.api_base.as_deref(), &dep.params) {
+        return lerr(StatusCode::BAD_REQUEST, "invalid_request", e);
+    }
+    // The stored key must not follow a change of destination that nobody confirmed in this request.
+    let new_key = changed.iter().any(|c| c == "litellm_params.api_key");
+    if !new_key {
+        if dep.provider != old.provider {
+            return lerr(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "changing the provider keeps the stored API key of another provider: send a new litellm_params.api_key",
+            );
+        }
+        let moved = policy::origin_of(dep.provider, dep.api_base.as_deref()) != policy::origin_of(old.provider, old.api_base.as_deref());
+        let default_dest = policy::origin_of(dep.provider, dep.api_base.as_deref()) == policy::origin_of(dep.provider, None);
+        if moved && !default_dest && !asked_confirm {
+            return lerr(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!(
+                    "changing api_base sends the stored API key to the new endpoint: send a new litellm_params.api_key, or repeat litellm_params.{} = true in this request",
+                    policy::CONFIRM_FIELD
+                ),
+            );
+        }
+    }
     match st.api.replace(dep) {
         Ok(d) => {
             audit::record_in(
