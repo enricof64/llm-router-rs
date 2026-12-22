@@ -452,6 +452,8 @@ pub fn to_request_with(openai: &Value, upstream_model: &str, opts: &Options) -> 
                 if let (Some(eff), false) = (eff, forced) {
                     req.insert("thinking".into(), json!({"type":"adaptive"}));
                     req.insert("output_config".into(), json!({"effort":eff}));
+                    // adaptive thinking is thinking: Anthropic rejects temperature / top_k tuning with it
+                    thinking_on = true;
                 }
             }
         }
