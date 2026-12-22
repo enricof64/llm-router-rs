@@ -20,6 +20,31 @@ async fn read_all(resp: reqwest::Response) -> String {
     out
 }
 
+/// Status of the newest traffic entry answered by `backend` (waits until the request trace has been recorded).
+async fn recorded_status(r: &Rig, backend: &str) -> u16 {
+    let t0 = std::time::Instant::now();
+    loop {
+        // `warm` leaves an earlier 200 entry; the streamed request is the newest one.
+        if let Some(e) = r.sched.metrics.traffic(1).into_iter().find(|e| e.backend == backend && e.bytes > 0) {
+            return e.status;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "trace never recorded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn control_char_model_name_does_not_panic_and_non_ascii_works() {
+    let extra = "[models.\"m\\u0001x\"]\ntier=\"always_on_cpu\"\ndriver=\"process\"\ncommand=\"x\"\nport=21\nupstream_model=\"cc\"\nautostart=true\n\
+[models.\"modèle\"]\ntier=\"always_on_cpu\"\ndriver=\"process\"\ncommand=\"x\"\nport=22\nupstream_model=\"nn\"\nautostart=true\n";
+    let r = rig_with(&format!("{CFG}\n{extra}")).await;
+    for (m, stream) in [("m\u{1}x", false), ("m\u{1}x", true), ("modèle", false), ("modèle", true)] {
+        let resp = r.chat(m, serde_json::json!({"stream": stream})).await;
+        assert_eq!(resp.status(), 200, "{m:?} stream={stream}");
+        let _ = read_all(resp).await;
+    }
+}
+
 #[tokio::test]
 async fn keepalive_precedes_first_chunk_during_slow_swap() {
     let r = rig_delays(&sse_cfg(50, 5), 3, 20, &[("coder", 600)]).await;
@@ -67,6 +92,7 @@ async fn stalled_stream_is_closed_by_idle_timeout() {
     assert!(body.contains("\"i\":0"), "{body}");
     assert!(body.contains("stream_idle_timeout"), "{body}");
     assert!(!body.contains("[DONE]"));
+    assert_eq!(recorded_status(&r, "qwen").await, 504, "a stream cut by the idle timeout is not a 200 in the metrics");
     // the slot is released
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(r.sched.backend("qwen").unwrap().in_flight(), 0);
@@ -93,6 +119,7 @@ async fn mid_stream_failure_emits_error_event_without_splicing() {
     assert!(body.contains("\"i\":0"), "{body}");
     assert!(body.contains("\"type\":\"upstream_error\""), "{body}");
     assert!(!body.contains("[DONE]"));
+    assert_eq!(recorded_status(&r, "qwen").await, 502, "a stream that broke mid-way is not a 200 in the metrics");
     assert_eq!(r.sched.backend("qwen").unwrap().in_flight(), 0, "in-flight released");
 }
 

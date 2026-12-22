@@ -43,6 +43,8 @@ async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration, tr: &mu
         match next {
             Err(_) => {
                 let _ = tx.send(Ok(event("stream_idle_timeout", &format!("no data from the backend for {}s", idle.as_secs_f64())))).await;
+                // The client already got 200; record the real outcome so broken streams do not count as successes.
+                tr.set_status(504);
                 tr.complete();
                 return;
             }
@@ -59,6 +61,7 @@ async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration, tr: &mu
             // After the first byte: no fallback, no splicing of another backend (§19 rule 6).
             Ok(Some(Err(e))) => {
                 let _ = tx.send(Ok(event("upstream_error", &format!("upstream stream failed: {e}")))).await;
+                tr.set_status(502);
                 tr.complete();
                 return;
             }
@@ -184,7 +187,7 @@ pub async fn route(
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
         .header("x-accel-buffering", "no")
-        .header("x-resolved-model", HeaderValue::from_str(&primary).unwrap())
+        .header("x-resolved-model", HeaderValue::from_str(&primary).unwrap_or(HeaderValue::from_static("")))
         .header("x-alias", HeaderValue::from_str(&alias).unwrap_or(HeaderValue::from_static("")))
         .body(body_of(rx))
         .unwrap()
@@ -218,7 +221,7 @@ fn fast_response(
         rb = rb.header(k, v);
     }
     rb = rb
-        .header("x-resolved-model", HeaderValue::from_str(&a.backend).unwrap())
+        .header("x-resolved-model", HeaderValue::from_str(&a.backend).unwrap_or(HeaderValue::from_static("")))
         .header("x-swap-duration-ms", a.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
     let span = tracing::Span::current();

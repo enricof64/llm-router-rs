@@ -51,7 +51,7 @@ pub(super) fn won(st: &AppState, resolved: &Resolved, cand: &str, mcfg: &Model, 
     Won { up, att, headers, ct_default }
 }
 
-fn gate_error(secs: f64, limit: f64, engine: &str) -> Response {
+pub(super) fn gate_error(secs: f64, limit: f64, engine: &str) -> Response {
     err(
         StatusCode::SERVICE_UNAVAILABLE,
         "audio_too_long_for_fallback",
@@ -191,7 +191,7 @@ pub(super) fn finish_up(w: Won, alias: &str, act: ActivityGuard, mut tr: Trace) 
         rb = rb.header(header::CONTENT_TYPE, c);
     }
     rb = rb
-        .header("x-resolved-model", HeaderValue::from_str(&att.backend).unwrap())
+        .header("x-resolved-model", HeaderValue::from_str(&att.backend).unwrap_or(HeaderValue::from_static("")))
         .header("x-swap-duration-ms", att.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
     for (k, v) in &headers {

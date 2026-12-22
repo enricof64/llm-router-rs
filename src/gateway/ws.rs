@@ -86,9 +86,13 @@ async fn ws_route(
         };
         match connect_upstream(&att, path, &upstream_query(&q, &att.upstream_model)).await {
             Ok(up) => {
-                let Attempt { backend, swap_ms, guard, .. } = att;
+                let Attempt { backend, swap_ms, guard, queue_ms, .. } = att;
                 let idle = Duration::from_secs(cfg.server.ws_idle_timeout_s.max(1));
-                tr.set_backend(&backend, 0, swap_ms, cand != resolved.backend);
+                let fell_back = cand != resolved.backend;
+                if fell_back {
+                    st.metrics.fallback(&resolved.backend, &cand);
+                }
+                tr.set_backend(&backend, queue_ms, swap_ms, fell_back);
                 tr.set_status(101);
                 let mut resp = ws.on_upgrade(move |sock| relay(sock, up, guard, act, idle, tr));
                 let h = resp.headers_mut();
@@ -104,7 +108,8 @@ async fn ws_route(
             Err(e) => last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {e}")),
         }
     }
-    last
+    // Stamp the failure on the trace: a dropped, unstamped trace would be recorded as a client cancellation (499).
+    rec(tr, last)
 }
 
 /// Query for the upstream socket: every client parameter except `model` is kept, `model` is the upstream model name.
@@ -255,6 +260,11 @@ async fn relay(client: WebSocket, up: Upstream, _guard: InFlightGuard, _act: Act
                     let is_close = matches!(m, UMsg::Close(_));
                     if matches!(m, UMsg::Text(_) | UMsg::Binary(_)) {
                         last_data = Instant::now();
+                    }
+                    match &m {
+                        UMsg::Text(t) => tr.chunk(t.as_bytes()),
+                        UMsg::Binary(b) => tr.chunk(b),
+                        _ => {}
                     }
                     if let Some(c) = to_client(m) {
                         if !tsend(&mut ctx, c).await {
