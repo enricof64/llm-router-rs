@@ -150,7 +150,14 @@ async fn env(o: &Opts) -> Env {
 
 impl Env {
     async fn apply(&self, t: &str) -> reqwest::Response {
-        self.rig.http.post(format!("{}/admin/api/config/apply", self.admin)).body(t.to_string()).send().await.unwrap()
+        self.rig
+            .http
+            .post(format!("{}/admin/api/config/apply", self.admin))
+            .header("content-type", "application/toml")
+            .body(t.to_string())
+            .send()
+            .await
+            .unwrap()
     }
     async fn apply_ok(&self, t: &str) -> Value {
         let r = self.apply(t).await;
@@ -163,7 +170,14 @@ impl Env {
         self.rig.http.get(format!("{}{p}", self.admin)).send().await.unwrap().json().await.unwrap()
     }
     async fn post(&self, p: &str, body: &str) -> reqwest::Response {
-        self.rig.http.post(format!("{}{p}", self.admin)).body(body.to_string()).send().await.unwrap()
+        self.rig
+            .http
+            .post(format!("{}{p}", self.admin))
+            .header("content-type", "application/toml")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap()
     }
     async fn config_text(&self) -> String {
         self.rig.http.get(format!("{}/admin/api/config", self.admin)).send().await.unwrap().text().await.unwrap()

@@ -397,12 +397,21 @@ async fn audit_log_records_every_change_and_rotates() {
         .http
         .post(e.url("/admin/api/config/apply"))
         .header("x-admin-actor", "alice\tsmith")
+        .header("content-type", "application/toml")
         .body(t.replace("drain_timeout_s = 5", "drain_timeout_s = 6"))
         .send()
         .await
         .unwrap();
     assert_eq!(apply.status(), 200);
-    let bad = e.rig.http.post(e.url("/admin/api/config/apply")).body("nope = = =").send().await.unwrap();
+    let bad = e
+        .rig
+        .http
+        .post(e.url("/admin/api/config/apply"))
+        .header("content-type", "application/toml")
+        .body("nope = = =")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(bad.status(), 422);
     let hist = e.get("/admin/api/config/history").await;
     let b = hist["backups"][0]["name"].as_str().unwrap().to_string();
@@ -689,4 +698,93 @@ async fn ui_has_the_new_tabs_and_stays_self_contained() {
     for attr in [" onclick=\"", " onload=\"", " onerror=\""] {
         assert!(!html.contains(attr), "inline handler {attr}");
     }
+}
+
+#[tokio::test]
+async fn structured_edit_refuses_when_the_file_differs_from_the_active_text() {
+    let e = env(&base("")).await;
+    // a hand edit that was never reloaded
+    let hand = e.file().replace("drain_timeout_s = 5", "drain_timeout_s = 7");
+    std::fs::write(&e.path, &hand).unwrap();
+    let (st, v) = e.put("/admin/api/config/aliases/fast", json!({"strategy": "active", "mode": "hot", "fallbacks": ["qwen"]})).await;
+    assert_eq!(st, 409, "{v}");
+    assert_eq!(e.file(), hand, "the hand edit must be left alone");
+    let (st, _) =
+        e.put("/admin/api/config/aliases/fast?dry_run=1", json!({"strategy": "active", "mode": "hot", "fallbacks": ["qwen"]})).await;
+    assert_eq!(st, 409);
+    // after a reload the same edit goes through and keeps the hand edit
+    assert_eq!(e.rig.http.post(e.url("/admin/api/config/reload")).send().await.unwrap().status(), 200);
+    let (st, v) = e.put("/admin/api/config/aliases/fast", json!({"strategy": "active", "mode": "hot", "fallbacks": ["qwen"]})).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(e.file().contains("drain_timeout_s = 7"));
+}
+
+#[tokio::test]
+async fn admin_refuses_cross_origin_mutations_foreign_hosts_and_untyped_config_bodies() {
+    let e = env_tok(&base(""), None).await;
+    let host = e.admin.trim_start_matches("http://").to_string();
+    let post = |p: &str| e.rig.http.post(e.url(p));
+    // same-origin and header-less (curl, ctl) are fine
+    assert_eq!(
+        post("/admin/api/maintenance")
+            .header("origin", format!("http://{host}"))
+            .json(&json!({"on": false}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(post("/admin/api/maintenance").json(&json!({"on": false})).send().await.unwrap().status(), 200);
+    // another origin, even on a no-body POST (a simple cross-site request)
+    for o in ["http://evil.example", "null", "http://127.0.0.1:1"] {
+        let r = post("/admin/api/models/qwen/stop").header("origin", o).send().await.unwrap();
+        assert_eq!(r.status(), 403, "{o}");
+    }
+    assert_eq!(e.rig.count("stop:qwen"), 0);
+    // DNS rebinding: a domain name in Host with no admin token
+    let r = e.rig.http.get(e.url("/admin/api/status")).header("host", "rebind.example").send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    // config bodies must declare application/json or application/toml
+    for ct in ["text/plain", "application/x-www-form-urlencoded", ""] {
+        let mut rb = post("/admin/api/config/apply").body(e.file());
+        if !ct.is_empty() {
+            rb = rb.header("content-type", ct);
+        }
+        assert_eq!(rb.send().await.unwrap().status(), 415, "{ct:?}");
+    }
+    for ct in ["application/toml", "application/json; charset=utf-8"] {
+        let r = post("/admin/api/config/validate").header("content-type", ct).body(e.file()).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{ct}");
+    }
+    // the allowlist admits a named origin and host
+    let cfg = base("admin_allowed_origins = [\"http://ui.internal:8084\"]");
+    let e2 = env_tok(&cfg, None).await;
+    let r = e2
+        .rig
+        .http
+        .post(e2.url("/admin/api/maintenance"))
+        .header("origin", "http://ui.internal:8084")
+        .json(&json!({"on": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = e2.rig.http.get(e2.url("/admin/api/status")).header("host", "ui.internal:8084").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    // with a token the Host rule is off (the token is the secret), the Origin rule stays
+    let e3 = env_tok(&base(""), Some("tok")).await;
+    let r = e3.rig.http.get(e3.url("/admin/api/status")).header("host", "rebind.example").bearer_auth("tok").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = e3
+        .rig
+        .http
+        .post(e3.url("/admin/api/maintenance"))
+        .header("origin", "http://evil.example")
+        .bearer_auth("tok")
+        .json(&json!({"on": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
 }

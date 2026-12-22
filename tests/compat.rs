@@ -159,15 +159,12 @@ upstream_model="cloud-up"
 }
 
 #[tokio::test]
-async fn upstream_never_attaches_router_credential_for_a_fake_token() {
+async fn upstream_never_proxies_remote_models_so_the_router_credential_cannot_leak() {
     let (url, http) = echo_auth_rig("none").await;
     let u = format!("{url}/upstream/cloud/v1/models");
-    let fake: serde_json::Value = http.get(&u).bearer_auth("anything").send().await.unwrap().json().await.unwrap();
-    assert_eq!(fake["auth"], "", "router credential leaked to an unauthenticated caller");
-    let none: serde_json::Value = http.get(&u).send().await.unwrap().json().await.unwrap();
-    assert_eq!(none["auth"], "");
-    let real: serde_json::Value = http.get(&u).bearer_auth("secret").send().await.unwrap().json().await.unwrap();
-    assert_eq!(real["auth"], "Bearer router-secret");
+    for rb in [http.get(&u), http.get(&u).bearer_auth("anything"), http.get(&u).bearer_auth("secret")] {
+        assert_eq!(rb.send().await.unwrap().status(), 403, "remote models are refused on /upstream for every caller");
+    }
 }
 
 #[tokio::test]

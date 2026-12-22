@@ -27,12 +27,33 @@ fn event(kind: &str, msg: &str) -> Bytes {
     Bytes::from(format!("data: {}\n\n", json!({"error": {"type": kind, "message": msg}})))
 }
 
+/// Send one chunk to the client, giving up after `wt` (a client that stopped reading must not keep its guards forever).
+/// False = the client is gone or too slow: the caller ends the stream, which drops the upstream request and the guards.
+async fn send(tx: &Sender<Chunk>, c: Chunk, wt: Option<Duration>) -> bool {
+    match wt {
+        None => tx.send(c).await.is_ok(),
+        Some(d) => matches!(tokio::time::timeout(d, tx.send(c)).await, Ok(Ok(()))),
+    }
+}
+
+fn write_timeout(cfg: &crate::config::Config) -> Option<Duration> {
+    (cfg.server.stream_write_timeout_s > 0).then(|| Duration::from_secs(cfg.server.stream_write_timeout_s))
+}
+
 fn body_of(rx: tokio::sync::mpsc::Receiver<Chunk>) -> Body {
     Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|c| (c, rx)) }))
 }
 
 /// Forward upstream chunks unchanged until the upstream ends, goes silent for `idle`, fails, or the client leaves.
-async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration, tr: &mut Trace, rw: (&str, &str), translate: bool) {
+async fn pipe(
+    up: reqwest::Response,
+    tx: &Sender<Chunk>,
+    idle: Duration,
+    wt: Option<Duration>,
+    tr: &mut Trace,
+    rw: (&str, &str),
+    translate: bool,
+) {
     let ct = up.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
     let translate = translate && up.status().is_success();
     let s = super::rewrite::wrap(Box::pin(up.bytes_stream()), ct.as_deref(), rw.0, rw.1);
@@ -45,7 +66,8 @@ async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration, tr: &mu
         };
         match next {
             Err(_) => {
-                let _ = tx.send(Ok(event("stream_idle_timeout", &format!("no data from the backend for {}s", idle.as_secs_f64())))).await;
+                let _ =
+                    send(tx, Ok(event("stream_idle_timeout", &format!("no data from the backend for {}s", idle.as_secs_f64()))), wt).await;
                 // The client already got 200; record the real outcome so broken streams do not count as successes.
                 tr.set_status(504);
                 tr.complete();
@@ -57,13 +79,13 @@ async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration, tr: &mu
             }
             Ok(Some(Ok(b))) => {
                 tr.chunk(&b);
-                if tx.send(Ok(b)).await.is_err() {
+                if !send(tx, Ok(b), wt).await {
                     return;
                 }
             }
             // After the first byte: no fallback, no splicing of another backend (§19 rule 6).
             Ok(Some(Err(e))) => {
-                let _ = tx.send(Ok(event("upstream_error", &format!("upstream stream failed: {e}")))).await;
+                let _ = send(tx, Ok(event("upstream_error", &format!("upstream stream failed: {e}"))), wt).await;
                 tr.set_status(502);
                 tr.complete();
                 return;
@@ -115,6 +137,7 @@ pub async fn route(
         Err(e) => return fail_trace(tr, resolve_err(e)),
     };
     let idle = Duration::from_secs(cfg.server.stream_idle_timeout_s.max(1));
+    let wt = write_timeout(&cfg);
     let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(16);
     // Fast path: the primary is Hot and (for ride aliases, which never swap) has a free slot. Nothing to wait for.
     let fast = st.sched.backend(&resolved.backend).is_some_and(|b| {
@@ -124,7 +147,7 @@ pub async fn route(
     // Test mode never starts a model: skip the keep-alive path (it exists to wait for a start) so a cold model gets the plain 503.
     if fast || st.sched.test_mode_on() {
         return match dispatch(&st, &cfg, &headers, &v, path, &model, prio, est).await {
-            Ok((up, att, alias)) => fast_response(up, att, &alias, act, tx, rx, idle, tr),
+            Ok((up, att, alias)) => fast_response(up, att, &alias, act, tx, rx, idle, wt, tr),
             Err(r) => fail_trace(tr, r),
         };
     }
@@ -144,7 +167,7 @@ pub async fn route(
                 tokio::select! {
                     _ = tx.closed() => return,
                     _ = tick.tick() => {
-                        if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                        if !send(&tx, Ok(Bytes::from_static(b": keepalive\n\n")), wt).await {
                             return;
                         }
                         st.metrics.keepalive_sent();
@@ -158,7 +181,7 @@ pub async fn route(
                     tr.set_backend(&att.backend, att.queue_ms, att.swap_ms, att.fallback);
                     tr.set_status(up.status().as_u16());
                     let _guard = att.guard;
-                    pipe(up, &tx, idle, &mut tr, (&att.upstream_model, &alias), att.translate_responses).await;
+                    pipe(up, &tx, idle, wt, &mut tr, (&att.upstream_model, &alias), att.translate_responses).await;
                 }
                 Ok((up, att, alias)) => {
                     tr.set_alias(&alias);
@@ -171,15 +194,15 @@ pub async fn route(
                         t = read_prefix(up, 4096, Duration::from_secs(5)) => t,
                     };
                     let text: String = text.chars().take(512).collect();
-                    let _ = tx.send(Ok(event("upstream_error", &format!("{} returned {status}: {text}", att.backend)))).await;
-                    let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                    let _ = send(&tx, Ok(event("upstream_error", &format!("{} returned {status}: {text}", att.backend))), wt).await;
+                    let _ = send(&tx, Ok(Bytes::from_static(b"data: [DONE]\n\n")), wt).await;
                 }
                 Err(r) => {
                     tr.set_status(r.status().as_u16());
                     tr.complete();
                     let msg = error_message(r).await;
-                    let _ = tx.send(Ok(event("backend_unavailable", &msg))).await;
-                    let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                    let _ = send(&tx, Ok(event("backend_unavailable", &msg)), wt).await;
+                    let _ = send(&tx, Ok(Bytes::from_static(b"data: [DONE]\n\n")), wt).await;
                 }
             }
         },
@@ -211,6 +234,7 @@ fn fast_response(
     tx: Sender<Chunk>,
     rx: tokio::sync::mpsc::Receiver<Chunk>,
     idle: Duration,
+    wt: Option<Duration>,
     mut tr: Trace,
 ) -> Response {
     tr.set_alias(alias);
@@ -227,9 +251,40 @@ fn fast_response(
     tokio::spawn(tracing::Instrument::instrument(
         async move {
             let _g = (a.guard, act);
-            pipe(up, &tx, idle, &mut tr, (&up_model, &alias_owned), translate).await;
+            pipe(up, &tx, idle, wt, &mut tr, (&up_model, &alias_owned), translate).await;
         },
         span,
     ));
     rb.body(body_of(rx)).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client that never reads: the pipe must give up after the write deadline instead of holding its guards forever.
+    #[tokio::test]
+    async fn pipe_gives_up_on_a_client_that_stops_reading() {
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                let s = futures_util::stream::unfold(0u32, |i| async move {
+                    Some((Ok::<_, std::io::Error>(Bytes::from(format!("data: {i}\n\n"))), i + 1))
+                });
+                axum::response::Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(s)).unwrap()
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let up = reqwest::get(&url).await.unwrap();
+        let (tx, _rx_never_read) = tokio::sync::mpsc::channel::<Chunk>(2);
+        let mut tr = crate::metrics::Metrics::new(10).begin("t".into(), "m", "interactive");
+        let done = tokio::time::timeout(
+            Duration::from_secs(10),
+            pipe(up, &tx, Duration::from_secs(30), Some(Duration::from_millis(300)), &mut tr, ("m", "a"), false),
+        )
+        .await;
+        assert!(done.is_ok(), "pipe kept waiting on a client that does not read");
+    }
 }
