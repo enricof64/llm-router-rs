@@ -33,6 +33,8 @@ secret_key_env = "ROUTER_SECRET_KEY"
 # Static bearer keys. Empty = open (bind to loopback/LAN only). Budgets exist only for API models (per deployment).
 # `admin = true` allows /model/new, /model/delete, /model/{id}/update, /model/info and /key/update; other keys are inference-only.
 # A key may also be allowed an API model through its access groups (entries of `allowed_aliases` naming a group).
+# API model deployments may only use a custom `api_base` (not the provider's own endpoint) with `litellm_params.allow_custom_api_base = true`;
+# link-local/metadata addresses, user info and query strings in `api_base` are always refused (ARCHITECTURE.md, API models).
 [[server.api_keys]]
 name = "admin"
 key_env = "ROUTER_ADMIN_KEY"

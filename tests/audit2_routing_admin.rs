@@ -165,7 +165,7 @@ async fn admin_key_allowed_list_accepts_api_model_names_and_access_groups() {
         )
     );
     let e = env(&text).await;
-    let dep = json!({"model_name": "paid-a", "litellm_params": {"model": "openai/up-id", "api_key": "sk-x", "api_base": "http://127.0.0.1:9/v1"},
+    let dep = json!({"model_name": "paid-a", "litellm_params": {"model": "openai/up-id", "api_key": "sk-x", "api_base": "http://127.0.0.1:9/v1", "allow_custom_api_base": true},
         "model_info": {"id": "dep-1", "access_groups": ["paid"]}});
     let r = e.rig.http.post(format!("{}/model/new", e.rig.url)).bearer_auth("root-key").json(&dep).send().await.unwrap();
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());

@@ -2,6 +2,7 @@
 //! (ARCHITECTURE "API models and the management API"). A deployment is a `remote` backend that lives next to the config
 //! models, is always Hot, takes no pool lock and never swaps or evicts anything.
 pub mod mgmt;
+pub mod policy;
 pub mod serve;
 pub mod store;
 
@@ -13,6 +14,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use store::{Row, Store};
+
+/// How long the spend history of a DELETED deployment is kept (by id) so that adding the same id again restores it:
+/// the longest budget window an admin can configure (366 days). After that the row is purged and the id starts at zero.
+pub const SPEND_RETENTION_MS: u64 = MAX_WINDOW_S * 1000;
 
 pub const REDACTED: &str = "***redacted***";
 /// Computed on output; never stored from the client's `model_info`.
@@ -125,6 +130,11 @@ fn secret_like(name: &str) -> bool {
     ["key", "token", "secret", "password", "passwd", "credential", "auth"].iter().any(|w| n.contains(w))
 }
 
+/// Spend and in-flight reservations of one deployment id. Shared (`Arc`) by every revision of the deployment, so a
+/// `PATCH /model/{id}/update` can neither lose nor duplicate what a request still in flight charges, and by the deployment's
+/// tombstone after a delete (see `ApiModels::remove`).
+pub type Ledger = Arc<Mutex<DepState>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct DepState {
     pub window_start_ms: u64,
@@ -132,6 +142,54 @@ pub struct DepState {
     pub spend_total: f64,
     pub last_error: Option<String>,
     pub dirty: bool,
+    /// Estimated cost of requests admitted and not settled yet (memory only, never persisted, never reset by a window roll).
+    pub reserved: f64,
+}
+
+fn roll(window_s: Option<u64>, st: &mut DepState, now: u64) {
+    if let Some(w) = window_s {
+        if now >= st.window_start_ms.saturating_add(w.saturating_mul(1000)) {
+            st.window_start_ms = now;
+            st.spend_window = 0.0;
+            st.dirty = true;
+        }
+    }
+}
+
+/// A claim on a deployment's budget held while a request is in flight. Dropping it without `settle` releases the claim and
+/// charges nothing (request refused, provider unreachable, error status).
+pub struct Reservation {
+    ledger: Ledger,
+    window_s: Option<u64>,
+    amount: f64,
+    open: bool,
+}
+
+impl Reservation {
+    pub fn amount(&self) -> f64 {
+        self.amount
+    }
+    /// Release the claim and charge `cost` in one critical section, so the budget never shows both or neither.
+    pub fn settle(mut self, now: u64, cost: f64) {
+        self.open = false;
+        let mut st = self.ledger.lock().unwrap();
+        st.reserved = (st.reserved - self.amount).max(0.0);
+        if cost.is_finite() && cost > 0.0 {
+            roll(self.window_s, &mut st, now);
+            st.spend_window += cost;
+            st.spend_total += cost;
+            st.dirty = true;
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.open {
+            let mut st = self.ledger.lock().unwrap();
+            st.reserved = (st.reserved - self.amount).max(0.0);
+        }
+    }
 }
 
 pub struct Dep {
@@ -150,7 +208,7 @@ pub struct Dep {
     /// `model_info` as stored (always has `id` and `access_groups`).
     pub info: Map<String, Value>,
     pub created_ms: u64,
-    state: Mutex<DepState>,
+    ledger: Ledger,
 }
 
 fn num_field(params: &Map<String, Value>, info: &Map<String, Value>, name: &str) -> Result<Option<f64>, String> {
@@ -175,7 +233,7 @@ impl Dep {
         mut info: Map<String, Value>,
         key: String,
         created_ms: u64,
-        state: DepState,
+        ledger: Ledger,
     ) -> Result<Dep, String> {
         if model_name.is_empty() || model_name.len() > 256 || model_name.chars().any(|c| c.is_control()) {
             return Err("model_name must be 1-256 printable characters".into());
@@ -202,6 +260,7 @@ impl Dep {
             "output_cost_per_token",
             "cache_read_input_token_cost",
             "cache_creation_input_token_cost",
+            policy::CONFIRM_FIELD,
         ];
         for k in params.keys() {
             if !known.contains(&k.as_str()) && secret_like(k) {
@@ -256,7 +315,7 @@ impl Dep {
             params,
             info,
             created_ms,
-            state: Mutex::new(state),
+            ledger,
         })
     }
 
@@ -265,56 +324,58 @@ impl Dep {
     }
 
     fn roll(&self, st: &mut DepState, now: u64) {
-        if let Some(w) = self.budget_window_s {
-            if now >= st.window_start_ms.saturating_add(w.saturating_mul(1000)) {
-                st.window_start_ms = now;
-                st.spend_window = 0.0;
-                st.dirty = true;
-            }
-        }
+        roll(self.budget_window_s, st, now);
     }
 
     pub fn state_copy(&self, now: u64) -> DepState {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.ledger.lock().unwrap();
         self.roll(&mut st, now);
         st.clone()
+    }
+
+    pub fn ledger(&self) -> Ledger {
+        self.ledger.clone()
     }
 
     pub fn reset_at_ms(&self, st: &DepState) -> Option<u64> {
         self.budget_window_s.map(|w| st.window_start_ms.saturating_add(w.saturating_mul(1000)))
     }
 
-    /// `Err(message)` when the window spend reached `max_budget`.
-    pub fn check_budget(&self, now: u64) -> Result<(), String> {
-        let Some(max) = self.max_budget else { return Ok(()) };
-        let st = self.state_copy(now);
-        if st.spend_window >= max {
-            let reset = self.reset_at_ms(&st).map(|r| format!(" Resets at {}.", crate::admin::audit::iso(r))).unwrap_or_default();
-            return Err(format!(
-                "Budget has been exceeded! Model: {} Current spend: {:.6}, Max budget: {:.6}.{reset}",
-                self.model_name, st.spend_window, max
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn charge(&self, now: u64, cost: f64) {
-        if !(cost.is_finite() && cost > 0.0) {
-            return;
-        }
-        let mut st = self.state.lock().unwrap();
+    /// Admission control: atomically check the budget against recorded spend PLUS what requests in flight may still cost, and
+    /// reserve `est` USD for this one. Rule: a request is admitted when nothing is in flight and the recorded spend is below
+    /// `max_budget` (so a lone request may overshoot by its own cost, as before), or when `spend + reserved + est` fits the
+    /// budget. N concurrent requests therefore cannot all pass on the same remaining budget. `Err(message)` otherwise.
+    pub fn reserve(&self, now: u64, est: f64) -> Result<Reservation, String> {
+        let est = if est.is_finite() && est > 0.0 { est } else { 0.0 };
+        let mut st = self.ledger.lock().unwrap();
         self.roll(&mut st, now);
-        st.spend_window += cost;
-        st.spend_total += cost;
-        st.dirty = true;
+        if let Some(max) = self.max_budget {
+            let idle = st.reserved <= 1e-12;
+            let fits = st.spend_window + st.reserved + est <= max;
+            let open = st.spend_window < max;
+            if !(open && (idle || fits)) {
+                let reset = self.reset_at_ms(&st).map(|r| format!(" Resets at {}.", crate::admin::audit::iso(r))).unwrap_or_default();
+                let held = if st.reserved > 1e-12 && open {
+                    format!(" (+{:.6} reserved by requests in flight)", st.reserved)
+                } else {
+                    String::new()
+                };
+                return Err(format!(
+                    "Budget has been exceeded! Model: {} Current spend: {:.6}{held}, Max budget: {:.6}.{reset}",
+                    self.model_name, st.spend_window, max
+                ));
+            }
+        }
+        st.reserved += est;
+        Ok(Reservation { ledger: self.ledger.clone(), window_s: self.budget_window_s, amount: est, open: true })
     }
 
     pub fn note_error(&self, msg: &str) {
         let m: String = msg.chars().filter(|c| !c.is_control()).take(200).collect();
-        self.state.lock().unwrap().last_error = Some(m);
+        self.ledger.lock().unwrap().last_error = Some(m);
     }
     pub fn clear_error(&self) {
-        self.state.lock().unwrap().last_error = None;
+        self.ledger.lock().unwrap().last_error = None;
     }
 
     pub fn public_json(&self, now: u64) -> Value {
@@ -333,7 +394,7 @@ impl Dep {
     }
 
     fn row(&self) -> Row {
-        let st = self.state.lock().unwrap();
+        let st = self.ledger.lock().unwrap();
         Row {
             id: self.id.clone(),
             model_name: self.model_name.clone(),
@@ -353,6 +414,9 @@ pub struct ApiModels {
     /// Why the management API cannot work (missing or wrong secret, unreadable store). `None` when fine or not in use.
     init_error: Option<String>,
     deps: RwLock<BTreeMap<String, Arc<Dep>>>,
+    /// Ledgers of deleted deployments that may still be charged by requests in flight (and are re-adopted when the same id
+    /// is added again before they are written out). Dropped by `flush` once nothing references them and they are persisted.
+    retired: Mutex<HashMap<String, (String, Ledger)>>,
     clock_offset_ms: AtomicI64,
     /// Serialises read-modify-write sequences of the management API (never held across an await).
     pub mgmt: Mutex<()>,
@@ -366,7 +430,14 @@ pub enum PutError {
 
 impl ApiModels {
     fn disabled(err: Option<String>) -> Self {
-        ApiModels { store: None, init_error: err, deps: Default::default(), clock_offset_ms: AtomicI64::new(0), mgmt: Mutex::new(()) }
+        ApiModels {
+            store: None,
+            init_error: err,
+            deps: Default::default(),
+            retired: Default::default(),
+            clock_offset_ms: AtomicI64::new(0),
+            mgmt: Mutex::new(()),
+        }
     }
 
     /// Opens the store when the feature is in use: an admin key exists in the config, or a store file already exists.
@@ -402,7 +473,7 @@ impl ApiModels {
                     spend_total: r.spend_total,
                     ..Default::default()
                 };
-                match Dep::build(&r.model_name, r.params, r.info, r.key, r.created_ms, st) {
+                match Dep::build(&r.model_name, r.params, r.info, r.key, r.created_ms, Arc::new(Mutex::new(st))) {
                     Ok(d) => {
                         deps.insert(d.id.clone(), Arc::new(d));
                     }
@@ -411,6 +482,7 @@ impl ApiModels {
             }
             store.load_overlay()
         });
+        let _ = store.purge_spend(crate::metrics::now_ms().saturating_sub(SPEND_RETENTION_MS));
         match load {
             Ok(ov) => cfg.overlay.set_all(ov),
             Err(e) => return Self::disabled(Some(e)),
@@ -419,6 +491,7 @@ impl ApiModels {
             store: Some(store),
             init_error: None,
             deps: RwLock::new(deps),
+            retired: Default::default(),
             clock_offset_ms: AtomicI64::new(0),
             mgmt: Mutex::new(()),
         }
@@ -451,6 +524,30 @@ impl ApiModels {
         v
     }
 
+    /// The ledger a deployment with this id must use: the live tombstone of a recently deleted deployment (in-memory, may hold
+    /// unflushed spend), else the persisted history (within `SPEND_RETENTION_MS`), else a fresh one. Call under `mgmt`.
+    pub fn ledger_for(&self, id: &str, name: &str, now: u64) -> Ledger {
+        if let Some((_, l)) = self.retired.lock().unwrap().get(id) {
+            return l.clone();
+        }
+        let hist =
+            self.store.as_ref().and_then(|s| s.load_spend(id, crate::metrics::now_ms().saturating_sub(SPEND_RETENTION_MS)).ok().flatten());
+        let _ = name;
+        let st = match hist {
+            Some((ws, sw, tot)) => DepState { window_start_ms: ws, spend_window: sw, spend_total: tot, dirty: true, ..Default::default() },
+            None => DepState { window_start_ms: now, dirty: true, ..Default::default() },
+        };
+        Arc::new(Mutex::new(st))
+    }
+
+    /// The id of the single recently deleted deployment called `name`, when a new one is created without an explicit id: the
+    /// spend history carries over a delete-and-re-add of the same name. `None` when there is none or it is ambiguous.
+    pub fn reusable_id(&self, name: &str) -> Option<String> {
+        let store = self.store.as_ref()?;
+        let ids = store.tombstones_named(name, crate::metrics::now_ms().saturating_sub(SPEND_RETENTION_MS)).ok()?;
+        (ids.len() == 1 && self.get(&ids[0]).is_none()).then(|| ids[0].clone())
+    }
+
     pub fn insert(&self, d: Dep) -> Result<Arc<Dep>, PutError> {
         let store = self.store.as_ref().ok_or_else(|| PutError::Store("API models are not enabled".into()))?;
         let mut g = self.deps.write().unwrap();
@@ -458,12 +555,14 @@ impl ApiModels {
             return Err(PutError::Conflict);
         }
         store.put_model(&d.row(), false).map_err(PutError::Store)?;
+        self.retired.lock().unwrap().remove(&d.id);
         let d = Arc::new(d);
         g.insert(d.id.clone(), d.clone());
         Ok(d)
     }
 
-    /// Replace an existing deployment (partial update): the spend state moves over in `Dep::build`'s caller.
+    /// Replace an existing deployment (partial update). The revision shares the old one's ledger (`Dep::build` is given
+    /// `old.ledger()`), and the store write touches only the editable columns, never the spend.
     pub fn replace(&self, d: Dep) -> Result<Arc<Dep>, PutError> {
         let store = self.store.as_ref().ok_or_else(|| PutError::Store("API models are not enabled".into()))?;
         let mut g = self.deps.write().unwrap();
@@ -476,11 +575,20 @@ impl ApiModels {
     pub fn remove(&self, id: &str) -> Result<bool, String> {
         let store = self.store.as_ref().ok_or("API models are not enabled")?;
         let mut g = self.deps.write().unwrap();
-        if !g.contains_key(id) {
-            return Ok(false);
+        let Some(d) = g.get(id).cloned() else { return Ok(false) };
+        let (ws, sw, tot) = {
+            let mut st = d.ledger.lock().unwrap();
+            roll(d.budget_window_s, &mut st, self.now_ms());
+            st.dirty = false;
+            (st.window_start_ms, st.spend_window, st.spend_total)
+        };
+        // the spend history stays (tombstoned, purged after SPEND_RETENTION_MS); only the editable record goes
+        if let Err(e) = store.delete_model(id, &d.model_name, crate::metrics::now_ms(), (ws, sw, tot)) {
+            d.ledger.lock().unwrap().dirty = true;
+            return Err(e);
         }
-        store.delete_model(id)?;
         g.remove(id);
+        self.retired.lock().unwrap().insert(id.to_string(), (d.model_name.clone(), d.ledger.clone()));
         Ok(true)
     }
 
@@ -528,28 +636,36 @@ impl ApiModels {
         self.store.as_ref().ok_or("API models are not enabled")?.put_overlay(hash, models)
     }
 
-    /// Write the spend of every deployment that changed since the last flush (batched; also called on shutdown).
+    /// Write the spend of every deployment that changed since the last flush (batched; also called on shutdown). Includes the
+    /// tombstones of deleted deployments until no request references them any more.
     pub fn flush(&self) {
         let Some(store) = &self.store else { return };
+        let mut all: Vec<(String, String, Ledger)> =
+            self.list().iter().map(|d| (d.id.clone(), d.model_name.clone(), d.ledger.clone())).collect();
+        all.extend(self.retired.lock().unwrap().iter().map(|(id, (n, l))| (id.clone(), n.clone(), l.clone())));
         let mut rows = Vec::new();
-        for d in self.list() {
-            let mut st = d.state.lock().unwrap();
+        let mut touched = Vec::new();
+        for (id, name, l) in &all {
+            let mut st = l.lock().unwrap();
             if st.dirty {
-                rows.push((d.id.clone(), st.window_start_ms, st.spend_window, st.spend_total));
+                rows.push((id.clone(), name.clone(), st.window_start_ms, st.spend_window, st.spend_total));
                 st.dirty = false;
+                touched.push(l.clone());
             }
         }
-        if rows.is_empty() {
-            return;
-        }
-        if let Err(e) = store.save_spend(&rows) {
-            tracing::warn!("API model spend flush failed (will retry): {e}");
-            for (id, ..) in &rows {
-                if let Some(d) = self.get(id) {
-                    d.state.lock().unwrap().dirty = true;
+        if !rows.is_empty() {
+            if let Err(e) = store.save_spend(&rows) {
+                tracing::warn!("API model spend flush failed (will retry): {e}");
+                for l in touched {
+                    l.lock().unwrap().dirty = true;
                 }
+                return;
             }
         }
+        // a tombstone nobody references (besides `all` and the map itself) and that is persisted can go
+        drop(all);
+        self.retired.lock().unwrap().retain(|_, (_, l)| Arc::strong_count(l) > 1 || l.lock().unwrap().dirty);
+        let _ = store.purge_spend(crate::metrics::now_ms().saturating_sub(SPEND_RETENTION_MS));
     }
 
     pub fn spawn_flusher(self: &Arc<Self>) {
@@ -575,7 +691,7 @@ impl ApiModels {
         }
         let mut by: BTreeMap<String, f64> = BTreeMap::new();
         for d in self.list() {
-            *by.entry(d.model_name.clone()).or_default() += d.state.lock().unwrap().spend_total;
+            *by.entry(d.model_name.clone()).or_default() += d.ledger.lock().unwrap().spend_total;
         }
         let _ = writeln!(
             out,

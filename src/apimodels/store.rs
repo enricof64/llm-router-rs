@@ -96,7 +96,14 @@ impl Store {
                 id TEXT PRIMARY KEY, model_name TEXT NOT NULL, params TEXT NOT NULL, info TEXT NOT NULL,
                 key_sealed BLOB NOT NULL, created_ms INTEGER NOT NULL,
                 window_start_ms INTEGER NOT NULL, spend_window REAL NOT NULL DEFAULT 0, spend_total REAL NOT NULL DEFAULT 0);
-             CREATE TABLE IF NOT EXISTS key_overlay (key_hash TEXT PRIMARY KEY, models TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS key_overlay (key_hash TEXT PRIMARY KEY, models TEXT NOT NULL);
+             -- the spend ledger, keyed by deployment id and independent of the editable record: it survives a PATCH untouched and
+             -- outlives a delete (deleted_ms set) so that re-adding the same id restores the history
+             CREATE TABLE IF NOT EXISTS spend (
+                id TEXT PRIMARY KEY, model_name TEXT NOT NULL, window_start_ms INTEGER NOT NULL,
+                spend_window REAL NOT NULL DEFAULT 0, spend_total REAL NOT NULL DEFAULT 0, deleted_ms INTEGER);
+             INSERT OR IGNORE INTO spend (id, model_name, window_start_ms, spend_window, spend_total, deleted_ms)
+                SELECT id, model_name, window_start_ms, spend_window, spend_total, NULL FROM models;",
         )
         .map_err(e)?;
         let s = Store { conn: Mutex::new(conn), crypto: Crypto::new(secret) };
@@ -124,7 +131,12 @@ impl Store {
     pub fn load_models(&self) -> Result<Vec<Row>, String> {
         let c = self.conn.lock().unwrap();
         let mut st = c
-            .prepare("SELECT id, model_name, params, info, key_sealed, created_ms, window_start_ms, spend_window, spend_total FROM models ORDER BY id")
+            .prepare(
+                "SELECT m.id, m.model_name, m.params, m.info, m.key_sealed, m.created_ms,
+                        COALESCE(s.window_start_ms, m.window_start_ms), COALESCE(s.spend_window, m.spend_window),
+                        COALESCE(s.spend_total, m.spend_total)
+                 FROM models m LEFT JOIN spend s ON s.id = m.id ORDER BY m.id",
+            )
             .map_err(e)?;
         let rows = st
             .query_map([], |r| {
@@ -164,14 +176,17 @@ impl Store {
         Ok(out)
     }
 
+    /// Insert or replace the EDITABLE record of a deployment. The spend ledger is never overwritten here: a missing ledger row
+    /// is created from `r` (first insert) and a tombstone is revived, nothing else.
     pub fn put_model(&self, r: &Row, replace: bool) -> Result<(), String> {
         let sealed = self.crypto.seal(r.key.as_bytes(), r.id.as_bytes());
-        let c = self.conn.lock().unwrap();
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(e)?;
         let verb = if replace { "INSERT OR REPLACE" } else { "INSERT" };
-        c.execute(
+        tx.execute(
             &format!(
                 "{verb} INTO models (id, model_name, params, info, key_sealed, created_ms, window_start_ms, spend_window, spend_total)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0)"
             ),
             params![
                 r.id,
@@ -181,31 +196,76 @@ impl Store {
                 sealed,
                 r.created_ms as i64,
                 r.window_start_ms as i64,
-                r.spend_window,
-                r.spend_total
             ],
         )
         .map_err(e)?;
-        Ok(())
+        tx.execute(
+            "INSERT OR IGNORE INTO spend (id, model_name, window_start_ms, spend_window, spend_total, deleted_ms) VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            params![r.id, r.model_name, r.window_start_ms as i64, r.spend_window, r.spend_total],
+        )
+        .map_err(e)?;
+        tx.execute("UPDATE spend SET model_name=?2, deleted_ms=NULL WHERE id=?1", params![r.id, r.model_name]).map_err(e)?;
+        tx.commit().map_err(e)
     }
 
-    pub fn delete_model(&self, id: &str) -> Result<(), String> {
-        self.conn.lock().unwrap().execute("DELETE FROM models WHERE id=?1", params![id]).map_err(e)?;
-        Ok(())
-    }
-
-    /// `(id, window_start_ms, spend_window, spend_total)` per deployment, one transaction.
-    pub fn save_spend(&self, rows: &[(String, u64, f64, f64)]) -> Result<(), String> {
+    /// Remove the editable record; keep the spend history as a tombstone stamped `now_ms` (`last` = final window/spend).
+    pub fn delete_model(&self, id: &str, name: &str, now_ms: u64, last: (u64, f64, f64)) -> Result<(), String> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction().map_err(e)?;
-        for (id, ws, sw, st) in rows {
+        tx.execute("DELETE FROM models WHERE id=?1", params![id]).map_err(e)?;
+        tx.execute(
+            "INSERT INTO spend (id, model_name, window_start_ms, spend_window, spend_total, deleted_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET model_name=?2, window_start_ms=?3, spend_window=?4, spend_total=?5, deleted_ms=?6",
+            params![id, name, last.0 as i64, last.1, last.2, now_ms as i64],
+        )
+        .map_err(e)?;
+        tx.commit().map_err(e)
+    }
+
+    /// `(id, model_name, window_start_ms, spend_window, spend_total)` per deployment, one transaction. Only ever touches the
+    /// ledger table (an upsert: it keeps `deleted_ms`, so a late flush cannot revive a tombstone).
+    pub fn save_spend(&self, rows: &[(String, String, u64, f64, f64)]) -> Result<(), String> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(e)?;
+        for (id, name, ws, sw, st) in rows {
             tx.execute(
-                "UPDATE models SET window_start_ms=?2, spend_window=?3, spend_total=?4 WHERE id=?1",
-                params![id, *ws as i64, sw, st],
+                "INSERT INTO spend (id, model_name, window_start_ms, spend_window, spend_total, deleted_ms) VALUES (?1, ?2, ?3, ?4, ?5, NULL)
+                 ON CONFLICT(id) DO UPDATE SET window_start_ms=?3, spend_window=?4, spend_total=?5",
+                params![id, name, *ws as i64, sw, st],
             )
             .map_err(e)?;
         }
         tx.commit().map_err(e)
+    }
+
+    /// `(window_start_ms, spend_window, spend_total)` kept for `id`, unless it was deleted before `min_deleted_ms`.
+    pub fn load_spend(&self, id: &str, min_deleted_ms: u64) -> Result<Option<(u64, f64, f64)>, String> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT window_start_ms, spend_window, spend_total FROM spend WHERE id=?1 AND (deleted_ms IS NULL OR deleted_ms >= ?2)",
+            params![id, min_deleted_ms as i64],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)),
+        )
+        .optional()
+        .map_err(e)
+    }
+
+    /// Ids of deleted deployments called `name` whose history is still retained.
+    pub fn tombstones_named(&self, name: &str, min_deleted_ms: u64) -> Result<Vec<String>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT id FROM spend WHERE model_name=?1 AND deleted_ms IS NOT NULL AND deleted_ms >= ?2").map_err(e)?;
+        let rows = st.query_map(params![name, min_deleted_ms as i64], |r| r.get::<_, String>(0)).map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    /// Drop the history of deployments deleted before `min_deleted_ms` (the retention limit).
+    pub fn purge_spend(&self, min_deleted_ms: u64) -> Result<(), String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM spend WHERE deleted_ms IS NOT NULL AND deleted_ms < ?1", params![min_deleted_ms as i64])
+            .map_err(e)?;
+        Ok(())
     }
 
     pub fn load_overlay(&self) -> Result<Vec<(String, Vec<String>)>, String> {
