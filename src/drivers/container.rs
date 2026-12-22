@@ -30,7 +30,7 @@ impl ContainerDriver {
             token,
             base_url: m.base_url.clone().unwrap_or_default().trim_end_matches('/').to_string(),
             cfg: m.clone(),
-            http: reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap(),
+            http: reqwest::Client::builder().timeout(Duration::from_secs(m.health_timeout_s.max(1))).build().unwrap(),
         }
     }
 
@@ -57,21 +57,11 @@ impl ContainerDriver {
         Ok(v["status"].as_str().unwrap_or("unknown").to_string())
     }
 
-    /// The engine's own HTTP health, same semantics as `ProcessDriver` (`health_path`, `ready_json`).
+    /// The engine's own HTTP health, same semantics as `ProcessDriver` (`health_path`, `ready_json`, `unloaded_json`, `sleeping_json`).
     async fn probe(&self) -> Health {
         let Some(path) = &self.cfg.health_path else { return Health::Ready };
         let origin = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
-        match self.http.get(format!("{origin}{path}")).send().await {
-            Ok(r) if r.status().is_success() => {
-                let Some(want) = &self.cfg.ready_json else { return Health::Ready };
-                match r.json::<serde_json::Value>().await {
-                    Ok(v) if want.iter().all(|(k, w)| v.get(k) == Some(w)) => Health::Ready,
-                    _ => Health::Loading,
-                }
-            }
-            Ok(r) => Health::Down(format!("http {}", r.status())),
-            Err(e) => Health::Down(e.to_string()),
-        }
+        classify_health(&self.cfg, self.http.get(format!("{origin}{path}")).send().await).await
     }
 }
 
@@ -124,5 +114,9 @@ impl RuntimeDriver for ContainerDriver {
 
     fn endpoint(&self) -> Endpoint {
         Endpoint { base_url: self.base_url.clone(), auth_header: None }
+    }
+
+    fn capabilities(&self) -> DriverCaps {
+        DriverCaps { sleep: self.cfg.sleeping_json.is_some(), ..Default::default() }
     }
 }

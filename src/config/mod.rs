@@ -325,7 +325,7 @@ pub struct Model {
     #[serde(default = "d_true")]
     pub listed: bool,
     pub health_path: Option<String>,
-    /// Per-request timeout of the `remote` health probe (`health_path`), seconds.
+    /// Per-request timeout of the HTTP health probe (`health_path`) of every driver, seconds.
     #[serde(default = "d_health_timeout")]
     pub health_timeout_s: u64,
     /// How long a transaction waits for each of this model's `depends_on` entries to be Ready before failing
