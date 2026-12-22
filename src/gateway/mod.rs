@@ -438,7 +438,11 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
         return fail(tr, r);
     }
     let est = estimate_tokens(&v);
-    let act = st.sched.begin_request(prio);
+    // Only a request that can reach a swappable (gpu_exclusive) backend counts as interactive activity.
+    let act = match crate::resolver::Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: est }, &*st.sched) {
+        Ok(r) => st.sched.begin_request_for(prio, r.candidate_names()),
+        Err(_) => st.sched.begin_untracked(), // dispatch fails the same way right away
+    };
     if stream::wants_stream(path, &v) {
         return stream::route(st, cfg, headers, v, path, model, prio, est, act, tr).await;
     }
@@ -662,7 +666,7 @@ pub(crate) async fn transcriptions_buffered(st: AppState, headers: HeaderMap, mu
         Ok(r) => r,
         Err(e) => return fail(tr, resolve_err(e)),
     };
-    let act = st.sched.begin_request(prio);
+    let act = st.sched.begin_request_for(prio, resolved.candidate_names());
     audio::stt_buffered(st, cfg, headers, resolved, fields, prio, act, tr).await
 }
 

@@ -503,6 +503,7 @@ function diffText(rep) {
 function reportNode(rep) {
   var box = h("div", {class: "diff"});
   (rep.errors || []).forEach(function (e) { box.appendChild(h("div", {class: "err"}, "error: " + e)); });
+  (rep.warnings || []).forEach(function (e) { box.appendChild(h("div", {class: "chg"}, "warning: " + e)); });
   var lines = diffLines(rep.diff);
   lines.forEach(function (x) { box.appendChild(h("div", {class: x[0]}, x[1])); });
   if (!lines.length && !(rep.errors || []).length) box.appendChild(h("div", {class: "mute"}, "no changes"));

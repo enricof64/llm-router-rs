@@ -13,7 +13,7 @@ ws_idle_timeout_s = 300                  # WebSocket sessions (/v1/realtime, /v1
 max_upload_bytes = 2147483648            # cap for pure-streaming multipart uploads above max_retryable_body_bytes (2 GiB)
 log_level = "info"
 admin_token_env = "ROUTER_ADMIN_TOKEN"   # optional: when this env var is set and non-empty, /admin/api/* requires "Authorization: Bearer <value>"
-shutdown_drain_s = 60
+shutdown_drain_s = 60                    # drain budget at shutdown; keep <= 80 so drain + 10 s pool wait + driver stop grace (<= 25 s) fits a 120 s container stop grace
 request_timeout_s = 900                  # total timeout of NON-streaming proxied requests (504 upstream_timeout); 0 = off
 upstream_header_timeout_s = 300          # request sent -> response headers, all proxied requests except streamed uploads (504); 0 = off
 default_max_tokens = 32768               # injected into chat/completions of config models without max_tokens/max_completion_tokens; 0 = off
@@ -342,6 +342,7 @@ upstream_model = "embedder"
 health_path = "/health"                  # optional: enables dependency gating
 ready_json = { state = "ready" }         # optional: Ready only when the body matches
 health_timeout_s = 5                     # per-probe HTTP timeout (default 5)
+engine_health_fail_fast = 0                # optional: after N consecutive failed health probes while the leader process is still alive, treat the backend as crashed (for wrapper scripts that outlive a dead engine); 0 = off, alert only
 
 [models.openrouter]
 tier = "remote"

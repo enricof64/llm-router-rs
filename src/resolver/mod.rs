@@ -35,6 +35,14 @@ pub struct Resolved {
     pub primary_wait_ms: Option<u64>,
 }
 
+impl Resolved {
+    /// Backends this request may end up on, for activity gating. A `ride` request never swaps, so it names none.
+    pub fn candidate_names(&self) -> impl Iterator<Item = &str> {
+        let all = (!self.ride).then(|| std::iter::once(self.backend.as_str()).chain(self.fallbacks.iter().map(String::as_str)));
+        all.into_iter().flatten()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
     #[error("unknown model or alias {0}")]
