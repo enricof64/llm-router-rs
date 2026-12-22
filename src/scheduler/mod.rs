@@ -26,8 +26,13 @@ mod hard5_tests;
 mod harden_tests;
 #[cfg(test)]
 mod rv1_tests;
+#[cfg(test)]
+mod rv3_tests;
 
 pub use crate::config::Priority;
+
+/// Longest wait for the pool in the final stop of `shutdown()` (after the drain deadline); on expiry the stops run anyway.
+const SHUTDOWN_POOL_MARGIN: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(10) };
 pub use test_mode::{MAX_TTL_S as TEST_MODE_MAX_TTL_S, TestModeInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -84,6 +89,9 @@ pub struct Backend {
     suppressed: AtomicBool,
     /// Admissions since the last transaction started: lets the transaction hold the pool until its waiters got in.
     claims: AtomicUsize,
+    /// Requests currently inside `acquire_for` (waiting for the transaction or a slot): when this drops to zero the claim
+    /// grace has nobody left to wait for (every waiter claimed or disconnected), so the pool is released at once.
+    seekers: AtomicUsize,
     /// Bumped on every intentional start/stop so a crash supervisor can tell its own generation is over.
     epoch: AtomicU64,
     epoch_notify: Notify,
@@ -125,6 +133,28 @@ pub struct InFlightGuard {
     backend: Arc<Backend>,
 }
 
+impl InFlightGuard {
+    pub fn backend_name(&self) -> &str {
+        &self.backend.name
+    }
+}
+
+/// Counts a request inside `acquire_for`; dropped on every exit, a cancelled (disconnected) request included.
+struct Seeker(Arc<Backend>);
+
+impl Seeker {
+    fn new(b: &Arc<Backend>) -> Self {
+        b.seekers.fetch_add(1, Ordering::SeqCst);
+        Self(b.clone())
+    }
+}
+
+impl Drop for Seeker {
+    fn drop(&mut self) {
+        self.0.seekers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.backend.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -145,6 +175,7 @@ impl Backend {
             notify: Notify::new(),
             suppressed: AtomicBool::new(false),
             claims: AtomicUsize::new(0),
+            seekers: AtomicUsize::new(0),
             epoch: AtomicU64::new(0),
             epoch_notify: Notify::new(),
             last_error: Mutex::new(None),
@@ -337,7 +368,7 @@ pub struct Scheduler {
     pub swap_count: AtomicU64,
     shutting_down: AtomicBool,
     hk_stop: watch::Sender<bool>,
-    hk_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    hk_handle: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Scheduler-owned tasks (transactions, crash handlers): shutdown joins them with a deadline, then aborts the rest.
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Last hang-detection round (`hang.rs`).
@@ -424,7 +455,7 @@ impl Scheduler {
             swap_count: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             hk_stop: watch::channel(false).0,
-            hk_handle: Mutex::new(None),
+            hk_handle: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
             last_probe: Mutex::new(None),
             home_busy: AtomicBool::new(false),
@@ -457,9 +488,28 @@ impl Scheduler {
         self.backend(n).unwrap_or_else(|| panic!("backend {n} not in the pool"))
     }
 
-    /// Tracks a request for priority gating; hold it for the whole request (incl. streamed body).
+    /// Tracks a request for priority gating; hold it for the whole request (incl. streamed body). Counts every interactive
+    /// request: use [`begin_request_for`](Self::begin_request_for) when the candidate backends are known.
     pub fn begin_request(self: &Arc<Self>, prio: Priority) -> ActivityGuard {
-        let interactive = prio == Priority::Interactive;
+        self.guard(prio == Priority::Interactive)
+    }
+
+    /// Like `begin_request`, but an interactive request counts as activity (it blocks background swaps and the home restore)
+    /// only if one of its candidate backends can contend for a GPU swap, i.e. is `gpu_exclusive`. Remote tiers, residents and
+    /// CPU helpers never swap, so their traffic must not starve background work. Unknown names count as non-contending.
+    pub fn begin_request_for<'a>(self: &Arc<Self>, prio: Priority, candidates: impl IntoIterator<Item = &'a str>) -> ActivityGuard {
+        let contends = prio == Priority::Interactive
+            && candidates.into_iter().any(|n| self.backend(n).is_some_and(|b| b.cfg().tier == Tier::GpuExclusive));
+        self.guard(contends)
+    }
+
+    /// A guard that never counts as interactive activity (metadata polls, WebSocket sessions: the session's in-flight guard
+    /// already keeps its model from being swapped away, and a session open for hours must not hold off the home restore).
+    pub fn begin_untracked(self: &Arc<Self>) -> ActivityGuard {
+        self.guard(false)
+    }
+
+    fn guard(self: &Arc<Self>, interactive: bool) -> ActivityGuard {
         if interactive {
             self.interactive_active.fetch_add(1, Ordering::SeqCst);
         }
@@ -564,7 +614,11 @@ impl Scheduler {
                             let deadline = Instant::now() + Duration::from_millis(1500);
                             // Waiters beyond an explicit slot limit queue for a slot after the transaction: not awaited here.
                             let waiters = b.cfg().slot_limit().map_or(waiters, |l| waiters.min(l));
-                            while b.claims.load(Ordering::SeqCst) < waiters && Instant::now() < deadline {
+                            // Nobody left inside `acquire_for` (all claimed or disconnected): nothing to wait for.
+                            while b.claims.load(Ordering::SeqCst) < waiters
+                                && b.seekers.load(Ordering::SeqCst) > 0
+                                && Instant::now() < deadline
+                            {
                                 tokio::time::sleep(Duration::from_millis(5)).await;
                             }
                         }
@@ -681,6 +735,7 @@ impl Scheduler {
     ) -> Result<(InFlightGuard, u64), SchedError> {
         let b = self.backend(name).ok_or_else(|| SchedError::Unknown(name.into()))?;
         let _queued = self.metrics.queue_guard(name, prio == Priority::Interactive);
+        let _seeker = Seeker::new(&b);
         let mut total = 0;
         for _ in 0..8 {
             if ride {
@@ -986,11 +1041,43 @@ impl Scheduler {
     /// exclusive model over VRAM a resident still needs. A resident that failed to start or to become healthy stays in
     /// `evicted` (retried by the next restore), one that came back (or was removed from the config) leaves it.
     async fn restore_residents(self: &Arc<Self>) -> TxnResult {
+        let (order, evicted) = self.restore_plan();
+        let mut first_err: Option<SchedError> = None;
+        for n in order {
+            if let Err(e) = self.restore_one(&n, &evicted).await {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Housekeeping variant: the pool is taken (never waited for) and released again around every single resident, so a
+    /// swap that queued meanwhile gets it between two restores instead of waiting for the whole list, and the restore loop
+    /// never holds the pool across more than one bounded start. Stops quietly as soon as the pool is no longer quiet.
+    async fn restore_residents_stepwise(self: &Arc<Self>) -> TxnResult {
+        let (order, evicted) = self.restore_plan();
+        let mut first_err: Option<SchedError> = None;
+        for n in order {
+            {
+                let Ok(_pool) = self.pool.try_lock() else { break };
+                if !self.pool_quiet() || self.shutting_down.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Err(e) = self.restore_one(&n, &evicted).await {
+                    first_err.get_or_insert(e);
+                }
+                self.recompute_reserve();
+            }
+            tokio::task::yield_now().await; // let a queued (FIFO) pool waiter in
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// restore_order first (evicted residents, plus remote services with a health probe: they are waited for in place),
+    /// then any other evicted resident.
+    fn restore_plan(&self) -> (Vec<String>, Vec<String>) {
         let evicted: Vec<String> = self.evicted.lock().unwrap().clone();
         let cfg = self.cfg.current();
-        let mut first_err: Option<SchedError> = None;
-        // restore_order first (evicted residents, plus remote services with a health probe: they are waited for in
-        // place), then any other evicted resident.
         let mut order: Vec<String> = cfg
             .scheduler
             .restore_order
@@ -1003,38 +1090,43 @@ impl Scheduler {
                 order.push(e.clone());
             }
         }
-        for n in order {
-            let b = self.bk(&n);
-            if !evicted.contains(&n) {
-                // an external service in restore_order: nothing to start, but the next step waits for its probe
-                if let Err(e) = self.wait_healthy(&b, &b).await {
-                    tracing::error!(model = %n, "restore wait failed: {e}");
-                }
-                continue;
+        (order, evicted)
+    }
+
+    /// One step of the restore list; the caller holds the pool.
+    async fn restore_one(self: &Arc<Self>, n: &str, evicted: &[String]) -> TxnResult {
+        let b = self.bk(n);
+        if !evicted.iter().any(|e| e == n) {
+            // an external service in restore_order: nothing to start, but the next step waits for its probe
+            if let Err(e) = self.wait_healthy(&b, &b).await {
+                tracing::error!(model = %n, "restore wait failed: {e}");
             }
-            b.suppressed.store(false, Ordering::SeqCst);
-            if b.reload.removed() {
-                // removed from the config while evicted: it must not come back
-                self.evicted.lock().unwrap().retain(|x| x != &n);
-                continue;
+            return Ok(());
+        }
+        b.suppressed.store(false, Ordering::SeqCst);
+        if b.reload.removed() {
+            // removed from the config while evicted: it must not come back
+            self.evicted.lock().unwrap().retain(|x| x != n);
+            return Ok(());
+        }
+        // A resident that already started but never became healthy is only waited for again: restarting a running
+        // engine would kill it.
+        let started = if b.state() == BackendState::Hot { Ok(()) } else { self.start_backend(&b).await };
+        // each step waits for real readiness before the next one (a no-op for engines whose start already did)
+        let r = match started {
+            Ok(()) => self.wait_healthy(&b, &b).await,
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(()) => {
+                self.evicted.lock().unwrap().retain(|x| x != n);
+                Ok(())
             }
-            // A resident that already started but never became healthy is only waited for again: restarting a running
-            // engine would kill it.
-            let started = if b.state() == BackendState::Hot { Ok(()) } else { self.start_backend(&b).await };
-            // each step waits for real readiness before the next one (a no-op for engines whose start already did)
-            let r = match started {
-                Ok(()) => self.wait_healthy(&b, &b).await,
-                Err(e) => Err(e),
-            };
-            match r {
-                Ok(()) => self.evicted.lock().unwrap().retain(|x| x != &n),
-                Err(e) => {
-                    tracing::error!(model = %n, "resident restore failed (kept for retry): {e}");
-                    first_err.get_or_insert(e);
-                }
+            Err(e) => {
+                tracing::error!(model = %n, "resident restore failed (kept for retry): {e}");
+                Err(e)
             }
         }
-        first_err.map_or(Ok(()), Err)
     }
 
     async fn start_backend(self: &Arc<Self>, b: &Arc<Backend>) -> TxnResult {
@@ -1291,9 +1383,10 @@ impl Scheduler {
         let _ = self.hk_stop.send(true);
         let to = Duration::from_secs(self.cfg.current().server.shutdown_drain_s);
         let deadline = Instant::now() + to;
-        let hk = self.hk_handle.lock().unwrap().take();
-        if let Some(mut h) = hk {
-            if tokio::time::timeout(to, &mut h).await.is_err() {
+        let hk: Vec<_> = std::mem::take(&mut *self.hk_handle.lock().unwrap());
+        for mut h in hk {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if tokio::time::timeout(left, &mut h).await.is_err() {
                 tracing::error!("housekeeping did not stop within the shutdown deadline: aborting it");
                 h.abort();
             }
@@ -1317,7 +1410,9 @@ impl Scheduler {
         }))
         .await;
         // Final stop under the pool, so nothing can be mid-start while we tear down.
-        let pool = self.lock_pool().await;
+        // The wait is bounded by `SHUTDOWN_POOL_MARGIN`, not by `pool_wait()` (up to 600 s): the whole shutdown must fit
+        // `shutdown_drain_s` + margin + the drivers' own stop grace, below the container runtime's stop timeout.
+        let pool = tokio::time::timeout(SHUTDOWN_POOL_MARGIN, self.pool.lock()).await;
         if pool.is_err() {
             tracing::error!("shutdown: the pool is still held, stopping backends anyway");
         }

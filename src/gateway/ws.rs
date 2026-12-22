@@ -73,7 +73,8 @@ async fn ws_route(
         Err(e) => return rec(tr, resolve_err(e)),
     };
     tr.set_alias(&resolved.alias);
-    let act = st.sched.begin_request(prio);
+    // A session lives for minutes or hours: it is not interactive activity (see `Scheduler::begin_untracked`).
+    let act = st.sched.begin_untracked();
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
     for cand in cands {

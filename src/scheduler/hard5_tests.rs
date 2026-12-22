@@ -389,3 +389,20 @@ async fn pending_launch_config_is_applied_before_the_resources_are_checked() {
     assert!(matches!(r, Err(SchedError::Insufficient(_))), "planned and checked with the old requirement: {r:?}");
     assert_eq!(t.count("start:b"), 1);
 }
+
+/// A joiner that never claims a slot (a caller that only waits for the model to be Hot, or a requester that disconnected
+/// after the result was published) must not make the finished transaction hold the pool for the whole claim grace (1.5 s):
+/// the grace ends as soon as nobody is left inside `acquire`.
+#[tokio::test]
+async fn a_joiner_that_never_claims_does_not_hold_the_pool_for_the_claim_grace() {
+    let t = rig().await;
+    let s = t.s.clone();
+    let waiter = tokio::spawn(async move { s.ensure_hot("a", Priority::Interactive).await });
+    let g = t.s.acquire("a", Priority::Interactive, false, Duration::from_millis(200)).await;
+    assert!(g.is_ok());
+    waiter.await.unwrap().unwrap();
+    let t0 = Instant::now();
+    let pool = tokio::time::timeout(Duration::from_secs(5), t.s.pool.lock()).await.expect("pool never released");
+    assert!(t0.elapsed() < Duration::from_millis(900), "the pool was held for the claim grace: {:?}", t0.elapsed());
+    drop(pool);
+}

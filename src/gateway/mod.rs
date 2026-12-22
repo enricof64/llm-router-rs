@@ -307,6 +307,20 @@ enum Prep {
 
 /// Make `cand` Hot, admit (slot reservation for ride aliases), and return what is needed to call it.
 async fn prepare(st: &AppState, cfg: &Config, cand: &str, prio: Priority, ride: bool, req: &str) -> Result<Attempt, Prep> {
+    prepare_with(st, cfg, cand, prio, ride, req, None).await
+}
+
+/// [`prepare`] with an optional slot already claimed by the caller (the stream fast path claims before it commits to the
+/// no-keep-alive route, so two requests cannot both pass a free-slot check for one slot). A claim for another backend is dropped.
+async fn prepare_with(
+    st: &AppState,
+    cfg: &Config,
+    cand: &str,
+    prio: Priority,
+    ride: bool,
+    req: &str,
+    pre: Option<InFlightGuard>,
+) -> Result<Attempt, Prep> {
     // Cloud spend guard (opt-in per remote model): refused as primary, skipped as fallback (the caller tries the next one).
     let guard = cfg.models.get(cand).filter(|m| crate::cloudguard::guarded(m));
     if let Some(m) = guard {
@@ -327,13 +341,14 @@ async fn prepare(st: &AppState, cfg: &Config, cand: &str, prio: Priority, ride: 
         }
     }
     let t0 = std::time::Instant::now();
-    let r = prepare_inner(st, cfg, cand, prio, ride, req, t0).await;
+    let r = prepare_inner(st, cfg, cand, prio, ride, req, t0, pre.filter(|g| g.backend_name() == cand)).await;
     if guard.is_some() && r.is_err() {
         crate::cloudguard::unreserve(cand);
     }
     r
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_inner(
     st: &AppState,
     cfg: &Config,
@@ -342,7 +357,22 @@ async fn prepare_inner(
     ride: bool,
     req: &str,
     t0: std::time::Instant,
+    pre: Option<InFlightGuard>,
 ) -> Result<Attempt, Prep> {
+    if let Some(guard) = pre {
+        st.sched.metrics.admission("admitted");
+        let b = st.sched.backend(cand).unwrap();
+        return Ok(Attempt {
+            backend: cand.into(),
+            swap_ms: 0,
+            guard,
+            queue_ms: t0.elapsed().as_millis() as u64,
+            fallback: false,
+            ep: b.driver().endpoint(),
+            upstream_model: b.cfg().upstream_model.clone(),
+            translate_responses: false,
+        });
+    }
     // `ride` never swaps and keeps the short spillover wait. An ordinary request queues for a slot of a model held by
     // `max_concurrency` up to the model's own budget (`queue_timeout_s`, default the request timeout), not the ride wait.
     let slot_wait = match cfg.models.get(cand) {
@@ -438,11 +468,15 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
         return fail(tr, r);
     }
     let est = estimate_tokens(&v);
-    let act = st.sched.begin_request(prio);
+    // Only a request that can reach a swappable (gpu_exclusive) backend counts as interactive activity.
+    let act = match crate::resolver::Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: est }, &*st.sched) {
+        Ok(r) => st.sched.begin_request_for(prio, r.candidate_names()),
+        Err(_) => st.sched.begin_untracked(), // dispatch fails the same way right away
+    };
     if stream::wants_stream(path, &v) {
         return stream::route(st, cfg, headers, v, path, model, prio, est, act, tr).await;
     }
-    match dispatch(&st, &cfg, &headers, &v, path, &model, prio, est).await {
+    match dispatch(&st, &cfg, &headers, &v, path, &model, prio, est, None).await {
         Ok((up, att, alias)) => {
             tr.set_alias(&alias);
             finish(up, att, &alias, act, tr)
@@ -463,6 +497,7 @@ async fn dispatch(
     model: &str,
     prio: Priority,
     est: u64,
+    mut pre: Option<InFlightGuard>,
 ) -> Result<(reqwest::Response, Attempt, String), Response> {
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     for _round in 0..3 {
@@ -495,10 +530,14 @@ async fn dispatch(
             // `spillover` queue_timeout_ms: an interactive request does not wait longer than that for the primary to become
             // ready; the overflow target (next candidate) takes over. The primary's transaction keeps running without us.
             let wait = resolved.primary_wait_ms.filter(|_| i == 0 && n > 1 && prio == Priority::Interactive);
+            let claim = if i == 0 { pre.take() } else { None };
             let prepared = match wait {
                 Some(ms) => {
-                    match tokio::time::timeout(Duration::from_millis(ms), prepare(st, cfg, &cand, prio, resolved.ride, req_id(headers)))
-                        .await
+                    match tokio::time::timeout(
+                        Duration::from_millis(ms),
+                        prepare_with(st, cfg, &cand, prio, resolved.ride, req_id(headers), claim),
+                    )
+                    .await
                     {
                         Ok(p) => p,
                         Err(_) => {
@@ -507,7 +546,7 @@ async fn dispatch(
                         }
                     }
                 }
-                None => prepare(st, cfg, &cand, prio, resolved.ride, req_id(headers)).await,
+                None => prepare_with(st, cfg, &cand, prio, resolved.ride, req_id(headers), claim).await,
             };
             let mut att = match prepared {
                 Ok(a) => a,
@@ -662,7 +701,7 @@ pub(crate) async fn transcriptions_buffered(st: AppState, headers: HeaderMap, mu
         Ok(r) => r,
         Err(e) => return fail(tr, resolve_err(e)),
     };
-    let act = st.sched.begin_request(prio);
+    let act = st.sched.begin_request_for(prio, resolved.candidate_names());
     audio::stt_buffered(st, cfg, headers, resolved, fields, prio, act, tr).await
 }
 

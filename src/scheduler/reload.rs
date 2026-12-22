@@ -72,6 +72,8 @@ pub struct ValidateReport {
     /// Diff against the active config (present when the text parsed).
     pub diff: Option<ConfigDiff>,
     pub restart_required: Vec<String>,
+    /// Non-fatal advice (`Config::warnings`); never blocks an apply.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -117,13 +119,20 @@ impl Scheduler {
     /// Parse + validate `text` without side effects.
     pub fn validate_text(&self, text: &str) -> ValidateReport {
         match Config::parse(text) {
-            Err(e) => ValidateReport { ok: false, errors: vec![format!("parse error: {e}")], diff: None, restart_required: vec![] },
+            Err(e) => ValidateReport {
+                ok: false,
+                errors: vec![format!("parse error: {e}")],
+                diff: None,
+                restart_required: vec![],
+                warnings: vec![],
+            },
             Ok(new) => {
                 let errors = new.validate();
                 let cur = self.cfg.current();
                 ValidateReport {
                     ok: errors.is_empty(),
                     errors,
+                    warnings: new.warnings(),
                     diff: Some(diff::diff(&cur, &new)),
                     restart_required: diff::restart_required(&self.cfg.boot, &new),
                 }
@@ -281,7 +290,9 @@ impl Scheduler {
             if newly_removed {
                 removed.push(b.name.clone());
                 let s = self.clone();
-                tokio::spawn(async move { s.retire(b).await });
+                // Tracked: shutdown aborts a retire that is still draining at the deadline (dropping the pool guard it holds).
+                let h = tokio::spawn(async move { s.retire(b).await });
+                self.track(h);
             }
         }
         // The resident set (and their `reserved_vram_mib`) may have changed: `{vram_reserve_mib}` must not wait for the next swap.

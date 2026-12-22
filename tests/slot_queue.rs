@@ -76,3 +76,32 @@ async fn ride_requests_keep_their_short_wait() {
     assert!(ride.text().await.unwrap().contains("slots_full"));
     assert!(t0.elapsed() < Duration::from_millis(900), "ride waited too long: {:?}", t0.elapsed());
 }
+
+/// Two streams arriving together on an idle, hot, one-slot model: exactly one claims the slot, the other is queued WITH
+/// keep-alive frames (it used to wait inside dispatch with no response at all until the slot freed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_simultaneous_streams_on_a_one_slot_model_never_hang_without_frames() {
+    let r = rig_full(&cfg(), 6, 100).await;
+    assert_eq!(r.chat("qwen", serde_json::json!({})).await.status(), 200); // hot and idle
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let (a, b) = tokio::join!(r.chat("qwen", serde_json::json!({"stream": true})), r.chat("qwen", serde_json::json!({"stream": true})));
+        // Both answered quickly (headers + first frame); the loser would otherwise only answer once the winner's ~600 ms stream ended.
+        let (mut a, mut b) = (a.bytes_stream(), b.bytes_stream());
+        let (fa, fb) = tokio::join!(a.next(), b.next());
+        let (fa, fb) =
+            (String::from_utf8_lossy(&fa.unwrap().unwrap()).to_string(), String::from_utf8_lossy(&fb.unwrap().unwrap()).to_string());
+        assert!(t0.elapsed() < Duration::from_millis(400), "a stream hung without frames: {:?}", t0.elapsed());
+        let ka = [&fa, &fb].iter().filter(|f| f.starts_with(": keepalive")).count();
+        assert_eq!(ka, 1, "exactly the loser queues with a keep-alive: {fa:?} / {fb:?}");
+        let (mut ra, mut rb) = (fa, fb);
+        while let Some(c) = a.next().await {
+            ra.push_str(&String::from_utf8_lossy(&c.unwrap()));
+        }
+        while let Some(c) = b.next().await {
+            rb.push_str(&String::from_utf8_lossy(&c.unwrap()));
+        }
+        assert!(ra.contains("data: [DONE]") && rb.contains("data: [DONE]"), "both streams finish: {ra} / {rb}");
+        assert_eq!(r.sched.backend("qwen").unwrap().in_flight(), 0);
+    }
+}
