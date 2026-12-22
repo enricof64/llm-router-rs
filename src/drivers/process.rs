@@ -66,6 +66,13 @@ impl ProcessDriver {
         }
     }
 
+    /// Collect the leader's exit status if it is gone (a zombie holds no VRAM, but should not linger).
+    async fn reap_leader(&self) {
+        if let Some(c) = self.child.lock().await.as_mut() {
+            let _ = c.try_wait();
+        }
+    }
+
     async fn alive(&self) -> bool {
         match self.child.lock().await.as_mut() {
             Some(c) => matches!(c.try_wait(), Ok(None)),
@@ -75,7 +82,7 @@ impl ProcessDriver {
 }
 
 /// Grace between SIGTERM and SIGKILL, and the bound on confirming the group dead after SIGKILL.
-const TERM_GRACE: Duration = Duration::from_secs(15);
+const TERM_GRACE: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(15) };
 const KILL_CONFIRM: Duration = Duration::from_secs(10);
 
 /// Whether any non-zombie process is still in process group `pgid` (zombies hold no VRAM and wait for their reaper).
@@ -158,42 +165,42 @@ impl RuntimeDriver for ProcessDriver {
         }
     }
 
+    /// Cancellation-safe: the process-group id and the leader handle stay in `self` until the group is confirmed dead, so
+    /// a `stop()` dropped half way (the scheduler's start timeout, a shutdown abort) loses nothing and the next `stop()`
+    /// finishes the job. Dropping the leader's handle would kill only the leader (`kill_on_drop`), never the group.
     async fn stop(&self) -> DriverResult<()> {
-        let mut child = self.child.lock().await.take();
-        let pgid = self.pgid.lock().await.take();
+        let pgid = *self.pgid.lock().await;
         let Some(pg) = pgid else {
+            self.child.lock().await.take();
             self.reap_forwarders().await;
             return Ok(());
         };
         // Always signal the group, also when the leader was already reaped by `try_wait` (descendants outlive it).
         signal_group(pg, nix::sys::signal::Signal::SIGTERM).await;
         let grace = Instant::now() + TERM_GRACE;
-        if let Some(c) = child.as_mut() {
-            let _ = tokio::time::timeout(TERM_GRACE, c.wait()).await;
-        }
-        // Leader gone: its children keep the rest of the grace period to exit on their own SIGTERM (clean GPU teardown).
+        // The leader and its children share the grace period to exit on their own SIGTERM (clean GPU teardown).
         while group_alive_async(pg).await && Instant::now() < grace {
+            self.reap_leader().await;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // grace over (or group empty): make sure no straggler remains in the group
         signal_group(pg, nix::sys::signal::Signal::SIGKILL).await;
         let confirm = Instant::now() + KILL_CONFIRM;
         loop {
-            if let Some(c) = child.as_mut() {
-                let _ = c.try_wait();
-            }
+            self.reap_leader().await;
             if !group_alive_async(pg).await {
                 break;
             }
             if Instant::now() >= confirm {
-                // Keep owning the unconfirmed group so accounting survives and a later stop() retries.
+                // Still owned (pgid and leader were never given up): a later stop() retries.
                 tracing::error!(model = %self.name, pgid = pg, "process group still alive {}s after SIGKILL", KILL_CONFIRM.as_secs());
-                *self.child.lock().await = child;
-                *self.pgid.lock().await = Some(pg);
                 return Err(DriverError::Failed(format!("{}: process group {pg} not confirmed dead after SIGKILL", self.name)));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        // Confirmed dead: only now is the group id released.
+        let child = self.child.lock().await.take();
+        *self.pgid.lock().await = None;
         if let Some(mut c) = child {
             let _ = tokio::time::timeout(Duration::from_secs(1), c.wait()).await;
         }
@@ -333,6 +340,27 @@ port=1
         d.stop().await.unwrap();
         let alive = live_in_group(pid);
         assert!(alive.is_empty(), "group still alive after stop(): {alive:?}");
+    }
+
+    /// Review #4: a `stop()` dropped half way (the scheduler's start timeout, a shutdown abort) must not lose the group id:
+    /// the leader ignores SIGTERM, the future is cancelled during the grace period, the next `stop()` still kills the group.
+    #[tokio::test]
+    async fn cancelled_stop_keeps_the_group_for_the_next_stop() {
+        let m = model("command=\"sh\"\nargs=[\"-c\",\"trap '' TERM; sleep 30 & wait\"]");
+        let d = ProcessDriver::new("m", &m, Arc::new(AtomicU64::new(0)));
+        d.start().await.unwrap();
+        let pid = d.child.lock().await.as_ref().unwrap().id().unwrap() as i32;
+        tokio::time::sleep(Duration::from_millis(300)).await; // let the trap be installed
+        // dropped mid-grace (TERM_GRACE is 2 s in tests)
+        assert!(tokio::time::timeout(Duration::from_millis(500), d.stop()).await.is_err(), "stop finished: the leader did not ignore TERM");
+        assert_eq!(*d.pgid.lock().await, Some(pid), "the cancelled stop gave up the group id");
+        assert!(d.child.lock().await.is_some(), "the cancelled stop dropped the leader handle (kill_on_drop kills only the leader)");
+        assert!(!live_in_group(pid).is_empty(), "the group must still be running at this point");
+        // the follow-up stop (what the scheduler's cleanup does) finishes the job
+        d.stop().await.unwrap();
+        let alive = live_in_group(pid);
+        assert!(alive.is_empty(), "group survived the second stop: {alive:?}");
+        assert_eq!(*d.pgid.lock().await, None);
     }
 
     /// Same, when the leader dies during readiness polling: the failed start must not leave an orphan group.

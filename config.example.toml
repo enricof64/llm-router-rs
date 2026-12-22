@@ -218,7 +218,8 @@ depends_on = ["whisper-cpp", "chatterbox"]   # wait for residents to be Ready be
 port = 9201
 health_path = "/health"
 upstream_model = "qwen4-35b"
-max_concurrency = 3                          # parallel slots: held for ordinary requests too (they wait up to the slot wait, then 503); unset or 0 = unlimited for ordinary requests, 1 slot for ride
+max_concurrency = 3                          # parallel slots: held for ordinary requests too (they queue for a slot, then 503); unset or 0 = unlimited for ordinary requests, 1 slot for ride
+queue_timeout_s = 600                        # how long an ordinary request queues for a slot (default: server.request_timeout_s); ride aliases keep the short spillover queue_timeout_ms wait
 rideable = true
 profiles = { nothink = { cache_prompt = false, chat_template_kwargs = { enable_thinking = false } } }   # keys used by common OpenAI-compatible clients
 min_free_mib = { gpu0 = 9000, gpu1 = 9000 }   # router-side check against real NVML free

@@ -50,7 +50,8 @@ impl Scheduler {
     fn pool_quiet(&self) -> bool {
         let busy = self.all_backends().iter().any(|b| {
             b.cfg().tier == Tier::GpuExclusive
-                && matches!(b.state(), BackendState::Starting | BackendState::Hot | BackendState::Draining | BackendState::Stopping)
+                && (b.unconfirmed.load(Ordering::SeqCst)
+                    || matches!(b.state(), BackendState::Starting | BackendState::Hot | BackendState::Draining | BackendState::Stopping))
         });
         !busy && self.txns.lock().unwrap().is_empty()
     }

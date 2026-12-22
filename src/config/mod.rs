@@ -290,6 +290,11 @@ impl Model {
         self.max_concurrency.unwrap_or(1) as usize
     }
     /// Cap on in-flight ordinary requests: only an explicit non-zero `max_concurrency` limits them.
+    /// Slot wait of an ordinary request given `server.request_timeout_s`.
+    pub fn queue_wait(&self, request_timeout_s: u64) -> std::time::Duration {
+        let s = self.queue_timeout_s.unwrap_or(if request_timeout_s == 0 { 3600 } else { request_timeout_s });
+        std::time::Duration::from_secs(s)
+    }
     pub fn slot_limit(&self) -> Option<usize> {
         self.max_concurrency.filter(|n| *n > 0).map(|n| n as usize)
     }
@@ -411,6 +416,11 @@ pub struct Model {
     /// is set explicitly and is not 0 (unset or 0 = no limit on ordinary requests): see [`Model::slot_limit`].
     #[serde(default)]
     pub max_concurrency: Option<u32>,
+    /// How long an ordinary request waits for a free slot of this model when `max_concurrency` holds it (then 503
+    /// `slots_full`). Unset = `server.request_timeout_s` (the whole-request budget; 0 there = one hour). `ride` requests keep
+    /// their own short wait (the largest spillover `queue_timeout_ms`, default 5 s).
+    #[serde(default)]
+    pub queue_timeout_s: Option<u64>,
     /// May serve `mode = "ride"` aliases (needs per-request thinking control and >1 slot).
     #[serde(default)]
     pub rideable: bool,
