@@ -25,7 +25,16 @@ pub fn compat_router(st: AppState) -> Router {
         .route("/upstream/{model}/{*path}", any(upstream))
         .layer(middleware::from_fn_with_state(st.clone(), auth))
         .with_state(st.clone());
-    compat.fallback_service(public_router(st))
+    compat.fallback_service(public_router(st.clone())).layer(middleware::from_fn_with_state(st, mark_trusted))
+}
+
+/// `compat_auth = "none"`: requests on this listener are trusted-internal (ARCHITECTURE §15). The marker is an extension
+/// (never a client header); `gateway::authorize` honours it for config aliases/models only.
+async fn mark_trusted(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
+    if st.cfg.current().server.compat_auth == CompatAuth::None {
+        req.extensions_mut().insert(crate::gateway::TrustedInternal);
+    }
+    next.run(req).await
 }
 
 fn jerr(status: StatusCode, kind: &str, msg: impl ToString) -> Response {
@@ -113,8 +122,20 @@ impl<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin> Stream for Guarded
     }
 }
 
+/// Engine paths the passthrough may reach (first path segment, or the `v1/models` prefix): read-only introspection.
+fn upstream_path_allowed(path: &str) -> bool {
+    if path.split('/').any(|s| s == "..") {
+        return false;
+    }
+    let first = path.split('/').next().unwrap_or("");
+    matches!(first, "slots" | "props" | "metrics" | "health" | "stats") || path == "v1/models" || path.starts_with("v1/models/")
+}
+
 /// Transparent proxy to the engine root. Never starts a model; holds an in-flight guard until the body is done.
 async fn upstream(State(st): State<AppState>, Path((model, path)): Path<(String, String)>, req: Request) -> Response {
+    if !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD) || !upstream_path_allowed(&path) {
+        return jerr(StatusCode::FORBIDDEN, "forbidden", "only GET/HEAD on slots, props, metrics, health, stats and v1/models are proxied");
+    }
     let Some(b) = st.sched.backend(&model) else {
         return jerr(StatusCode::NOT_FOUND, "model_not_found", format!("unknown model {model}"));
     };
@@ -137,11 +158,23 @@ async fn upstream(State(st): State<AppState>, Path((model, path)): Path<(String,
         }
         rb = rb.header(k, v);
     }
-    if let Some((k, v)) = &ep.auth_header {
+    // The router's own engine credential is only attached for callers that presented a key: a keyless compat caller
+    // must not borrow it.
+    let keyed = parts.headers.contains_key(axum::http::header::AUTHORIZATION);
+    if let (Some((k, v)), true) = (&ep.auth_header, keyed) {
         rb = rb.header(k, v);
     }
     rb = rb.body(reqwest::Body::wrap_stream(body.into_data_stream()));
-    let up = match rb.send().await {
+    let cfg = st.cfg.current();
+    let sent = if cfg.server.upstream_header_timeout_s == 0 {
+        rb.send().await
+    } else {
+        match tokio::time::timeout(std::time::Duration::from_secs(cfg.server.upstream_header_timeout_s), rb.send()).await {
+            Ok(r) => r,
+            Err(_) => return jerr(StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", format!("{model}: no response headers")),
+        }
+    };
+    let up = match sent {
         Ok(u) => u,
         Err(e) => return jerr(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{model}: {e}")),
     };

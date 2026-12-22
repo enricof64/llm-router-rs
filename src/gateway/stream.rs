@@ -66,6 +66,22 @@ async fn pipe(up: reqwest::Response, tx: &Sender<Chunk>, idle: Duration, tr: &mu
     }
 }
 
+/// At most `max` bytes of the body, within `limit`; the rest is dropped with the response.
+async fn read_prefix(mut up: reqwest::Response, max: usize, limit: Duration) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    let _ = tokio::time::timeout(limit, async {
+        while let Ok(Some(c)) = up.chunk().await {
+            out.extend_from_slice(&c);
+            if out.len() >= max {
+                break;
+            }
+        }
+    })
+    .await;
+    out.truncate(max);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 async fn error_message(r: Response) -> String {
     let b = axum::body::to_bytes(r.into_body(), 16 * 1024).await.unwrap_or_default();
     serde_json::from_slice::<Value>(&b)
@@ -144,7 +160,10 @@ pub async fn route(
                     tr.set_status(up.status().as_u16());
                     tr.complete();
                     let status = up.status();
-                    let text = up.text().await.unwrap_or_default();
+                    let text = tokio::select! {
+                        _ = tx.closed() => return,
+                        t = read_prefix(up, 4096, Duration::from_secs(5)) => t,
+                    };
                     let text: String = text.chars().take(512).collect();
                     let _ = tx.send(Ok(event("upstream_error", &format!("{} returned {status}: {text}", att.backend)))).await;
                     let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;

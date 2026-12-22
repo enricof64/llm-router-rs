@@ -52,6 +52,8 @@ pub fn budget_for(m: &Model, sticky: bool, audio_secs: f64) -> Option<Duration> 
 
 pub enum FirstByteError {
     Timeout(Duration),
+    /// No response headers within `server.upstream_header_timeout_s`.
+    HeaderTimeout(Duration),
     Net(reqwest::Error),
 }
 
@@ -89,18 +91,28 @@ impl Upstream {
 
 /// Send `rb` and, when a budget is set, wait for the response headers **and** the first body chunk within it. Dropping the
 /// timed-out future closes the upstream connection, so the engine stops working for a request nobody waits for.
-pub async fn send(rb: reqwest::RequestBuilder, budget: Option<Duration>) -> Result<Upstream, FirstByteError> {
+pub async fn send(
+    rb: reqwest::RequestBuilder,
+    budget: Option<Duration>,
+    header_timeout: Option<Duration>,
+) -> Result<Upstream, FirstByteError> {
     let work = async {
-        let mut resp = rb.send().await?;
-        let first = if budget.is_some() { resp.chunk().await? } else { None };
-        Ok::<_, reqwest::Error>(Upstream { resp, first })
+        let mut resp = match header_timeout {
+            Some(h) => match tokio::time::timeout(h, rb.send()).await {
+                Ok(r) => r.map_err(FirstByteError::Net)?,
+                Err(_) => return Err(FirstByteError::HeaderTimeout(h)),
+            },
+            None => rb.send().await.map_err(FirstByteError::Net)?,
+        };
+        let first = if budget.is_some() { resp.chunk().await.map_err(FirstByteError::Net)? } else { None };
+        Ok::<_, FirstByteError>(Upstream { resp, first })
     };
     match budget {
         Some(d) => match tokio::time::timeout(d, work).await {
-            Ok(r) => r.map_err(FirstByteError::Net),
+            Ok(r) => r,
             Err(_) => Err(FirstByteError::Timeout(d)),
         },
-        None => work.await.map_err(FirstByteError::Net),
+        None => work.await,
     }
 }
 

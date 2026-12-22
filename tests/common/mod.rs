@@ -32,6 +32,9 @@ pub async fn upstream(m: Mock) -> String {
         if m.fail_500.load(Ordering::SeqCst) {
             return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
         }
+        if v.get("hang").and_then(|h| h.as_bool()) == Some(true) {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
         if v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false) {
             let (n, d, name) = (m.sse_chunks, m.chunk_delay, m.name.clone());
             let (stall, abort) = (m.stall_after.clone(), m.abort_after.clone());
@@ -59,7 +62,12 @@ pub async fn upstream(m: Mock) -> String {
                 .body(axum::body::Body::from_stream(s))
                 .unwrap();
         }
-        Json(serde_json::json!({"backend": m.name, "model_seen": v["model"], "temperature": v.get("temperature"), "kwargs": v.get("chat_template_kwargs")})).into_response()
+        Json(serde_json::json!({"backend": m.name, "model_seen": v["model"], "temperature": v.get("temperature"), "kwargs": v.get("chat_template_kwargs"), "max_tokens": v.get("max_tokens")})).into_response()
+    }
+    /// Echo endpoint for embeddings / rerank: reports the backend and what it received.
+    async fn echo(State(m): State<Mock>, Json(v): Json<serde_json::Value>) -> Json<serde_json::Value> {
+        m.hits.fetch_add(1, Ordering::SeqCst);
+        Json(serde_json::json!({"backend": m.name, "model_seen": v["model"], "max_tokens": v.get("max_tokens")}))
     }
     async fn transcribe(State(m): State<Mock>) -> axum::response::Response {
         use axum::response::IntoResponse;
@@ -75,6 +83,8 @@ pub async fn upstream(m: Mock) -> String {
     let app = Router::new()
         .route("/slots", axum::routing::get(slots))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/embeddings", post(echo))
+        .route("/v1/rerank", post(echo))
         .route("/v1/audio/transcriptions", post(transcribe))
         .with_state(m);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

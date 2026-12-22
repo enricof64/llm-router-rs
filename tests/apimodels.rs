@@ -125,6 +125,11 @@ async fn boot(dir: PathBuf, text: String, up: Up) -> T {
     T { rig, up, dir, text, cfg_path }
 }
 
+/// API deployments in a `/model/info` listing (config aliases/models carry no `model_info.id`).
+fn dep_count(info: &Value) -> usize {
+    info["data"].as_array().unwrap().iter().filter(|d| d["model_info"].get("id").is_some()).count()
+}
+
 fn deployment(name: &str, id: &str, up: &Up, extra: Value) -> Value {
     let mut params = json!({"model": "openai/up-id", "api_key": "sk-real-secret-1", "api_base": up.url,
         "input_cost_per_token": 1e-5, "output_cost_per_token": 2e-5});
@@ -203,7 +208,7 @@ async fn lifecycle_new_info_update_delete_never_returns_secrets() {
     assert_eq!(d["model_info"]["app_paid"], true);
     assert_eq!(d["model_info"]["app_provider"], "openai");
     assert_eq!(d["litellm_params"]["api_key"], "***redacted***");
-    assert_eq!(info["data"].as_array().unwrap().len(), 1);
+    assert_eq!(dep_count(&info), 1);
     // /v1/model/info and the id filter
     let (_, one, _) = t.call(reqwest::Method::GET, "/v1/model/info?litellm_model_id=nope", Some(ADMIN), None).await;
     assert_eq!(one["data"].as_array().unwrap().len(), 0);
@@ -232,7 +237,7 @@ async fn lifecycle_new_info_update_delete_never_returns_secrets() {
     // delete
     assert_eq!(t.call(reqwest::Method::POST, "/model/delete", Some(ADMIN), Some(json!({"id": "dep-1"}))).await.0, 200);
     assert_eq!(t.call(reqwest::Method::POST, "/model/delete", Some(ADMIN), Some(json!({"id": "dep-1"}))).await.0, 404);
-    assert_eq!(t.info().await["data"].as_array().unwrap().len(), 0);
+    assert_eq!(dep_count(&t.info().await), 0);
     assert_eq!(t.chat_as(ADMIN, "paid-a", json!({})).await.0, 404);
 
     // audit log: names only, never a key
@@ -334,7 +339,7 @@ async fn admin_endpoints_need_an_admin_key() {
     assert_eq!(t.call(reqwest::Method::GET, "/model/info", Some(KB), None).await.0, 403);
     assert_eq!(t.call(reqwest::Method::POST, "/model/delete", Some(KB), Some(json!({"id": "x"}))).await.0, 403);
     assert_eq!(t.call(reqwest::Method::PATCH, "/model/x/update", Some(KB), Some(json!({}))).await.0, 403);
-    assert_eq!(t.info().await["data"].as_array().unwrap().len(), 0);
+    assert_eq!(dep_count(&t.info().await), 0);
     // existing keys keep working for inference
     assert_eq!(t.chat_as(KB, "local-hot", json!({})).await.0, 200);
 }
@@ -655,7 +660,7 @@ async fn persistence_across_restart_keeps_models_spend_and_overlays() {
     // "restart": a new router on the same state dir
     let t2 = boot(t.dir.clone(), t.text.clone(), t.up.clone()).await;
     let info = t2.info().await;
-    assert_eq!(info["data"].as_array().unwrap().len(), 1);
+    assert_eq!(dep_count(&info), 1);
     assert!((T::spend_of(&info, "dep-1") - 0.002).abs() < 1e-9, "spend survived");
     assert_eq!(info["data"][0]["litellm_params"]["max_budget"], 1.0);
     assert_eq!(t2.chat_as(KB, "paid-a", json!({})).await.0, 200, "overlay survived and the key decrypts");
@@ -663,7 +668,7 @@ async fn persistence_across_restart_keeps_models_spend_and_overlays() {
     assert_eq!(t2.chat_as(KB, "local-hot", json!({})).await.0, 403);
     assert_eq!(t2.call(reqwest::Method::POST, "/model/delete", Some(ADMIN), Some(json!({"id": "dep-1"}))).await.0, 200);
     let t3 = boot(t.dir.clone(), t.text.clone(), t.up.clone()).await;
-    assert_eq!(t3.info().await["data"].as_array().unwrap().len(), 0);
+    assert_eq!(dep_count(&t3.info().await), 0);
 }
 
 #[tokio::test]
@@ -704,7 +709,7 @@ async fn admin_ui_lists_and_deletes_api_models() {
     let r = t.rig.http.delete(format!("{admin}/admin/api/api-models/dep-1")).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(t.rig.http.delete(format!("{admin}/admin/api/api-models/dep-1")).send().await.unwrap().status(), 404);
-    assert_eq!(t.info().await["data"].as_array().unwrap().len(), 0);
+    assert_eq!(dep_count(&t.info().await), 0);
     // UI shell: the page, its route and its API
     let html = t.rig.http.get(format!("{admin}/ui")).send().await.unwrap().text().await.unwrap();
     for m in ["#/api-models", "api-models", "/admin/api/api-models", "buildApiModels", "updateApiModels", "access groups", "budget"] {
@@ -712,4 +717,77 @@ async fn admin_ui_lists_and_deletes_api_models() {
     }
     assert!(!html.contains("http://") && !html.contains("https://"));
     assert!(!html.contains("innerHTML"));
+}
+
+// ---- compat listener: keyless internal clients (compat_auth = "none") ----
+
+async fn keyless(t: &T, base: &str, m: reqwest::Method, path: &str, body: Value) -> u16 {
+    t.rig.http.request(m, format!("{base}{path}")).json(&body).send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test]
+async fn keyless_compat_reaches_config_models_only() {
+    let t = setup().await;
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, json!({}))).await.0, 200);
+    let (c, m) = (t.rig.compat_url.clone(), t.rig.url.clone());
+    let post = reqwest::Method::POST;
+    let chat = |model: &str| json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+    // config alias / model: chat, embeddings, rerank (both spellings) on compat without any key
+    assert_eq!(keyless(&t, &c, post.clone(), "/v1/chat/completions", chat("local-hot")).await, 200);
+    assert_eq!(keyless(&t, &c, post.clone(), "/v1/embeddings", json!({"model": "embedder", "input": "x"})).await, 200);
+    assert_eq!(keyless(&t, &c, post.clone(), "/rerank", json!({"model": "embedder", "query": "q"})).await, 200);
+    // dynamic (paid) deployment, management and key routes: still need a key
+    assert_eq!(keyless(&t, &c, post.clone(), "/v1/chat/completions", chat("paid-a")).await, 401);
+    assert_eq!(t.up.hits(), 0);
+    assert!(matches!(keyless(&t, &c, post.clone(), "/model/new", deployment("x", "d", &t.up, json!({}))).await, 401 | 403));
+    assert!(matches!(keyless(&t, &c, reqwest::Method::GET, "/model/info", json!({})).await, 401 | 403));
+    assert!(matches!(keyless(&t, &c, post.clone(), "/key/update", json!({})).await, 401 | 403));
+    // the main listener never trusts anyone, and a client-sent marker header changes nothing
+    assert_eq!(keyless(&t, &m, post.clone(), "/v1/chat/completions", chat("local-hot")).await, 401);
+    let spoof = t
+        .rig
+        .http
+        .post(format!("{m}/v1/chat/completions"))
+        .header("x-vr-trusted-internal", "1")
+        .json(&chat("local-hot"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoof.status(), 401);
+    // an invalid key on compat is not silently accepted
+    let bad = t.rig.http.post(format!("{c}/v1/chat/completions")).bearer_auth("nope").json(&chat("local-hot")).send().await.unwrap();
+    assert_eq!(bad.status(), 401);
+}
+
+#[tokio::test]
+async fn compat_bearer_mode_still_requires_a_key() {
+    set_secret();
+    let dir = std::env::temp_dir().join(format!("vr-apim-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = cfg_text(&dir, "VR_APIM_SECRET").replacen(
+        "max_retryable_body_bytes = 1048576",
+        "max_retryable_body_bytes = 1048576\ncompat_auth=\"bearer\"",
+        1,
+    );
+    let t = boot(dir, text, mock_up().await).await;
+    let c = t.rig.compat_url.clone();
+    let body = json!({"model": "local-hot", "messages": [{"role": "user", "content": "hi"}]});
+    assert_eq!(keyless(&t, &c, reqwest::Method::POST, "/v1/chat/completions", body.clone()).await, 401);
+    assert_eq!(keyless(&t, &c, reqwest::Method::GET, "/running", json!({})).await, 401);
+}
+
+#[tokio::test]
+async fn api_models_are_refused_when_no_api_keys_are_configured() {
+    let t = setup().await;
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, json!({}))).await.0, 200);
+    // reload a config without any api_keys: the gateway is open, but paid deployments must not be
+    let text = t.text.split("\n[[server.api_keys]]").next().unwrap().to_string();
+    std::fs::write(&t.cfg_path, &text).unwrap();
+    t.rig.sched.reload_from_file().await.unwrap();
+    assert!(t.rig.sched.cfg.current().server.api_keys.is_empty());
+    let (s, _, raw) = t.chat_as("anything", "paid-a", json!({})).await;
+    assert_eq!(s, 401, "{raw}");
+    assert_eq!(t.up.hits(), 0);
+    let (s, _, _) = t.chat_as("anything", "local-hot", json!({})).await;
+    assert_eq!(s, 200, "config models stay open without keys");
 }

@@ -90,6 +90,41 @@ pub struct Server {
     /// Name of the env var holding the master secret that encrypts the API keys of API models at rest. Required when an
     /// admin key exists or the store already holds API models.
     pub secret_key_env: Option<String>,
+    /// Total timeout (seconds) of a NON-streaming proxied request: a hung engine must not hold a slot forever. Answered
+    /// 504 `upstream_timeout`. Streams keep the per-phase idle timeouts. 0 = no total timeout.
+    #[serde(default = "d_request_timeout")]
+    pub request_timeout_s: u64,
+    /// Time from sending a proxied request (JSON, SSE, buffered audio, compat passthrough) to receiving the response
+    /// headers. Exceeded = 504 `upstream_timeout` and the slot is released. 0 = off. Not applied to streamed uploads.
+    #[serde(default = "d_header_timeout")]
+    pub upstream_header_timeout_s: u64,
+    /// `max_tokens` injected into chat/completions requests of local config models when the client sends neither
+    /// `max_tokens` nor `max_completion_tokens`. 0 = off.
+    #[serde(default = "d_default_max_tokens")]
+    pub default_max_tokens: u64,
+    /// UNSAFE: allow a non-loopback `admin_listen` without `admin_token_env` (the admin API would be open to the network).
+    #[serde(default)]
+    pub allow_open_admin: bool,
+}
+
+impl Server {
+    /// Startup check: a non-loopback `admin_listen` needs an admin token. `token_env_value` is the current value of the env
+    /// var named by `admin_token_env`. `Ok(true)` = the admin API is open to the network on purpose (`allow_open_admin`).
+    pub fn check_admin_exposure(&self, token_env_value: Option<&str>) -> Result<bool, String> {
+        let host = self.admin_listen.rsplit_once(':').map(|(h, _)| h).unwrap_or(&self.admin_listen).trim_matches(['[', ']']);
+        let loopback = host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if loopback || token_env_value.is_some_and(|v| !v.is_empty()) {
+            return Ok(false);
+        }
+        if self.allow_open_admin {
+            return Ok(true);
+        }
+        Err(format!(
+            "admin_listen = {:?} is not a loopback address and no admin token is configured: set server.admin_token_env to the \
+             name of an env var holding a non-empty token (or, UNSAFE, server.allow_open_admin = true)",
+            self.admin_listen
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
@@ -316,6 +351,9 @@ pub struct Model {
     pub park_timeout_s: u64,
     /// Later feature: on-demand CPU copy used when this resident's GPU is taken.
     pub cpu_fallback: Option<String>,
+    /// Free-form `model_info` returned by `GET /model/info` when the model is listed (e.g. `max_input_tokens`).
+    #[serde(default)]
+    pub model_info: BTreeMap<String, serde_json::Value>,
     /// Parallel request slots; a `ride` alias needs a free one.
     #[serde(default = "d_one")]
     pub max_concurrency: u32,
@@ -449,6 +487,9 @@ pub struct AliasIo {
     /// Added to every response of this alias (never replacing content headers).
     #[serde(default)]
     pub response_headers: BTreeMap<String, String>,
+    /// Free-form `model_info` returned by `GET /model/info` (e.g. `max_input_tokens`, `context_window`).
+    #[serde(default)]
+    pub model_info: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -514,6 +555,15 @@ impl Config {
     }
 }
 
+fn d_header_timeout() -> u64 {
+    300
+}
+fn d_request_timeout() -> u64 {
+    900
+}
+fn d_default_max_tokens() -> u64 {
+    32768
+}
 fn d_traffic() -> usize {
     500
 }

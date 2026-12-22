@@ -14,6 +14,10 @@ max_upload_bytes = 2147483648            # cap for pure-streaming multipart uplo
 log_level = "info"
 admin_token_env = "ROUTER_ADMIN_TOKEN"   # optional: when this env var is set and non-empty, /admin/api/* requires "Authorization: Bearer <value>"
 shutdown_drain_s = 60
+request_timeout_s = 900                  # total timeout of NON-streaming proxied requests (504 upstream_timeout); 0 = off
+upstream_header_timeout_s = 300          # request sent -> response headers, all proxied requests except streamed uploads (504); 0 = off
+default_max_tokens = 32768               # injected into chat/completions of config models without max_tokens/max_completion_tokens; 0 = off
+# allow_open_admin = false               # UNSAFE: allow a non-loopback admin_listen without admin_token_env (startup is refused otherwise)
 traffic_buffer = 500                     # finished-request summaries kept in memory for /admin/api/traffic (never any prompt/response content)
 public_base_url = "http://router.internal:8083"   # how engines reach THIS router (builds the voice URLs handed to form_tts engines)
 assets_dir = "/var/lib/vram-router/assets"        # flat directory served read-only at GET /assets/{file} (reference voices)

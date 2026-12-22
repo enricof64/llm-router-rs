@@ -166,7 +166,14 @@ fn locate_model(head: &[u8], boundary: &str) -> Locate {
             return Locate::Bad("malformed multipart boundary line");
         }
         pos += 2;
-        let Some(he) = find(head, b"\r\n\r\n", pos - 2) else { return Locate::NeedMore };
+        // A part with no headers (`--X\r\n\r\n`) is malformed; the header block ends at the first blank line after `pos`.
+        if head.len() < pos + 2 {
+            return Locate::NeedMore;
+        }
+        if &head[pos..pos + 2] == b"\r\n" {
+            return Locate::Bad("multipart part has no headers");
+        }
+        let Some(he) = find(head, b"\r\n\r\n", pos) else { return Locate::NeedMore };
         let (name, is_file) = part_name(&String::from_utf8_lossy(&head[pos..he]));
         let vs = he + 4;
         if is_file || name.as_deref() == Some("file") {
@@ -219,7 +226,13 @@ fn walk_parts(head: &[u8], boundary: &str) -> Walk {
             return Walk::Bad("malformed multipart boundary line");
         }
         pos += 2;
-        let Some(he) = find(head, b"\r\n\r\n", pos - 2) else { return Walk::NeedMore };
+        if head.len() < pos + 2 {
+            return Walk::NeedMore;
+        }
+        if &head[pos..pos + 2] == b"\r\n" {
+            return Walk::Bad("multipart part has no headers");
+        }
+        let Some(he) = find(head, b"\r\n\r\n", pos) else { return Walk::NeedMore };
         let (name, is_file) = part_name(&String::from_utf8_lossy(&head[pos..he]));
         if is_file || name.as_deref() == Some("file") {
             return Walk::Done(parts, at);
@@ -405,7 +418,8 @@ async fn stream_upload(
     let mcfg = st.sched.backend(&att.backend).map(|b| b.cfg());
     let secs = content_length.map(normalize::estimate_secs_from_len).unwrap_or(0.0);
     let budget = mcfg.as_ref().and_then(|m| first_byte::budget_for(m, false, secs));
-    match first_byte::send(rb, budget).await {
+    // No header timeout here: the clock would include the time the client takes to upload (see ARCHITECTURE §15).
+    match first_byte::send(rb, budget, None).await {
         Ok(up) => match mcfg {
             Some(m) => {
                 let backend = att.backend.clone();
@@ -418,6 +432,7 @@ async fn stream_upload(
         Err(first_byte::FirstByteError::Timeout(d)) => {
             err(StatusCode::GATEWAY_TIMEOUT, "first_byte_timeout", format!("{} sent nothing within {} ms", att.backend, d.as_millis()))
         }
+        Err(first_byte::FirstByteError::HeaderTimeout(_)) => err(StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", "no response headers"),
         Err(first_byte::FirstByteError::Net(e)) => err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}: {e}", att.backend)),
     }
 }
@@ -439,6 +454,34 @@ mod tests {
     fn file_before_model_is_bad() {
         let body = "--XX\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nDATA\r\n--XX\r\n";
         assert!(matches!(locate_model(body.as_bytes(), "XX"), Locate::Bad(_)));
+    }
+
+    #[test]
+    fn malformed_heads_never_panic() {
+        let heads: &[&[u8]] = &[
+            b"--XX\r\n\r\n",
+            b"--XX\r\n\r\nabc",
+            b"--XX\r\n\r\n\r\n\r\n",
+            b"--XX\r\n\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nx\r\n--XX--",
+            b"--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n",
+            b"--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n\r\n--XX\r\n\r\nzz",
+            b"--XX\r\n\r\n--XX\r\n\r\n",
+            b"--XX\r\n\xff\xfe\r\n\r\n",
+            b"--XX\n\n",
+            b"--XX",
+            b"--X",
+            b"",
+            b"--XX--",
+            b"--XX\r\nA: b\r\n\r\n--XX\r\n\r\n--XX\r\n\r\n",
+        ];
+        for h in heads {
+            for n in 0..=h.len() {
+                let _ = locate_model(&h[..n], "XX");
+                let _ = walk_parts(&h[..n], "XX");
+            }
+        }
+        assert!(matches!(locate_model(b"--XX\r\n\r\nabc", "XX"), Locate::Bad(_)));
+        assert!(matches!(walk_parts(b"--XX\r\n\r\nabc", "XX"), Walk::Bad(_)));
     }
 
     #[test]
