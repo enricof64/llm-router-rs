@@ -82,6 +82,11 @@ fn main() -> anyhow::Result<()> {
             id
         };
         if name == target && defaults.is_empty() {
+            if matches!(e.get("model_info"), Some(Y::Mapping(m)) if !m.is_empty()) {
+                eprintln!(
+                    "note: `{name}` has model_info but is identical to its target model: set `model_info` on [models.{name}] by hand"
+                );
+            }
             continue; // an alias identical to its target adds nothing
         }
         let mut a = toml::Table::new();
@@ -89,6 +94,13 @@ fn main() -> anyhow::Result<()> {
         a.insert("target".into(), target.into());
         if !defaults.is_empty() {
             a.insert("defaults".into(), toml::Value::Table(defaults));
+        }
+        if let Some(Y::Mapping(_)) = e.get("model_info") {
+            if let toml::Value::Table(t) = to_toml(&e["model_info"]) {
+                if !t.is_empty() {
+                    a.insert("model_info".into(), toml::Value::Table(t));
+                }
+            }
         }
         aliases.insert(name, toml::Value::Table(a));
     }

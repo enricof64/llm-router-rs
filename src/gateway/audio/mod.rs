@@ -121,7 +121,8 @@ pub(super) async fn run_candidates(
                     break;
                 }
             };
-            match first_byte::send(rb, budget).await {
+            let hdr = (cfg.server.upstream_header_timeout_s > 0).then(|| Duration::from_secs(cfg.server.upstream_header_timeout_s));
+            match first_byte::send(rb, budget, hdr).await {
                 Ok(up) if up.status().as_u16() == 503 && attempt + 1 < tries => attempt += 1,
                 Ok(up) if up.status().is_server_error() && later => {
                     last = err(StatusCode::BAD_GATEWAY, "upstream_error", format!("{cand} returned {}", up.status()));
@@ -138,6 +139,14 @@ pub(super) async fn run_candidates(
                 Err(FirstByteError::Timeout(d)) => {
                     last =
                         err(StatusCode::GATEWAY_TIMEOUT, "first_byte_timeout", format!("{cand} sent nothing within {} ms", d.as_millis()));
+                    break;
+                }
+                Err(FirstByteError::HeaderTimeout(d)) => {
+                    last = err(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "upstream_timeout",
+                        format!("{cand}: no response headers within {} s", d.as_secs()),
+                    );
                     break;
                 }
                 Err(FirstByteError::Net(e)) => {

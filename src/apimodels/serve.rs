@@ -186,6 +186,13 @@ pub async fn handle(
     let mut tr = st.metrics.begin(req_id(headers).to_string(), model, prio.label());
     tr.set_alias(model);
     // A key may use a deployment when its allowed list has the model name, `*`, or one of the deployment's access groups.
+    // Paid cloud models are never served without a key: with no `api_keys` configured the gateway has no way to tell callers apart.
+    if cfg.server.api_keys.is_empty() {
+        return fail(
+            tr,
+            lerr(StatusCode::UNAUTHORIZED, "api_key_required", "API models need a configured API key (server.api_keys is empty)"),
+        );
+    }
     let mut denied = None;
     let mut allowed = Vec::new();
     for d in deps {

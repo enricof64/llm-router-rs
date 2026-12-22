@@ -281,8 +281,41 @@ async fn model_info(
     }
     let now = st.api.now_ms();
     let want = q.get("litellm_model_id");
-    let data: Vec<Value> = st.api.list().iter().filter(|d| want.is_none_or(|w| *w == d.id)).map(|d| d.public_json(now)).collect();
+    let mut data: Vec<Value> = st.api.list().iter().filter(|d| want.is_none_or(|w| *w == d.id)).map(|d| d.public_json(now)).collect();
+    // Config aliases and listed models follow the API deployments (they have no deployment id, so an id filter skips them).
+    if want.is_none() {
+        data.extend(config_entries(&st.cfg.current()));
+    }
     Json(json!({"data": data})).into_response()
+}
+
+/// `{model_name, litellm_params:{model}, model_info}` for every alias and listed model of the config.
+fn config_entries(cfg: &crate::config::Config) -> Vec<Value> {
+    use crate::config::Alias;
+    fn upstream(cfg: &crate::config::Config, name: &str, depth: u8) -> String {
+        if let Some(m) = cfg.models.get(name) {
+            return m.upstream_model.clone();
+        }
+        let next = match cfg.aliases.get(name) {
+            Some(Alias::Active { fallback, .. }) => fallback,
+            Some(Alias::Affinity { preferred, .. }) => preferred,
+            Some(Alias::Pinned { target, .. }) => target,
+            Some(Alias::Spillover { primary, .. }) => primary,
+            None => return name.to_string(),
+        };
+        if depth > 3 { name.to_string() } else { upstream(cfg, next, depth + 1) }
+    }
+    let entry = |name: &str, info: &std::collections::BTreeMap<String, Value>| json!({"model_name": name, "litellm_params": {"model": upstream(cfg, name, 0)}, "model_info": info});
+    let mut out: Vec<Value> = cfg
+        .aliases
+        .iter()
+        .map(|(n, a)| {
+            let (Alias::Active { io, .. } | Alias::Affinity { io, .. } | Alias::Pinned { io, .. } | Alias::Spillover { io, .. }) = a;
+            entry(n, &io.model_info)
+        })
+        .collect();
+    out.extend(cfg.models.iter().filter(|(n, m)| m.listed && !cfg.aliases.contains_key(*n)).map(|(n, m)| entry(n, &m.model_info)));
+    out
 }
 
 async fn key_info(State(st): State<AppState>, headers: HeaderMap) -> Response {

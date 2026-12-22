@@ -153,7 +153,8 @@ pub fn model_fields_changed(a: &Model, b: &Model) -> Vec<String> {
             api,
             form_tts,
             warmup,
-            response_headers
+            response_headers,
+            model_info
         ]
     );
     if v.is_empty() && a != b {
@@ -232,7 +233,11 @@ pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
             helper_socket,
             helper_token_env,
             state_dir,
-            secret_key_env
+            secret_key_env,
+            request_timeout_s,
+            upstream_header_timeout_s,
+            default_max_tokens,
+            allow_open_admin
         ]
     );
     d.hardware_changed =
@@ -256,6 +261,7 @@ pub fn restart_required(boot: &Config, new: &Config) -> Vec<String> {
         "metrics_public",
         "state_dir",
         "secret_key_env",
+        "allow_open_admin",
     ];
     for f in &d.server_changed {
         if server_restart.contains(&f.as_str()) {

@@ -27,6 +27,20 @@ async fn main() -> anyhow::Result<()> {
     let cfg = Arc::new(Config::load(&cli.config)?);
     let source_text = std::fs::read_to_string(&cli.config)?;
     tracing_subscriber::fmt().with_env_filter(cfg.server.log_level.as_str()).init();
+    let admin_token = cfg.server.admin_token_env.as_deref().and_then(|n| std::env::var(n).ok());
+    match cfg.server.check_admin_exposure(admin_token.as_deref()) {
+        Ok(true) => tracing::warn!(
+            "UNSAFE: admin_listen {} is not loopback and has no admin token (allow_open_admin = true)",
+            cfg.server.admin_listen
+        ),
+        Ok(false) => {}
+        Err(e) => anyhow::bail!("{e}"),
+    }
+    if cfg.server.api_keys.is_empty() {
+        tracing::warn!(
+            "no [[server.api_keys]] configured: the gateway is OPEN (every client may call every model); API models need a key and are refused"
+        );
+    }
     let reserve = Arc::new(AtomicU64::new(0));
     let hw: Arc<dyn hardware::HardwareMonitor> = match cfg.hardware.backend {
         vram_router::config::MonitorKind::Mock => Arc::new(hardware::MockMonitor::new(vec![], 1 << 20)),

@@ -27,6 +27,11 @@ fn rewrite_sse_line(line: &[u8], upstream: &str, alias: &str) -> Option<Vec<u8>>
     Some(s)
 }
 
+/// A JSON body above this is no longer buffered for rewriting: it is passed through unchanged from then on.
+pub const JSON_BUFFER_CAP: usize = 8 * 1024 * 1024;
+/// An SSE line longer than this (no newline yet) is passed through unchanged, up to its end.
+pub const SSE_LINE_CAP: usize = 1024 * 1024;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Sse,
@@ -50,11 +55,36 @@ pub struct RewriteStream<S> {
     alias: String,
     buf: BytesMut,
     done: bool,
+    json_cap: usize,
+    line_cap: usize,
+    /// SSE: inside an over-long line that is being passed through unchanged until its newline.
+    raw_line: bool,
 }
 
 pub fn wrap<S>(inner: S, content_type: Option<&str>, upstream: &str, alias: &str) -> RewriteStream<S> {
+    wrap_with_caps(inner, content_type, upstream, alias, JSON_BUFFER_CAP, SSE_LINE_CAP)
+}
+
+pub fn wrap_with_caps<S>(
+    inner: S,
+    content_type: Option<&str>,
+    upstream: &str,
+    alias: &str,
+    json_cap: usize,
+    line_cap: usize,
+) -> RewriteStream<S> {
     let mode = if upstream == alias { Mode::Off } else { mode_of(content_type) };
-    RewriteStream { inner, mode, upstream: upstream.to_string(), alias: alias.to_string(), buf: BytesMut::new(), done: false }
+    RewriteStream {
+        inner,
+        mode,
+        upstream: upstream.to_string(),
+        alias: alias.to_string(),
+        buf: BytesMut::new(),
+        done: false,
+        json_cap,
+        line_cap,
+        raw_line: false,
+    }
 }
 
 impl<S> RewriteStream<S> {
@@ -95,14 +125,34 @@ impl<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin> Stream for Rewrite
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
                 Poll::Ready(Some(Ok(b))) => {
-                    self.buf.extend_from_slice(&b);
-                    if self.mode == Mode::Sse {
-                        let out = self.drain_lines();
-                        if !out.is_empty() {
-                            return Poll::Ready(Some(Ok(out)));
+                    if self.mode == Mode::Sse && self.raw_line {
+                        match b.iter().position(|c| *c == b'\n') {
+                            None => return Poll::Ready(Some(Ok(b))),
+                            Some(i) => {
+                                self.raw_line = false;
+                                self.buf.extend_from_slice(&b[i + 1..]);
+                                let mut out = BytesMut::from(&b[..=i]);
+                                out.extend_from_slice(&self.drain_lines());
+                                return Poll::Ready(Some(Ok(out.freeze())));
+                            }
                         }
                     }
-                    // Json mode keeps buffering until the body ends.
+                    self.buf.extend_from_slice(&b);
+                    if self.mode == Mode::Sse {
+                        let mut out = BytesMut::from(&self.drain_lines()[..]);
+                        if self.buf.len() > self.line_cap {
+                            out.extend_from_slice(&self.buf.split());
+                            self.raw_line = true;
+                        }
+                        if !out.is_empty() {
+                            return Poll::Ready(Some(Ok(out.freeze())));
+                        }
+                    } else if self.buf.len() > self.json_cap {
+                        // Too big to buffer for a rewrite: give up rewriting and pass everything through unchanged.
+                        self.mode = Mode::Off;
+                        return Poll::Ready(Some(Ok(self.buf.split().freeze())));
+                    }
+                    // Json mode keeps buffering until the body ends (or the cap).
                 }
                 Poll::Ready(None) => {
                     self.done = true;
@@ -163,6 +213,25 @@ mod tests {
         assert_eq!(out.matches("\"model\":\"my-alias\"").count(), 2, "{out}");
         assert!(out.ends_with("data: [DONE]\n\n"), "{out}");
         assert!(!out.contains("\"up\""));
+    }
+
+    #[tokio::test]
+    async fn json_above_cap_passes_through_unchanged() {
+        let body = "{\"model\":\"up\",\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxx\"}";
+        let (a, b) = body.split_at(20);
+        let s = wrap_with_caps(chunks(&[a, b]), Some("application/json"), "up", "al", 16, 1024);
+        assert_eq!(collect(s).await, body);
+    }
+
+    #[tokio::test]
+    async fn long_sse_line_passes_through_then_rewrite_resumes() {
+        let long = format!("data: {{\"model\":\"up\",\"pad\":\"{}\"}}\n", "y".repeat(100));
+        let (a, b) = long.split_at(60);
+        let next = "data: {\"model\":\"up\"}\n\n";
+        let s = wrap_with_caps(chunks(&[a, b, next]), Some("text/event-stream"), "up", "al", 1 << 20, 32);
+        let out = collect(s).await;
+        assert!(out.starts_with(&long), "long line unchanged: {out}");
+        assert!(out.ends_with("data: {\"model\":\"al\"}\n\n"), "{out}");
     }
 
     #[tokio::test]

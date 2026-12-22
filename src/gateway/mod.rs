@@ -60,6 +60,9 @@ pub fn public_router(st: AppState) -> Router {
         .route("/v1/responses", post(|s, h, b| json_route(s, h, b, "/responses")))
         .route("/v1/embeddings", post(|s, h, b| json_route(s, h, b, "/embeddings")))
         .route("/v1/rerank", post(|s, h, b| json_route(s, h, b, "/rerank")))
+        .route("/v1/reranking", post(|s, h, b| json_route(s, h, b, "/rerank")))
+        .route("/rerank", post(|s, h, b| json_route(s, h, b, "/rerank")))
+        .route("/reranking", post(|s, h, b| json_route(s, h, b, "/rerank")))
         .route("/v1/audio/speech", post(audio::speech))
         .route("/assets/{file}", get(audio::assets::serve))
         .route("/v1/audio/transcriptions", post(upload::transcriptions).layer(DefaultBodyLimit::max(boot.server.max_upload_bytes as usize)))
@@ -92,10 +95,22 @@ async fn request_id(State(st): State<AppState>, mut req: axum::extract::Request,
     }
     let hv = HeaderValue::from_str(&id).unwrap();
     req.headers_mut().insert("x-request-id", hv.clone());
+    // Trusted-internal marker: only the compat listener's middleware sets the request extension; a client-sent header is dropped.
+    req.headers_mut().remove(TRUSTED_HDR);
+    if req.extensions().get::<TrustedInternal>().is_some() {
+        req.headers_mut().insert(TRUSTED_HDR, HeaderValue::from_static("1"));
+    }
     let mut resp = next.run(req).instrument(tracing::info_span!("request", request_id = %id)).await;
     resp.headers_mut().insert("x-request-id", hv);
     resp
 }
+
+/// Request extension set by the compat listener when `compat_auth = "none"`: the caller is an internal client of the old
+/// launcher, which needed no key. See [`authorize`] for what it lets through.
+#[derive(Clone, Copy, Debug)]
+pub struct TrustedInternal;
+/// Internal header carrying [`TrustedInternal`] to the handlers (always stripped from client input in `request_id`).
+const TRUSTED_HDR: &str = "x-vr-trusted-internal";
 
 pub(crate) fn req_id(h: &HeaderMap) -> &str {
     h.get("x-request-id").and_then(|v| v.to_str().ok()).unwrap_or("-")
@@ -149,6 +164,11 @@ pub(crate) fn find_token<'a>(cfg: &'a Config, tok: &str) -> Option<(&'a crate::c
 
 /// None = allowed.
 pub(crate) fn authorize(cfg: &Config, h: &HeaderMap, alias: &str) -> Option<Response> {
+    // Keyless trusted-internal callers (compat listener, `compat_auth = "none"`) may use config aliases/models only: never API
+    // models (they go through `authorize_groups`), never management routes. A presented key is validated normally.
+    if h.contains_key(TRUSTED_HDR) && bearer(h).is_none() && (cfg.aliases.contains_key(alias) || cfg.models.contains_key(alias)) {
+        return None;
+    }
     authorize_groups(cfg, h, alias, &[])
 }
 
@@ -351,6 +371,7 @@ async fn dispatch(
         }
         apply_defaults(&mut body, &resolved.defaults);
         audio::edit::apply_json(&mut body, &resolved.overrides, &resolved.appends);
+        inject_default_max_tokens(&mut body, path, cfg.server.default_max_tokens);
         let mut retry = false;
         let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
         let n = cands.len();
@@ -378,12 +399,35 @@ async fn dispatch(
             if let Some(a) = headers.get(header::ACCEPT) {
                 rb = rb.header(header::ACCEPT, a);
             }
-            match rb.send().await {
+            // Total timeout for non-streaming requests only (streams have per-phase idle timeouts).
+            if cfg.server.request_timeout_s > 0 && !stream::wants_stream(path, v) {
+                rb = rb.timeout(Duration::from_secs(cfg.server.request_timeout_s));
+            }
+            let hdr = Duration::from_secs(cfg.server.upstream_header_timeout_s);
+            let sent = if hdr.is_zero() {
+                rb.send().await
+            } else {
+                match tokio::time::timeout(hdr, rb.send()).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        last = err(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "upstream_timeout",
+                            format!("{cand}: no response headers within {} s", hdr.as_secs()),
+                        );
+                        continue;
+                    }
+                }
+            };
+            match sent {
                 // Fallback only while no byte has reached the client: a connect error or a 5xx status line.
                 Ok(up) if up.status().is_server_error() && i + 1 < n => {
                     last = err(StatusCode::BAD_GATEWAY, "upstream_error", format!("{cand} returned {}", up.status()));
                 }
                 Ok(up) => return Ok((up, att, resolved.alias.clone())),
+                Err(e) if e.is_timeout() => {
+                    last = err(StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", format!("{cand}: no response within request_timeout_s"))
+                }
                 Err(e) => last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {e}")),
             }
         }
@@ -392,6 +436,17 @@ async fn dispatch(
         }
     }
     Err(last)
+}
+
+/// Gateway policy: chat/completions requests of config models without any output cap get `server.default_max_tokens`.
+fn inject_default_max_tokens(body: &mut Value, path: &str, default: u64) {
+    if default == 0 || !matches!(path, "/chat/completions" | "/completions") {
+        return;
+    }
+    let set = |k: &str| body.get(k).is_some_and(|v| !v.is_null());
+    if !set("max_tokens") && !set("max_completion_tokens") {
+        body["max_tokens"] = json!(default);
+    }
 }
 
 struct Field {
@@ -405,7 +460,12 @@ pub(crate) async fn transcriptions_buffered(st: AppState, headers: HeaderMap, mu
     let cfg = st.cfg.current();
     let mut fields = Vec::new();
     let mut total = 0u64;
-    while let Ok(Some(f)) = mp.next_field().await {
+    loop {
+        let f = match mp.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => return err(StatusCode::BAD_REQUEST, "bad_multipart", format!("malformed multipart body: {e}")),
+        };
         let name = f.name().unwrap_or("").to_string();
         let filename = f.file_name().map(str::to_string);
         let content_type = f.content_type().map(str::to_string);
