@@ -182,6 +182,7 @@ fn model_info(a: &Admin) -> Value {
 async fn api_status(State(a): State<Admin>) -> Json<Value> {
     let mut v = a.st.sched.status();
     v["models"] = model_info(&a);
+    v["slots"] = a.st.metrics.slot_stats().json();
     v["auth_enabled"] = json!(!a.st.cfg.current().server.api_keys.is_empty());
     Json(v)
 }

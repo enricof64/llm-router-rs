@@ -143,6 +143,7 @@ pub fn to_chat(req: &Value) -> Result<Value, String> {
         "presence_penalty",
         "chat_template_kwargs",
         "cache_prompt",
+        "session_id",
     ] {
         if let Some(v) = o.get(k).filter(|v| !v.is_null()) {
             out.insert(k.into(), v.clone());

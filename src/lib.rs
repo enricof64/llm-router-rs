@@ -15,3 +15,4 @@ pub mod metrics;
 pub mod providers;
 pub mod resolver;
 pub mod scheduler;
+pub mod slotstats;

@@ -45,6 +45,8 @@ pub struct Row {
     pub fallbacks: u64,
     pub tokens_in: u64,
     pub tokens_out: u64,
+    /// Prompt tokens served from the engine's cache (0 when not reported).
+    pub tokens_cached: u64,
     pub ttft_ms_sum: u64,
     pub ttft_n: u64,
     pub swaps: u64,
@@ -63,6 +65,7 @@ impl Row {
         self.fallbacks += o.fallbacks;
         self.tokens_in += o.tokens_in;
         self.tokens_out += o.tokens_out;
+        self.tokens_cached += o.tokens_cached;
         self.ttft_ms_sum += o.ttft_ms_sum;
         self.ttft_n += o.ttft_n;
         self.swaps += o.swaps;
@@ -80,6 +83,7 @@ impl Row {
             "fallbacks": self.fallbacks,
             "tokens_in": self.tokens_in,
             "tokens_out": self.tokens_out,
+            "tokens_cached": self.tokens_cached,
             "mean_ttft_ms": (self.ttft_n > 0).then(|| self.ttft_ms_sum as f64 / self.ttft_n as f64),
             "swaps": self.swaps,
             "mean_swap_s": (self.swaps > 0).then(|| self.swap_ms_sum as f64 / 1000.0 / self.swaps as f64),
@@ -100,7 +104,10 @@ pub struct ReqSample<'a> {
     pub fallback: bool,
     pub tokens_in: u64,
     pub tokens_out: u64,
+    pub tokens_cached: u64,
     pub ttft_ms: Option<u64>,
+    /// API key NAME (`none` when the request had no key). Becomes a `key` row; never the secret.
+    pub key: &'a str,
 }
 
 type Key = (String, &'static str, String);
@@ -120,8 +127,14 @@ fn merge(into: &mut HashMap<Key, Row>, from: HashMap<Key, Row>) {
 
 impl Daily {
     pub fn record_request(&self, day: &str, s: &ReqSample) {
-        let mut base =
-            Row { requests: 1, fallbacks: u64::from(s.fallback), tokens_in: s.tokens_in, tokens_out: s.tokens_out, ..Row::default() };
+        let mut base = Row {
+            requests: 1,
+            fallbacks: u64::from(s.fallback),
+            tokens_in: s.tokens_in,
+            tokens_out: s.tokens_out,
+            tokens_cached: s.tokens_cached,
+            ..Row::default()
+        };
         match s.status {
             499 => base.cancelled = 1,
             503 => base.unavailable_503 = 1,
@@ -137,6 +150,7 @@ impl Daily {
         let mut p = self.pending.lock().unwrap();
         p.entry((day.to_string(), "alias", s.alias.to_string())).or_default().add(&base);
         p.entry((day.to_string(), "backend", s.backend.to_string())).or_default().add(&base);
+        p.entry((day.to_string(), "key", s.key.to_string())).or_default().add(&base);
     }
 
     pub fn record_swap(&self, day: &str, to: &str, secs: f64) {
@@ -215,6 +229,7 @@ fn render(all: HashMap<Key, Row>, persisted: bool, retention_days: u32) -> Value
         total: Row,
         by_alias: BTreeMap<String, Row>,
         by_backend: BTreeMap<String, Row>,
+        by_key: BTreeMap<String, Row>,
     }
     let mut days: BTreeMap<String, Day> = BTreeMap::new();
     for ((day, dim, name), r) in all {
@@ -222,6 +237,8 @@ fn render(all: HashMap<Key, Row>, persisted: bool, retention_days: u32) -> Value
         if dim == "alias" {
             d.total.add(&Row { swaps: 0, swap_ms_sum: 0, swap_failures: 0, ..r.clone() });
             d.by_alias.insert(name, r);
+        } else if dim == "key" {
+            d.by_key.insert(name, r);
         } else {
             d.total.swaps += r.swaps;
             d.total.swap_ms_sum += r.swap_ms_sum;
@@ -238,6 +255,7 @@ fn render(all: HashMap<Key, Row>, persisted: bool, retention_days: u32) -> Value
             v["day"] = json!(day);
             v["by_alias"] = json!(list(&d.by_alias));
             v["by_backend"] = json!(list(&d.by_backend));
+            v["by_key"] = json!(list(&d.by_key));
             v
         })
         .collect();
@@ -252,7 +270,7 @@ fn e<T: std::fmt::Display>(x: T) -> String {
     x.to_string()
 }
 
-const COLS: [&str; 14] = [
+const COLS: [&str; 15] = [
     "requests",
     "client_4xx",
     "cancelled",
@@ -267,6 +285,7 @@ const COLS: [&str; 14] = [
     "swaps",
     "swap_ms_sum",
     "swap_failures",
+    "tokens_cached",
 ];
 
 impl Store {
@@ -292,6 +311,14 @@ impl Store {
              PRIMARY KEY (day, dim, name)) WITHOUT ROWID;"
         ))
         .map_err(e)?;
+        // A database made before a column existed gets it added (CREATE TABLE IF NOT EXISTS leaves an old table alone).
+        for c in COLS {
+            let has: i64 =
+                conn.query_row("SELECT COUNT(*) FROM pragma_table_info('daily') WHERE name = ?1", params![c], |r| r.get(0)).map_err(e)?;
+            if has == 0 {
+                conn.execute_batch(&format!("ALTER TABLE daily ADD COLUMN {c} INTEGER NOT NULL DEFAULT 0")).map_err(e)?;
+            }
+        }
         Ok(Store { conn: Mutex::new(conn) })
     }
 
@@ -326,6 +353,7 @@ impl Store {
                     r.swaps,
                     r.swap_ms_sum,
                     r.swap_failures,
+                    r.tokens_cached,
                 ]
                 .map(|x| x as i64);
                 let mut p: Vec<&dyn rusqlite::ToSql> = vec![day, dim, name];
@@ -363,8 +391,18 @@ impl Store {
                     swaps: g(14)?,
                     swap_ms_sum: g(15)?,
                     swap_failures: g(16)?,
+                    tokens_cached: g(17)?,
                 };
-                Ok((r.get::<_, String>(0)?, if dim == "alias" { "alias" } else { "backend" }, r.get::<_, String>(2)?, row))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    match dim.as_str() {
+                        "alias" => "alias",
+                        "key" => "key",
+                        _ => "backend",
+                    },
+                    r.get::<_, String>(2)?,
+                    row,
+                ))
             })
             .map_err(e)?;
         let mut out = HashMap::new();
@@ -396,7 +434,17 @@ mod tests {
     const D1: u64 = 1_766_000_000_000; // 2025-12-17
 
     fn sample(alias: &'static str, status: u16) -> ReqSample<'static> {
-        ReqSample { alias, backend: "b1", status, fallback: false, tokens_in: 10, tokens_out: 20, ttft_ms: Some(100) }
+        ReqSample {
+            alias,
+            backend: "b1",
+            status,
+            fallback: false,
+            tokens_in: 10,
+            tokens_out: 20,
+            tokens_cached: 4,
+            ttft_ms: Some(100),
+            key: "k1",
+        }
     }
 
     #[test]

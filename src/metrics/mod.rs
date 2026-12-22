@@ -16,11 +16,14 @@ tokio::task_local! {
     /// Name of the configured API key the current request authenticated with (`none` when it has none), set by the gateway
     /// middleware only while `metrics.per_key_labels` is on. Read by [`Metrics::begin`].
     pub static REQUEST_KEY: String;
+    /// Name of the configured API key of the current request (`none` when it has none), always set by the gateway
+    /// middleware. Only the NAME is carried, never the secret. Used for the traffic record and the daily per-key rows.
+    pub static REQUEST_KEY_NAME: String;
 }
 /// Distinct key names that get their own series per process; later ones collapse to `other`.
 const MAX_KEY_SERIES: usize = 256;
 /// Bytes of a JSON body's tail kept to find the `usage` counters of a non-stream response.
-const TAIL: usize = 2048;
+const TAIL: usize = 4096;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const SEP: char = '\u{1f}';
@@ -140,6 +143,19 @@ pub struct TrafficEntry {
     /// True when the answering backend was a fallback candidate, not the first choice.
     pub fallback_used: bool,
     pub cancelled: bool,
+    /// Name of the API key the request authenticated with (`none` = no key). Never the secret.
+    pub key: String,
+    /// First 8 hex of sha256 of the effective session id; empty when the request named no session. Never the id itself.
+    pub session: String,
+    /// Prompt tokens as the engine reported them (`usage`), when it did. For Anthropic-style usage this is the whole prompt
+    /// (input + cache read + cache creation).
+    pub prompt_tokens: Option<u64>,
+    /// Prompt tokens served from the engine's cache (`prompt_tokens_details.cached_tokens` or `cache_read_input_tokens`).
+    pub cached_tokens: Option<u64>,
+    /// Anthropic-style `cache_creation_input_tokens`, when reported.
+    pub cache_creation_tokens: Option<u64>,
+    /// Engine slot, only when the response body carries one (`id_slot` / `slot_id`); never inferred.
+    pub slot: Option<u64>,
 }
 
 struct Inner {
@@ -164,6 +180,9 @@ struct Inner {
     key_duration: Family<Histogram>,
     key_tokens: Family<Counter>,
     key_names: Mutex<std::collections::HashSet<String>>,
+    prompt_tokens: Family<Counter>,
+    with_session: Family<Counter>,
+    slots: crate::slotstats::Store,
     daily: Arc<daily::Daily>,
     keepalives: Counter,
     queue_interactive: AtomicI64,
@@ -208,6 +227,9 @@ impl Metrics {
             key_duration: Family::new(|| Histogram::new(SECONDS)),
             key_tokens: Family::new(Counter::default),
             key_names: Mutex::new(Default::default()),
+            prompt_tokens: Family::new(Counter::default),
+            with_session: Family::new(Counter::default),
+            slots: Default::default(),
             daily: Arc::new(daily::Daily::default()),
             keepalives: Counter::default(),
             queue_interactive: AtomicI64::new(0),
@@ -342,7 +364,18 @@ impl Metrics {
             json_body: None,
             tail: Vec::new(),
             key: REQUEST_KEY.try_with(|k| self.key_label(k)).ok(),
+            key_name: REQUEST_KEY_NAME.try_with(|k| k.clone()).unwrap_or_else(|_| "none".into()),
+            session: String::new(),
+            cached: None,
+            cache_read: None,
+            cache_creation: None,
+            slot: None,
         }
+    }
+
+    /// Per-slot snapshots polled from engines that set `slots_stats_path` (see `slotstats`).
+    pub fn slot_stats(&self) -> &crate::slotstats::Store {
+        &self.0.slots
     }
 
     /// Last `limit` finished requests, newest first.
@@ -393,9 +426,19 @@ impl Metrics {
                 i.key_tokens.get(&[k, "out"]).inc(n);
             }
         }
+        let split = t.prompt_split();
+        if status < 400 {
+            if let Some((_, cached, new)) = split {
+                i.prompt_tokens.get(&[&t.alias, "new"]).inc(new);
+                i.prompt_tokens.get(&[&t.alias, "cached"]).inc(cached);
+            }
+        }
+        i.with_session.get(&[&t.alias, if t.session.is_empty() { "false" } else { "true" }]).inc(1);
         i.daily.record_request(
             &daily::day_of(t.time_ms),
             &daily::ReqSample {
+                key: &t.key_name,
+                tokens_cached: split.map_or(0, |s| s.1),
                 alias: &t.alias,
                 backend: &t.backend,
                 status,
@@ -419,6 +462,12 @@ impl Metrics {
             bytes: t.bytes,
             fallback_used: t.fallback_used,
             cancelled,
+            key: t.key_name.clone(),
+            session: t.session.clone(),
+            prompt_tokens: split.map(|s| s.0),
+            cached_tokens: t.cache_read.or(t.cached),
+            cache_creation_tokens: t.cache_creation,
+            slot: t.slot,
         };
         let mut r = i.ring.lock().unwrap();
         if r.len() >= i.ring_cap {
@@ -512,6 +561,21 @@ impl Metrics {
             &["backend"],
             &i.tokens_per_s_nonstream,
         );
+        render_counters(
+            &mut o,
+            &format!("{pre}prompt_tokens_total"),
+            "Prompt tokens of finished requests whose engine reported usage: kind=cached (served from the engine's cache) or new.",
+            &["alias", "kind"],
+            &i.prompt_tokens,
+        );
+        render_counters(
+            &mut o,
+            &format!("{pre}requests_with_session_total"),
+            "Finished requests by whether they named a session (affinity header or body session_id).",
+            &["alias", "has_session"],
+            &i.with_session,
+        );
+        i.slots.render(&mut o);
         if !i.key_requests.snapshot().is_empty() {
             render_counters(
                 &mut o,
@@ -654,11 +718,23 @@ pub struct Trace {
     json_body: Option<bool>,
     tail: Vec<u8>,
     key: Option<String>,
+    key_name: String,
+    /// Short hash of the effective session id (empty = none).
+    session: String,
+    /// OpenAI-style `cached_tokens` and Anthropic-style cache read/creation counters from `usage`.
+    cached: Option<u64>,
+    cache_read: Option<u64>,
+    cache_creation: Option<u64>,
+    slot: Option<u64>,
 }
 
 impl Trace {
     pub fn set_stream(&mut self) {
         self.stream = true;
+    }
+    /// Record the effective session id of the request (only its short hash is kept).
+    pub fn set_session(&mut self, id: Option<&str>) {
+        self.session = id.map(crate::gateway::session::short_hash).unwrap_or_default();
     }
     pub fn set_alias(&mut self, alias: &str) {
         self.alias = alias.to_string();
@@ -686,20 +762,13 @@ impl Trace {
         }
         self.last_chunk = Some(now);
         self.bytes += b.len() as u64;
-        const NEEDLES: [&[u8]; 2] = [b"\"completion_tokens\"", b"\"output_tokens\""];
+        const NEEDLES: [&[u8]; 4] = [b"\"completion_tokens\"", b"\"output_tokens\"", b"\"id_slot\"", b"\"slot_id\""];
         if self.stream {
             if NEEDLES.iter().any(|n| b.windows(n.len()).any(|w| w == *n)) {
                 for line in b.split(|c| *c == b'\n') {
                     if let Some(rest) = line.strip_prefix(b"data:") {
                         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(rest.trim_ascii()) {
-                            for u in [&v["usage"], &v["response"]["usage"]] {
-                                if let Some(n) = u["completion_tokens"].as_u64().or_else(|| u["output_tokens"].as_u64()) {
-                                    self.tokens = Some(n);
-                                }
-                                if let Some(n) = u["prompt_tokens"].as_u64().or_else(|| u["input_tokens"].as_u64()) {
-                                    self.tokens_in = Some(n);
-                                }
-                            }
+                            self.absorb(&v);
                         }
                     }
                 }
@@ -717,6 +786,38 @@ impl Trace {
         }
     }
 
+    /// Take the usage counters (and the engine slot, when present) of one streamed JSON event. A field that is absent in
+    /// this event never clears one found earlier.
+    fn absorb(&mut self, v: &serde_json::Value) {
+        for u in [&v["usage"], &v["response"]["usage"], &v["message"]["usage"]] {
+            if let Some(n) = u["completion_tokens"].as_u64().or_else(|| u["output_tokens"].as_u64()) {
+                self.tokens = Some(n);
+            }
+            if let Some(n) = u["prompt_tokens"].as_u64().or_else(|| u["input_tokens"].as_u64()) {
+                self.tokens_in = Some(n);
+            }
+            let d = u["prompt_tokens_details"]["cached_tokens"].as_u64().or_else(|| u["input_tokens_details"]["cached_tokens"].as_u64());
+            self.cached = d.or(self.cached);
+            self.cache_read = u["cache_read_input_tokens"].as_u64().or(self.cache_read);
+            self.cache_creation = u["cache_creation_input_tokens"].as_u64().or(self.cache_creation);
+        }
+        self.slot = v["id_slot"].as_u64().or_else(|| v["slot_id"].as_u64()).or(self.slot);
+    }
+
+    /// `(prompt total, cached, new)` from the usage counters. Anthropic style (cache read/creation present): the input count
+    /// excludes the cache, so total = input + read + creation, cached = read, new = input + creation. Otherwise the prompt
+    /// count includes the cached tokens (OpenAI convention): new = prompt - cached; an engine that reports no cached count
+    /// is treated as having cached none.
+    fn prompt_split(&self) -> Option<(u64, u64, u64)> {
+        let input = self.tokens_in?;
+        if self.cache_read.is_some() || self.cache_creation.is_some() {
+            let (r, c) = (self.cache_read.unwrap_or(0), self.cache_creation.unwrap_or(0));
+            return Some((input + r + c, r, input + c));
+        }
+        let cached = self.cached.unwrap_or(0).min(input);
+        Some((input, cached, input - cached))
+    }
+
     /// Non-stream bodies: read the `usage` counters from the kept tail.
     fn resolve_tokens(&mut self) {
         if self.stream || self.tail.is_empty() {
@@ -724,6 +825,10 @@ impl Trace {
         }
         self.tokens = last_num(&self.tail, "completion_tokens").or_else(|| last_num(&self.tail, "output_tokens"));
         self.tokens_in = last_num(&self.tail, "prompt_tokens").or_else(|| last_num(&self.tail, "input_tokens"));
+        self.cached = last_num(&self.tail, "cached_tokens");
+        self.cache_read = last_num(&self.tail, "cache_read_input_tokens");
+        self.cache_creation = last_num(&self.tail, "cache_creation_input_tokens");
+        self.slot = last_num(&self.tail, "id_slot").or_else(|| last_num(&self.tail, "slot_id"));
     }
 }
 impl Drop for Trace {
