@@ -27,6 +27,22 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 
+/// Longest line seen in `chunk` (continuing a line of `run` bytes already open) and the length of the line left open at
+/// its end. Every segment between newlines counts, so one huge chunk that ends with `\n` cannot slip under the cap.
+fn line_lengths(run: usize, chunk: &[u8]) -> (usize, usize) {
+    let mut longest = 0;
+    let mut cur = run;
+    let mut segs = chunk.split(|c| *c == b'\n').peekable();
+    while let Some(seg) = segs.next() {
+        cur = cur.saturating_add(seg.len());
+        longest = longest.max(cur);
+        if segs.peek().is_some() {
+            cur = 0; // a newline follows: the next segment starts a fresh line
+        }
+    }
+    (longest, cur)
+}
+
 enum ReadErr {
     TooLarge,
     Failed,
@@ -353,11 +369,9 @@ pub async fn handle(
                         s.done = true;
                     }
                     Ok(Some(Ok(b))) => {
-                        s.line_run = match b.iter().rposition(|c| *c == b'\n') {
-                            Some(i) => b.len() - i - 1,
-                            None => s.line_run + b.len(),
-                        };
-                        if s.line_run > MAX_SSE_LINE_BYTES {
+                        let (longest, run) = line_lengths(s.line_run, &b);
+                        s.line_run = run;
+                        if longest > MAX_SSE_LINE_BYTES {
                             // dropping the state drops the upstream connection; whatever usage was seen is still charged
                             s.out.push_back(error_event("upstream_response_too_large", "the provider sent an oversized stream line"));
                             s.done = true;
@@ -418,4 +432,24 @@ pub async fn handle(
         rb = rb.header(header::CONTENT_TYPE, ct);
     }
     rb.body(Body::from(out)).unwrap().into_response()
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    #[test]
+    fn line_lengths_counts_every_segment() {
+        // one huge line closed by a newline in the same chunk
+        let mut big = vec![b'a'; MAX_SSE_LINE_BYTES + 10];
+        big.push(b'\n');
+        let (longest, open) = line_lengths(0, &big);
+        assert!(longest > MAX_SSE_LINE_BYTES);
+        assert_eq!(open, 0);
+        // continuation of an open line, no newline
+        assert_eq!(line_lengths(5, b"abc"), (8, 8));
+        // continuation closed by a newline, then a short open tail
+        assert_eq!(line_lengths(5, b"ab\ncd"), (7, 2));
+        assert_eq!(line_lengths(0, b""), (0, 0));
+    }
 }

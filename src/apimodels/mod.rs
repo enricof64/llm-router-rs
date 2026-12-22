@@ -509,6 +509,12 @@ impl ApiModels {
                 dropped.push(k.name.clone());
             }
         }
+        // a key removed from the file must not leave its overlay behind (SQLite row + in-memory entry)
+        for o in &old.server.api_keys {
+            if !new.server.api_keys.iter().any(|k| k.name == o.name) && self.drop_overlay(new, o) {
+                dropped.push(o.name.clone());
+            }
+        }
         dropped
     }
 
@@ -555,7 +561,8 @@ impl ApiModels {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 let Some(a) = weak.upgrade() else { break };
-                a.flush();
+                // SQLite is synchronous: keep it off the async workers
+                let _ = tokio::task::spawn_blocking(move || a.flush()).await;
             }
         });
     }

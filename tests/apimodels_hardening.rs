@@ -194,6 +194,17 @@ async fn endless_sse_line_aborts_the_stream_with_an_error_frame() {
 }
 
 #[tokio::test]
+async fn deleting_a_key_from_the_file_drops_its_overlay() {
+    let t = setup().await;
+    assert_eq!(t.call(reqwest::Method::POST, "/key/update", Some(ADMIN), Some(json!({"key": KB, "models": ["paid"]}))).await.0, 200);
+    assert!(t.rig.sched.cfg.current().overlay.get(&sha(KB)).is_some());
+    let r = t.rig.http.delete(format!("{}/admin/api/keys/kb", t.admin_url)).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert!(t.rig.sched.cfg.current().overlay.get(&sha(KB)).is_none(), "overlay of a removed key must be dropped");
+    assert!(t.audit_text().contains("key.overlay_dropped"));
+}
+
+#[tokio::test]
 async fn openai_final_usage_frame_without_newline_is_charged() {
     let t = setup().await;
     let base = upstream(|_| async {
