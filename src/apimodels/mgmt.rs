@@ -359,7 +359,7 @@ async fn key_info(State(st): State<AppState>, headers: HeaderMap) -> Response {
         return lerr(StatusCode::UNAUTHORIZED, "invalid_api_key", "invalid or missing bearer token");
     };
     let models = crate::apimodels::effective_models(&cfg, k, &hash);
-    Json(json!({"info": {"key_alias": k.name, "key_name": k.name, "models": models, "admin": k.admin}})).into_response()
+    Json(json!({"info": {"key_alias": k.name, "key_name": k.name, "models": models, "admin": k.admin, "public": k.public}})).into_response()
 }
 
 async fn key_update(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -393,6 +393,10 @@ async fn key_update(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
     let Some((k, hash)) = find_token(&cfg, plain) else {
         return lerr(StatusCode::NOT_FOUND, "key_not_found", "no configured key matches this key");
     };
+    // A public key (usable on the Internet edge) may never get a wildcard, not even through the runtime overlay.
+    if k.public && models.iter().any(|m| m == "*") {
+        return lerr(StatusCode::BAD_REQUEST, "invalid_request", "a public key needs explicit models (no \"*\")");
+    }
     {
         let _g = st.api.mgmt.lock().unwrap();
         if let Err(e) = st.api.put_overlay(&hash, &models) {

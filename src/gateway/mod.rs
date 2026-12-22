@@ -2,6 +2,7 @@
 //! before the first response byte. Multipart audio is buffered up to `max_retryable_body_bytes` (replayable on fallback) and
 //! streamed above it (`upload`, no retry); WebSocket proxying lives in `ws`.
 pub mod audio;
+pub mod edge;
 pub mod guards;
 pub mod headers;
 pub mod preauth;
@@ -97,6 +98,10 @@ pub fn metrics_response(st: &AppState) -> Response {
 /// Accepts a sane client `x-request-id` or generates one, exposes it to handlers (request header), tracing spans and the response.
 async fn request_id(State(st): State<AppState>, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     use tracing::Instrument;
+    // Public edge: admin/management paths are 404 for every route, also those added after `pre_auth` (`/metrics`).
+    if let Some(r) = edge::path_gate(req.headers(), req.uri().path()) {
+        return r;
+    }
     let id = crate::metrics::accept_or_generate(&st.metrics, req.headers().get("x-request-id").and_then(|v| v.to_str().ok()));
     // Maintenance mode (admin API): new background work is refused up front; interactive traffic and probes still pass.
     let probe = matches!(req.uri().path(), "/health" | "/metrics" | "/v1/models");
@@ -113,7 +118,8 @@ async fn request_id(State(st): State<AppState>, mut req: axum::extract::Request,
     req.headers_mut().insert("x-request-id", hv.clone());
     // Trusted-internal marker: only the compat listener's middleware sets the request extension; a client-sent header is dropped.
     req.headers_mut().remove(TRUSTED_HDR);
-    if req.extensions().get::<TrustedInternal>().is_some() {
+    // An edge request never counts as trusted-internal, whatever listener it reached.
+    if req.extensions().get::<TrustedInternal>().is_some() && !edge::is_edge(req.headers()) {
         req.headers_mut().insert(TRUSTED_HDR, HeaderValue::from_static("1"));
     }
     let run = next.run(req).instrument(tracing::info_span!("request", request_id = %id));
@@ -195,6 +201,10 @@ pub(crate) fn find_token<'a>(cfg: &'a Config, tok: &str) -> Option<(&'a crate::c
 
 /// None = allowed.
 pub(crate) fn authorize(cfg: &Config, h: &HeaderMap, alias: &str) -> Option<Response> {
+    // Public edge: only `public` keys, never the keyless trusted-internal shortcut below.
+    if let Some(r) = edge::check(cfg, h) {
+        return Some(r);
+    }
     // Keyless trusted-internal callers (compat listener, `compat_auth = "none"`) may use LOCAL config aliases/models only (never remote models or aliases reaching one), never API
     // models (they go through `authorize_groups`), never management routes. A presented key is validated normally.
     if h.contains_key(TRUSTED_HDR) && bearer(h).is_none() && preauth::local_only(cfg, alias) {
@@ -206,6 +216,10 @@ pub(crate) fn authorize(cfg: &Config, h: &HeaderMap, alias: &str) -> Option<Resp
 /// Like [`authorize`]; the key may also use `alias` when its allowed list names one of `groups` (access groups of an API
 /// model). The allowed list is the runtime overlay (`POST /key/update`) when there is one, else the config file's.
 pub(crate) fn authorize_groups(cfg: &Config, h: &HeaderMap, alias: &str, groups: &[String]) -> Option<Response> {
+    if let Some(r) = edge::check(cfg, h) {
+        return Some(r);
+    }
+    let edge = edge::is_edge(h);
     if cfg.server.api_keys.is_empty() {
         return None;
     }
@@ -213,7 +227,7 @@ pub(crate) fn authorize_groups(cfg: &Config, h: &HeaderMap, alias: &str, groups:
         return Some(err(StatusCode::UNAUTHORIZED, "invalid_api_key", "invalid or missing bearer token"));
     };
     crate::events::key_seen(&k.name);
-    let allowed = crate::apimodels::effective_models(cfg, k, &hash).iter().any(|a| a == "*" || a == alias || groups.contains(a));
+    let allowed = crate::apimodels::effective_models(cfg, k, &hash).iter().any(|a| (a == "*" && !edge) || a == alias || groups.contains(a));
     if allowed { None } else { Some(err(StatusCode::FORBIDDEN, "alias_not_allowed", format!("key not allowed for {alias}"))) }
 }
 
@@ -230,14 +244,26 @@ fn estimate_tokens(v: &Value) -> u64 {
     (chars(v) as f64 / 3.5).ceil() as u64
 }
 
-async fn models(State(st): State<AppState>) -> Json<Value> {
+async fn models(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let cfg = st.cfg.current();
     let mut ids: Vec<&String> = cfg.aliases.keys().chain(cfg.models.iter().filter(|(_, m)| m.listed).map(|(n, _)| n)).collect();
     ids.sort();
     ids.dedup();
+    // Public edge: a key is required and only the names that key may call are listed (no wildcard on the edge).
+    if edge::is_edge(&headers) {
+        if let Some(r) = edge::check(&cfg, &headers) {
+            return r;
+        }
+        let Some((k, hash)) = find_key(&cfg, &headers) else {
+            return err(StatusCode::UNAUTHORIZED, "invalid_api_key", "invalid or missing bearer token");
+        };
+        let allowed = crate::apimodels::effective_models(&cfg, k, &hash);
+        ids.retain(|i| allowed.contains(i));
+    }
     Json(
         json!({"object": "list", "data": ids.iter().map(|i| json!({"id": i, "object": "model", "owned_by": "vram-router"})).collect::<Vec<_>>()}),
     )
+    .into_response()
 }
 
 /// Streams the upstream body while holding the in-flight and activity guards: they drop when the client finishes or leaves.

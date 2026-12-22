@@ -24,6 +24,7 @@ pub fn compat_router(st: AppState) -> Router {
         .route("/unload", post(unload_all))
         .route("/upstream/{model}/{*path}", any(upstream))
         .layer(middleware::from_fn_with_state(st.clone(), auth))
+        .layer(middleware::from_fn(crate::gateway::edge::reject_edge))
         .with_state(st.clone());
     compat.fallback_service(public_router(st.clone())).layer(middleware::from_fn_with_state(st, mark_trusted))
 }

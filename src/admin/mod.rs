@@ -69,7 +69,8 @@ pub fn router_with_token(st: AppState, token: Option<String>) -> Router {
         .route("/admin/api/api-models/{id}", axum::routing::delete(api_models_delete))
         .route_layer(middleware::from_fn_with_state(a.clone(), auth))
         .route_layer(middleware::from_fn_with_state(a.clone(), csrf::guard));
-    Router::new().route("/ui", get(ui)).merge(api).with_state(a)
+    // Defence in depth: the admin listener is never reachable through the public proxy; a request marked `X-Edge` gets 404.
+    Router::new().route("/ui", get(ui)).merge(api).with_state(a).layer(middleware::from_fn(crate::gateway::edge::reject_edge))
 }
 
 /// API models (remote deployments): redacted listing and delete. Creating and updating them is the LiteLLM-style API on the
