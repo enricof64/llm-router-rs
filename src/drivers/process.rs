@@ -13,6 +13,11 @@ pub struct ProcessDriver {
     pub(crate) cfg: Model,
     reserve: Arc<AtomicU64>,
     child: Mutex<Option<Child>>,
+    /// Process-group id from spawn until `stop()` confirmed the group dead. Kept apart from the `Child`: once the
+    /// leader is reaped (crash, early exit) `Child::id()` is gone but descendants (GPU workers) may still run.
+    pgid: Mutex<Option<i32>>,
+    /// stdout/stderr forwarders of the current group; reaped by `stop()`.
+    fwd: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     http: reqwest::Client,
 }
 
@@ -23,6 +28,8 @@ impl ProcessDriver {
             cfg: cfg.clone(),
             reserve,
             child: Mutex::new(None),
+            pgid: Mutex::new(None),
+            fwd: Mutex::new(Vec::new()),
             http: reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap(),
         }
     }
@@ -49,6 +56,16 @@ impl ProcessDriver {
         self.child.lock().await.as_ref().and_then(|c| c.id())
     }
 
+    /// The forwarders end when the group's pipes close; give them a moment, then abort (a holder outside the group).
+    async fn reap_forwarders(&self) {
+        let hs: Vec<_> = std::mem::take(&mut *self.fwd.lock().await);
+        for mut h in hs {
+            if tokio::time::timeout(Duration::from_secs(2), &mut h).await.is_err() {
+                h.abort();
+            }
+        }
+    }
+
     async fn alive(&self) -> bool {
         match self.child.lock().await.as_mut() {
             Some(c) => matches!(c.try_wait(), Ok(None)),
@@ -57,13 +74,38 @@ impl ProcessDriver {
     }
 }
 
-fn forward(name: String, stream: &'static str, r: impl tokio::io::AsyncRead + Unpin + Send + 'static) {
+/// Grace between SIGTERM and SIGKILL, and the bound on confirming the group dead after SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(15);
+const KILL_CONFIRM: Duration = Duration::from_secs(10);
+
+/// Whether any non-zombie process is still in process group `pgid` (zombies hold no VRAM and wait for their reaper).
+fn group_alive(pgid: i32) -> bool {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None).is_ok();
+    };
+    dir.flatten().any(|e| {
+        let Ok(st) = std::fs::read_to_string(e.path().join("stat")) else { return false };
+        let Some(rest) = st.rsplit_once(')').map(|x| x.1.trim().to_string()) else { return false };
+        let mut it = rest.split_whitespace();
+        let (Some(state), Some(_ppid), Some(Ok(pgrp))) = (it.next(), it.next(), it.next().map(str::parse::<i32>)) else { return false };
+        pgrp == pgid && state != "Z"
+    })
+}
+
+fn signal_group(pgid: i32, sig: nix::sys::signal::Signal) {
+    // Only signal a group that still has members: a number nobody holds may be recycled for an unrelated group.
+    if group_alive(pgid) {
+        let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), sig);
+    }
+}
+
+fn forward(name: String, stream: &'static str, r: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut lines = BufReader::new(r).lines();
         while let Ok(Some(l)) = lines.next_line().await {
             tracing::info!(target: "engine", model = %name, stream, "{l}");
         }
-    });
+    })
 }
 
 #[async_trait]
@@ -72,6 +114,8 @@ impl RuntimeDriver for ProcessDriver {
         if self.alive().await {
             return wait_ready(self).await;
         }
+        // A previous leader may be gone while its group lives on (crash): clear it before spawning a replacement.
+        self.stop().await?;
         let cmd = self.cfg.command.clone().ok_or_else(|| DriverError::Failed("no command".into()))?;
         let mut c = Command::new(&cmd);
         c.args(self.cfg.args.iter().map(|a| self.render(a)))
@@ -82,12 +126,16 @@ impl RuntimeDriver for ProcessDriver {
             .kill_on_drop(true)
             .process_group(0);
         let mut child = c.spawn().map_err(|e| DriverError::Failed(format!("spawn {cmd}: {e}")))?;
+        let mut fwd = Vec::new();
         if let Some(o) = child.stdout.take() {
-            forward(self.name.clone(), "stdout", o);
+            fwd.push(forward(self.name.clone(), "stdout", o));
         }
         if let Some(e) = child.stderr.take() {
-            forward(self.name.clone(), "stderr", e);
+            fwd.push(forward(self.name.clone(), "stderr", e));
         }
+        // process_group(0): the group id is the leader's pid
+        *self.pgid.lock().await = child.id().map(|p| p as i32);
+        *self.fwd.lock().await = fwd;
         *self.child.lock().await = Some(child);
         match wait_ready(self).await {
             Ok(()) => Ok(()),
@@ -99,18 +147,45 @@ impl RuntimeDriver for ProcessDriver {
     }
 
     async fn stop(&self) -> DriverResult<()> {
-        let Some(mut child) = self.child.lock().await.take() else { return Ok(()) };
-        if let Some(pid) = child.id() {
-            let pg = nix::unistd::Pid::from_raw(pid as i32);
-            let _ = nix::sys::signal::killpg(pg, nix::sys::signal::Signal::SIGTERM);
-            if tokio::time::timeout(Duration::from_secs(15), child.wait()).await.is_err() {
-                let _ = nix::sys::signal::killpg(pg, nix::sys::signal::Signal::SIGKILL);
-                let _ = child.wait().await;
-            } else {
-                // leader exited; make sure no stragglers remain in the group
-                let _ = nix::sys::signal::killpg(pg, nix::sys::signal::Signal::SIGKILL);
+        let mut child = self.child.lock().await.take();
+        let pgid = self.pgid.lock().await.take();
+        let Some(pg) = pgid else {
+            self.reap_forwarders().await;
+            return Ok(());
+        };
+        // Always signal the group, also when the leader was already reaped by `try_wait` (descendants outlive it).
+        signal_group(pg, nix::sys::signal::Signal::SIGTERM);
+        let grace = Instant::now() + TERM_GRACE;
+        if let Some(c) = child.as_mut() {
+            let _ = tokio::time::timeout(TERM_GRACE, c.wait()).await;
+        } else {
+            while group_alive(pg) && Instant::now() < grace {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
+        // leader gone (or grace over): make sure no straggler remains in the group
+        signal_group(pg, nix::sys::signal::Signal::SIGKILL);
+        let confirm = Instant::now() + KILL_CONFIRM;
+        loop {
+            if let Some(c) = child.as_mut() {
+                let _ = c.try_wait();
+            }
+            if !group_alive(pg) {
+                break;
+            }
+            if Instant::now() >= confirm {
+                // Keep owning the unconfirmed group so accounting survives and a later stop() retries.
+                tracing::error!(model = %self.name, pgid = pg, "process group still alive {}s after SIGKILL", KILL_CONFIRM.as_secs());
+                *self.child.lock().await = child;
+                *self.pgid.lock().await = Some(pg);
+                return Err(DriverError::Failed(format!("{}: process group {pg} not confirmed dead after SIGKILL", self.name)));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if let Some(mut c) = child {
+            let _ = tokio::time::timeout(Duration::from_secs(1), c.wait()).await;
+        }
+        self.reap_forwarders().await;
         Ok(())
     }
 
@@ -212,6 +287,61 @@ port=1
             })
             .collect();
         assert!(alive.is_empty(), "group still alive: {alive:?}");
+    }
+
+    /// Live (non-zombie) members of process group `pgid`.
+    fn live_in_group(pgid: i32) -> Vec<String> {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let st = std::fs::read_to_string(e.path().join("stat")).ok()?;
+                let rest = st.rsplit_once(')')?.1.trim().to_string();
+                let mut it = rest.split_whitespace();
+                let state = it.next()?;
+                let _ppid = it.next()?;
+                let pgrp: i32 = it.next()?.parse().ok()?;
+                (pgrp == pgid && state != "Z").then_some(st)
+            })
+            .collect()
+    }
+
+    /// Review #1: the leader exits (and is reaped by `alive()`/`try_wait`) while a worker in the same group keeps running.
+    /// `stop()` must still kill the group.
+    #[tokio::test]
+    async fn stop_kills_group_after_leader_was_reaped() {
+        let m = model("command=\"sh\"\nargs=[\"-c\",\"sleep 30 & sleep 0.4; exit 0\"]");
+        let d = ProcessDriver::new("m", &m, Arc::new(AtomicU64::new(0)));
+        d.start().await.unwrap();
+        let pid = d.child.lock().await.as_ref().unwrap().id().unwrap() as i32;
+        // the leader exits on its own; `exited()` reaps it through try_wait
+        tokio::time::timeout(Duration::from_secs(5), d.exited()).await.unwrap();
+        assert!(d.child.lock().await.as_ref().unwrap().id().is_none(), "leader must be reaped for this scenario");
+        assert!(!live_in_group(pid).is_empty(), "the worker must still run before stop()");
+        d.stop().await.unwrap();
+        let alive = live_in_group(pid);
+        assert!(alive.is_empty(), "group still alive after stop(): {alive:?}");
+    }
+
+    /// Same, when the leader dies during readiness polling: the failed start must not leave an orphan group.
+    #[tokio::test]
+    async fn failed_start_leaves_no_orphan_group() {
+        let m = model("command=\"sh\"\nargs=[\"-c\",\"sleep 33 & exit 3\"]\nhealth_path=\"/h\"\nready_timeout_s=5");
+        let d = ProcessDriver::new("m", &m, Arc::new(AtomicU64::new(0)));
+        assert!(d.start().await.is_err());
+        // find the orphaned `sleep 33` of this test by its command line: none may be alive
+        let orphans: Vec<String> = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let cmd = std::fs::read(e.path().join("cmdline")).ok()?;
+                let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+                let st = std::fs::read_to_string(e.path().join("stat")).ok()?;
+                let state = st.rsplit_once(')')?.1.split_whitespace().next()?.to_string();
+                (cmd.trim() == "sleep 33" && state != "Z").then_some(cmd)
+            })
+            .collect();
+        assert!(orphans.is_empty(), "orphan engine workers survived a failed start: {orphans:?}");
     }
 
     #[tokio::test]

@@ -105,7 +105,7 @@ impl Scheduler {
     }
 
     /// Take `v` (already Draining, nothing in flight: I2) off the GPU by its park strategy, falling back to `stop`.
-    pub(super) async fn park_victim(&self, v: &Arc<Backend>) {
+    pub(super) async fn park_victim(&self, v: &Arc<Backend>) -> TxnResult {
         let parked = match self.park_plan(v) {
             Park::Stop => None,
             Park::Unload => self.try_park(v, Op::Unload, BackendState::Unloaded).await,
@@ -122,7 +122,10 @@ impl Scheduler {
             }
         };
         match parked {
-            Some(s) => v.mark_parked(s),
+            Some(s) => {
+                v.mark_parked(s);
+                Ok(())
+            }
             None => self.stop_backend(v).await,
         }
     }
@@ -138,20 +141,13 @@ impl Scheduler {
         }
     }
 
-    async fn stop_backend(&self, v: &Backend) {
-        v.bump_epoch();
-        v.set_state(BackendState::Stopping);
-        let _ = v.driver().stop().await;
-        v.set_state(BackendState::Stopped);
-    }
-
     /// Bring a non-Hot target to Hot: wake a parked one without restarting its process, start a stopped one.
     pub(super) async fn activate_backend(self: &Arc<Self>, b: &Arc<Backend>) -> TxnResult {
         // A parked process still runs with the launch config it started with. If a reload staged a new one, never wake
         // or restore it: stop it and cold-start with the new config (`start_backend` applies the pending config).
         if b.state().is_parked() && b.reload.stale() {
             tracing::info!(model = %b.name, "parked backend has a staged config: cold start instead of restore");
-            self.stop_backend(b).await;
+            self.stop_backend(b).await?;
             return self.start_backend(b).await;
         }
         let (op, back) = match b.state() {
@@ -184,7 +180,11 @@ impl Scheduler {
                 let e = other.map_or_else(|_| "timeout".to_string(), |r| r.map_or_else(|e| e.to_string(), |_| String::new()));
                 tracing::warn!(model = %b.name, "unpark failed ({e}), restarting the process");
                 b.bump_epoch();
-                let _ = b.driver().stop().await;
+                if let Err(e) = b.driver().stop().await {
+                    // The old process could not be confirmed gone: never start a second one over it.
+                    self.mark_stop_failed(b, &e.to_string());
+                    return Err(SchedError::StopFailed(b.name.clone(), e.to_string()));
+                }
                 self.start_backend(b).await
             }
         }
@@ -206,7 +206,9 @@ impl Scheduler {
                 .min_by_key(|b| b.parked_at.lock().unwrap().unwrap_or_else(Instant::now));
             let Some(old) = oldest else { return };
             tracing::info!(model = %old.name, "stopping retained backend to make host RAM room for {}", target.name);
-            self.stop_backend(&old).await;
+            if let Err(e) = self.stop_backend(&old).await {
+                tracing::warn!(model = %old.name, "could not free host RAM: {e}");
+            }
             let deadline = Instant::now() + Duration::from_secs(self.cfg.current().scheduler.vram_wait_s);
             while !fits() && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;

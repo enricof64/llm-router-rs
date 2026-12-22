@@ -87,6 +87,12 @@ impl Config {
                 }
             }
         }
+        if self.scheduler.health_probe_failures == 0 || self.scheduler.health_probe_failures > 1000 {
+            e.push("scheduler: health_probe_failures must be 1..=1000".to_string());
+        }
+        if self.scheduler.health_probe_interval_s > 86_400 {
+            e.push("scheduler: health_probe_interval_s must be 0 (off) or at most 86400".to_string());
+        }
         if !(1..=3600).contains(&self.scheduler.dependency_ready_timeout_s) {
             e.push("scheduler: dependency_ready_timeout_s must be 1..=3600".to_string());
         }

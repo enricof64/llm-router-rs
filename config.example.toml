@@ -74,6 +74,8 @@ restore_order = ["embedder", "reranker", "whisper-cpp", "chatterbox", "qwen4-35b
 test_mode_default_ttl_s = 14400          # test mode (hold the pool): TTL when none is given; hard max 86400
 test_mode_restart_crashed = false        # while test mode is on, still restart crashed backends
 dependency_ready_timeout_s = 180         # per depends_on entry: wait this long for Ready (probe every 250 ms) before failing the start
+health_probe_interval_s = 15             # hang detection: probe every Hot local backend this often (0 = off); ALERT ONLY, never restarts anything
+health_probe_failures = 3                # consecutive failed probes before a backend is flagged `unhealthy` (status, event, vram_router_backend_unhealthy)
 
 # --------------------------------------------------------------------------
 # A resident living in ANOTHER container, driven through the host helper (ARCHITECTURE §16.1).

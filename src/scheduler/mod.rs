@@ -5,17 +5,21 @@ use crate::drivers::RuntimeDriver;
 use crate::hardware::HardwareMonitor;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 
 mod deps;
+mod hang;
 mod housekeeping;
 mod park;
 pub mod reload;
 mod test_mode;
 mod warmup;
+
+#[cfg(test)]
+mod harden_tests;
 
 pub use crate::config::Priority;
 pub use test_mode::{MAX_TTL_S as TEST_MODE_MAX_TTL_S, TestModeInfo};
@@ -55,6 +59,10 @@ pub enum SchedError {
     Unstable(String),
     #[error("dependency {0} not healthy after {1} s")]
     DependencyUnhealthy(String, u64),
+    #[error("the pool did not become available in time (a transaction or stop is stuck)")]
+    PoolBusy,
+    #[error("could not stop {0}: {1}")]
+    StopFailed(String, String),
     #[error("test mode is on: the router does not start, swap, load or unpark models until it is turned off or expires")]
     TestMode,
 }
@@ -82,6 +90,12 @@ pub struct Backend {
     parked_at: Mutex<Option<Instant>>,
     /// Hot-reload bookkeeping (see `reload.rs`).
     reload: reload::BackendReload,
+    /// A stop failed or could not be confirmed: the engine may still hold VRAM. The backend is `Failed` but stays visible
+    /// to victim selection until a stop succeeds.
+    unconfirmed: AtomicBool,
+    /// Hang detection (`hang.rs`): consecutive failed health probes and the alert flag. Never acted upon automatically.
+    probe_fails: AtomicU32,
+    unhealthy: AtomicBool,
 }
 
 pub enum Admit {
@@ -121,6 +135,9 @@ impl Backend {
             last_activity: Mutex::new(Instant::now()),
             parked_at: Mutex::new(None),
             reload: Default::default(),
+            unconfirmed: AtomicBool::new(false),
+            probe_fails: AtomicU32::new(0),
+            unhealthy: AtomicBool::new(false),
         })
     }
 
@@ -153,8 +170,27 @@ impl Backend {
     pub fn state(&self) -> BackendState {
         *self.state.lock().unwrap()
     }
+    /// Hang-detection alert (see `hang.rs`).
+    pub fn is_unhealthy(&self) -> bool {
+        self.unhealthy.load(Ordering::SeqCst)
+    }
     pub fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::SeqCst)
+    }
+    /// A crash of generation `epoch` was observed: close admission and start a new generation, but only if that generation
+    /// is still the live one (an intentional start/stop bumps the epoch before it changes the state). Returns the new epoch.
+    fn close_on_crash(&self, epoch: u64) -> Option<u64> {
+        let mut st = self.state.lock().unwrap();
+        if self.epoch.load(Ordering::SeqCst) != epoch
+            || matches!(*st, BackendState::Stopped | BackendState::Failed | BackendState::Stopping)
+        {
+            return None;
+        }
+        let e = self.bump_epoch();
+        *st = BackendState::Stopping;
+        drop(st);
+        self.notify.notify_waiters();
+        Some(e)
     }
     fn bump_epoch(&self) -> u64 {
         let e = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -169,7 +205,8 @@ impl Backend {
     /// Atomic check-and-reserve: state is Hot and (if `enforce_slots`) a slot is free (ARCHITECTURE I3).
     pub fn try_admit(self: &Arc<Self>, enforce_slots: bool) -> Admit {
         let st = self.state.lock().unwrap();
-        if *st != BackendState::Hot {
+        // A removed backend takes no new work (the flag is set under this same lock, see `reload.rs`).
+        if *st != BackendState::Hot || self.reload.removed() {
             return Admit::NotHot;
         }
         if enforce_slots && self.in_flight.load(Ordering::SeqCst) >= self.cfg().max_concurrency as usize {
@@ -242,6 +279,10 @@ pub struct Scheduler {
     shutting_down: AtomicBool,
     hk_stop: watch::Sender<bool>,
     hk_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Scheduler-owned tasks (transactions, crash handlers): shutdown joins them with a deadline, then aborts the rest.
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Last hang-detection round (`hang.rs`).
+    last_probe: Mutex<Option<Instant>>,
     home_busy: AtomicBool,
     /// (consecutive failed home restores, no restore attempt before this instant)
     home_backoff: Mutex<(u32, Option<Instant>)>,
@@ -277,6 +318,10 @@ pub struct BackendStatus {
     pub config_stale: bool,
     /// No longer in the config; stopped once idle.
     pub removed: bool,
+    /// A stop failed or was not confirmed: the engine may still hold VRAM (the backend is `Failed` but still a swap victim).
+    pub stop_unconfirmed: bool,
+    /// Hang detection alert: health probes kept failing while the backend is Hot (never acted upon automatically).
+    pub unhealthy: bool,
 }
 
 /// What starting a backend would do right now (see `Scheduler::plan_preview`).
@@ -319,6 +364,8 @@ impl Scheduler {
             shutting_down: AtomicBool::new(false),
             hk_stop: watch::channel(false).0,
             hk_handle: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+            last_probe: Mutex::new(None),
             home_busy: AtomicBool::new(false),
             home_backoff: Mutex::new((0, None)),
             test_mode: Mutex::new(None),
@@ -391,17 +438,20 @@ impl Scheduler {
         let t0 = Instant::now();
         b.touch();
         for _round in 0..8 {
+            if b.reload.removed() {
+                return Err(SchedError::Unknown(format!("{name} was removed from the config")));
+            }
             if b.state() == BackendState::Hot {
                 return Ok(t0.elapsed().as_millis() as u64);
+            }
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err(SchedError::StartFailed(name.into(), "router is shutting down".into()));
             }
             if !operator && self.test_mode_on() {
                 return Err(SchedError::TestMode);
             }
             if b.suppressed.load(Ordering::SeqCst) {
                 return Err(SchedError::ResidentEvicted(name.into()));
-            }
-            if b.reload.removed() {
-                return Err(SchedError::Unknown(format!("{name} was removed from the config")));
             }
             if prio == Priority::Background && !home {
                 self.wait_no_interactive().await?;
@@ -419,26 +469,25 @@ impl Scheduler {
                     let s = self.clone();
                     let n = name.to_string();
                     // Scheduler-owned: survives the requester being dropped (client disconnect).
-                    tokio::spawn(async move {
-                        let r = match prio {
-                            Priority::Background if !home => match s.wait_no_interactive().await {
-                                Ok(()) => None,
-                                Err(e) => Some(Err(e)),
-                            },
+                    let h = tokio::spawn(async move {
+                        let pre = match prio {
+                            Priority::Background if !home => s.wait_no_interactive().await.err(),
                             _ => None,
                         };
                         // The pool stays locked until the waiters of this transaction have been admitted (grace-bounded):
                         // otherwise a queued transaction for another model drains the backend before anyone used it.
-                        let pool = s.pool.lock().await;
-                        // Interactive traffic that showed up while we queued for the pool wins: a background transaction
-                        // (home restore included) never starts a model under it.
-                        let r = match r {
-                            Some(e) => e,
-                            None if home && s.shutting_down.load(Ordering::SeqCst) => {
-                                Err(SchedError::StartFailed(n.clone(), "router is shutting down".into()))
-                            }
-                            None if prio == Priority::Background && s.interactive_busy() => Err(SchedError::BackgroundBusy),
-                            None => s.run_txn(&n).await,
+                        let pool = s.lock_pool().await;
+                        // Everything the requester checked before queuing may have changed while it waited (a resident
+                        // evicted, a model removed, test mode turned on, shutdown): revalidate before any lifecycle action.
+                        // Interactive traffic that showed up while we queued wins over a background transaction.
+                        let r = match (&pre, &pool) {
+                            (Some(e), _) => Err(e.clone()),
+                            (None, Err(e)) => Err(e.clone()),
+                            (None, Ok(_)) => match s.txn_gate(&s.bk(&n), operator) {
+                                Err(e) => Err(e),
+                                Ok(()) if prio == Priority::Background && s.interactive_busy() => Err(SchedError::BackgroundBusy),
+                                Ok(()) => s.run_txn(&n).await,
+                            },
                         };
                         s.txns.lock().unwrap().remove(&n);
                         if prio == Priority::Interactive {
@@ -456,24 +505,91 @@ impl Scheduler {
                         }
                         drop(pool);
                     });
+                    self.track(h);
                     rx
                 }
             };
-            let res = loop {
-                if let Some(r) = rx.borrow().clone() {
-                    break r;
+            let wait = async {
+                loop {
+                    if let Some(r) = rx.borrow().clone() {
+                        break r;
+                    }
+                    if rx.changed().await.is_err() {
+                        break Err(SchedError::StartFailed(name.into(), "transaction dropped".into()));
+                    }
                 }
-                if rx.changed().await.is_err() {
-                    break Err(SchedError::StartFailed(name.into(), "transaction dropped".into()));
-                }
+            };
+            // A joiner never waits unboundedly: pool wait + drain + a start, then it gives up (the transaction goes on).
+            let res = match tokio::time::timeout(self.txn_wait_bound(&b), wait).await {
+                Ok(r) => r,
+                Err(_) => Err(SchedError::PoolBusy),
             };
             match res {
                 // The background transaction we joined yielded to interactive traffic: run our own.
                 Err(SchedError::BackgroundBusy) if prio == Priority::Interactive => continue,
+                // The transaction we joined was created by a non-operator caller and test mode came on meanwhile.
+                Err(SchedError::TestMode) if operator => continue,
                 other => other?,
             }
         }
         Err(SchedError::Unstable(name.into()))
+    }
+
+    /// How long anything may wait for the pool: twice the swap ready timeout.
+    fn pool_wait(&self) -> Duration {
+        Duration::from_secs(self.cfg.current().scheduler.swap_ready_timeout_s.max(1) * 2)
+    }
+
+    /// Bound on a joiner waiting for a transaction it did not start. Derived from the target's own timeouts so a slow but
+    /// healthy cold start is never cut off: pool wait + drain + VRAM wait + the target's start + each dependency (start +
+    /// health wait) + the restart of every resident (an evict_all transaction brings them back).
+    fn txn_wait_bound(&self, target: &Backend) -> Duration {
+        let c = self.cfg.current();
+        let t = target.cfg();
+        let start = |m: &crate::config::Model| m.ready_timeout_s.max(1) + 5;
+        let dep_wait = |m: &crate::config::Model| m.dependency_ready_timeout_s.unwrap_or(c.scheduler.dependency_ready_timeout_s);
+        let mut secs = start(&t);
+        for d in &t.depends_on {
+            if let Some(dm) = c.models.get(d) {
+                secs += start(dm) + dep_wait(&t);
+            }
+        }
+        for m in c.models.values().filter(|m| matches!(m.tier, Tier::GpuResident | Tier::AlwaysOnCpu)) {
+            secs += start(m) + dep_wait(m);
+        }
+        self.pool_wait() + Duration::from_secs(c.scheduler.drain_timeout_s + c.scheduler.vram_wait_s + secs)
+    }
+
+    /// Take the pool within `pool_wait`, else `PoolBusy` (a stuck stop or transaction must not freeze every caller).
+    async fn lock_pool(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, SchedError> {
+        tokio::time::timeout(self.pool_wait(), self.pool.lock()).await.map_err(|_| SchedError::PoolBusy)
+    }
+
+    /// Remember a scheduler-owned task so `shutdown` can join it.
+    fn track(&self, h: tokio::task::JoinHandle<()>) {
+        let mut t = self.tasks.lock().unwrap();
+        t.retain(|h| !h.is_finished());
+        t.push(h);
+    }
+
+    /// Runs with the pool held, right before a transaction acts: the world may have changed while it queued.
+    fn txn_gate(&self, b: &Backend, operator: bool) -> TxnResult {
+        if b.state() == BackendState::Hot {
+            return Ok(()); // nothing to start
+        }
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(SchedError::StartFailed(b.name.clone(), "router is shutting down".into()));
+        }
+        if !operator && self.test_mode_on() {
+            return Err(SchedError::TestMode);
+        }
+        if b.suppressed.load(Ordering::SeqCst) {
+            return Err(SchedError::ResidentEvicted(b.name.clone()));
+        }
+        if b.reload.removed() {
+            return Err(SchedError::Unknown(format!("{} was removed from the config", b.name)));
+        }
+        Ok(())
     }
 
     /// Make `name` Hot (unless `ride`) and reserve an in-flight slot. A ride request never swaps: it waits for a slot
@@ -599,8 +715,20 @@ impl Scheduler {
         tracing::debug!(%txn_id, phase = "park", "transaction");
         // ---- park (the model's strategy when verified and possible, else stop; scheduler/park.rs)
         let mut left_evict_all = false;
+        let mut park_err: Option<SchedError> = None;
         for v in &victims {
-            self.park_victim(v).await;
+            if park_err.is_some() {
+                // The swap is aborted: victims not touched yet go back to serving.
+                if v.state() == BackendState::Draining {
+                    v.set_state(BackendState::Hot);
+                }
+                continue;
+            }
+            if let Err(e) = self.park_victim(v).await {
+                // `v` may still run and hold VRAM: it stays visible (Failed + unconfirmed), nothing is launched over it.
+                park_err = Some(e);
+                continue;
+            }
             if v.cfg().tier == Tier::GpuResident {
                 v.suppressed.store(true, Ordering::SeqCst);
                 self.evicted.lock().unwrap().push(v.name.clone());
@@ -613,27 +741,31 @@ impl Scheduler {
         // ---- everything after parking: any error must bring evicted residents back (no stranded suppression)
         let must_restore = !target.cfg().evict_all && (left_evict_all || !self.evicted.lock().unwrap().is_empty());
         tracing::debug!(%txn_id, phase = "start_backend", model = name, "transaction");
-        let res: TxnResult = async {
-            if must_restore {
-                self.restore_residents().await;
-            }
-            self.recompute_reserve();
-            self.make_ram_room(&target).await;
-            for d in &target.cfg().depends_on {
-                let db = self.bk(d);
-                if db.suppressed.load(Ordering::SeqCst) {
-                    continue;
+        let res: TxnResult = if let Some(e) = park_err {
+            Err(e)
+        } else {
+            async {
+                if must_restore {
+                    self.restore_residents().await;
                 }
-                if db.state() != BackendState::Hot {
-                    self.start_backend(&db).await?;
+                self.recompute_reserve();
+                self.make_ram_room(&target).await;
+                for d in &target.cfg().depends_on {
+                    let db = self.bk(d);
+                    if db.suppressed.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    if db.state() != BackendState::Hot {
+                        self.start_backend(&db).await?;
+                    }
+                    // Engines that take all free VRAM at launch need their dependencies holding memory first (deps.rs).
+                    self.wait_healthy(&target, &db).await?;
                 }
-                // Engines that take all free VRAM at launch need their dependencies holding memory first (deps.rs).
-                self.wait_healthy(&target, &db).await?;
+                self.wait_resources(&target, !victims.is_empty()).await?;
+                self.activate_backend(&target).await
             }
-            self.wait_resources(&target, !victims.is_empty()).await?;
-            self.activate_backend(&target).await
-        }
-        .await;
+            .await
+        };
         ev.phase(name, "start");
         if res.is_err() && !self.evicted.lock().unwrap().is_empty() {
             self.restore_residents().await;
@@ -654,7 +786,7 @@ impl Scheduler {
             for b in self.all_backends() {
                 if b.name != target.name
                     && b.cfg().tier == Tier::GpuExclusive
-                    && !matches!(b.state(), BackendState::Stopped | BackendState::Failed)
+                    && (!matches!(b.state(), BackendState::Stopped | BackendState::Failed) || b.unconfirmed.load(Ordering::SeqCst))
                     && !b.state().is_parked()
                 {
                     victims.push(b.clone());
@@ -664,7 +796,7 @@ impl Scheduler {
                 for b in self.all_backends() {
                     if b.cfg().tier == Tier::GpuResident
                         && b.name != target.name
-                        && !matches!(b.state(), BackendState::Stopped | BackendState::Failed)
+                        && (!matches!(b.state(), BackendState::Stopped | BackendState::Failed) || b.unconfirmed.load(Ordering::SeqCst))
                     {
                         victims.push(b.clone());
                     }
@@ -787,6 +919,7 @@ impl Scheduler {
         match tokio::time::timeout(to, b.driver().start()).await {
             Ok(Ok(())) => {
                 *b.last_error.lock().unwrap() = None;
+                b.unconfirmed.store(false, Ordering::SeqCst);
                 b.set_state(BackendState::Hot);
                 if b.cfg().tier != Tier::Remote {
                     self.supervise(b.clone());
@@ -800,7 +933,12 @@ impl Scheduler {
                     _ => "start timeout".into(),
                 };
                 b.bump_epoch();
-                let _ = b.driver().stop().await;
+                let stopped = b.driver().stop().await;
+                b.unconfirmed.store(stopped.is_err(), Ordering::SeqCst);
+                let msg = match stopped {
+                    Ok(()) => msg,
+                    Err(e) => format!("{msg}; cleanup stop failed: {e}"),
+                };
                 *b.last_error.lock().unwrap() = Some(msg.clone());
                 self.metrics.events().backend_failed(&b.name, &msg);
                 b.set_state(BackendState::Failed);
@@ -855,7 +993,7 @@ impl Scheduler {
         if b.cfg().tier == Tier::Remote {
             return Err(SchedError::Unknown(format!("{name} is remote and cannot be stopped")));
         }
-        let _pool = self.pool.lock().await;
+        let _pool = self.lock_pool().await?;
         if matches!(b.state(), BackendState::Stopped) {
             return Ok(());
         }
@@ -865,11 +1003,7 @@ impl Scheduler {
             }
             return Err(SchedError::DrainTimeout(name.into()));
         }
-        b.bump_epoch();
-        b.set_state(BackendState::Stopping);
-        let _ = b.driver().stop().await;
-        b.set_state(BackendState::Stopped);
-        Ok(())
+        self.stop_backend(&b).await
     }
 
     /// Operator action: make a backend Hot (same path as a request, interactive priority).
@@ -892,9 +1026,10 @@ impl Scheduler {
                 }
                 tokio::select! {
                     reason = driver.exited() => {
-                        if b.epoch.load(Ordering::SeqCst) == epoch {
-                            s.on_crash(&b, reason).await;
-                        }
+                        // The handler is scheduler-owned (shutdown joins it) and works on what was observed here.
+                        let (s2, b2) = (s.clone(), b.clone());
+                        let h = tokio::spawn(async move { s2.on_crash(&b2, driver, epoch, reason).await });
+                        s.track(h);
                         return;
                     }
                     _ = &mut wake => {}
@@ -903,14 +1038,34 @@ impl Scheduler {
         });
     }
 
-    async fn on_crash(self: &Arc<Self>, b: &Arc<Backend>, reason: String) {
+    /// `driver` and `epoch` are what the supervisor observed. Admission closes at once; the cleanup `stop()` runs under the
+    /// pool (so a replacement start cannot interleave with it) on that very driver, and the backend becomes restartable
+    /// (`Failed`) only after it.
+    async fn on_crash(self: &Arc<Self>, b: &Arc<Backend>, driver: Arc<dyn RuntimeDriver>, epoch: u64, reason: String) {
+        let Some(epoch) = b.close_on_crash(epoch) else { return };
         tracing::error!(model = %b.name, "backend died: {reason}");
         self.metrics.crash(&b.name);
         self.metrics.events().crash(&b.name, &reason);
-        b.bump_epoch();
         *b.last_error.lock().unwrap() = Some(reason);
-        b.set_state(BackendState::Failed);
-        let _ = b.driver().stop().await; // reap whatever is left of the process group
+        let pool = loop {
+            match self.lock_pool().await {
+                Ok(g) => break g,
+                Err(_) if self.shutting_down.load(Ordering::SeqCst) => return,
+                Err(_) => tracing::error!(model = %b.name, "crash cleanup is waiting for the pool"),
+            }
+        };
+        // Someone else (operator stop, shutdown, a restart) took over this backend while we waited: nothing left to do.
+        if b.epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
+        match driver.stop().await {
+            Ok(()) => {
+                b.unconfirmed.store(false, Ordering::SeqCst);
+                b.set_state(BackendState::Failed);
+            }
+            Err(e) => self.mark_stop_failed(b, &e.to_string()),
+        }
+        drop(pool);
         // Residents and CPU helpers come back by themselves; exclusive models restart on the next request.
         let hold = self.test_mode_on() && !self.cfg.current().scheduler.test_mode_restart_crashed;
         if hold {
@@ -918,7 +1073,7 @@ impl Scheduler {
         } else if matches!(b.cfg().tier, Tier::GpuResident | Tier::AlwaysOnCpu) && !b.reload.removed() {
             for attempt in 0..5u32 {
                 tokio::time::sleep(Duration::from_millis(self.cfg.current().scheduler.restart_backoff_ms << attempt.min(5))).await;
-                if b.suppressed.load(Ordering::SeqCst) || b.state() != BackendState::Failed {
+                if b.suppressed.load(Ordering::SeqCst) || b.state() != BackendState::Failed || self.shutting_down.load(Ordering::SeqCst) {
                     return;
                 }
                 // Restart is allowed here only if test mode is off or `test_mode_restart_crashed` is set: bypass the gate.
@@ -929,6 +1084,34 @@ impl Scheduler {
                     }
                     Err(e) => tracing::warn!(model = %b.name, attempt, "restart after crash failed: {e}"),
                 }
+            }
+        }
+    }
+
+    /// A stop failed or could not be confirmed: do not record `Stopped`. The backend is `Failed` with the reason, and stays
+    /// visible to victim selection (`unconfirmed`) so no conflicting launch is authorised while the engine may still run.
+    fn mark_stop_failed(&self, b: &Backend, msg: &str) {
+        let m = format!("stop failed: {msg}");
+        tracing::error!(model = %b.name, "{m}");
+        *b.last_error.lock().unwrap() = Some(m.clone());
+        b.unconfirmed.store(true, Ordering::SeqCst);
+        self.metrics.events().backend_failed(&b.name, &m);
+        b.set_state(BackendState::Failed);
+    }
+
+    /// Stop `v`'s engine for good: `Stopped` only when the driver confirmed it, else `Failed` + unconfirmed and an error.
+    pub(super) async fn stop_backend(&self, v: &Backend) -> TxnResult {
+        v.bump_epoch();
+        v.set_state(BackendState::Stopping);
+        match v.driver().stop().await {
+            Ok(()) => {
+                v.unconfirmed.store(false, Ordering::SeqCst);
+                v.set_state(BackendState::Stopped);
+                Ok(())
+            }
+            Err(e) => {
+                self.mark_stop_failed(v, &e.to_string());
+                Err(SchedError::StopFailed(v.name.clone(), e.to_string()))
             }
         }
     }
@@ -946,30 +1129,48 @@ impl Scheduler {
 
     /// Drain and stop everything. Residents and CPU helpers included.
     pub async fn shutdown(&self) {
-        // Housekeeping first: nothing may park or restore a model while we tear the pool down.
+        // Close the door first: from now on no transaction, crash restart or housekeeping pass may start a backend
+        // (each re-checks the flag under the pool).
         self.shutting_down.store(true, Ordering::SeqCst);
         let _ = self.hk_stop.send(true);
+        let to = Duration::from_secs(self.cfg.current().server.shutdown_drain_s);
+        let deadline = Instant::now() + to;
         let hk = self.hk_handle.lock().unwrap().take();
-        if let Some(h) = hk {
-            let _ = h.await;
+        if let Some(mut h) = hk {
+            if tokio::time::timeout(to, &mut h).await.is_err() {
+                tracing::error!("housekeeping did not stop within the shutdown deadline: aborting it");
+                h.abort();
+            }
         }
-        let deadline = Instant::now() + Duration::from_secs(self.cfg.current().server.shutdown_drain_s);
         while self.home_busy.load(Ordering::SeqCst) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let to = Duration::from_secs(self.cfg.current().server.shutdown_drain_s);
+        // Join what the scheduler spawned (transactions, crash handlers); whatever is still running at the deadline is aborted.
+        let tasks: Vec<_> = std::mem::take(&mut *self.tasks.lock().unwrap());
+        for mut h in tasks {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || tokio::time::timeout(left, &mut h).await.is_err() {
+                h.abort();
+            }
+        }
         for b in self.all_backends() {
             if b.cfg().tier != Tier::Remote {
                 let _ = b.drain(to).await;
             }
         }
+        // Final stop under the pool, so nothing can be mid-start while we tear down.
+        let pool = self.lock_pool().await;
+        if pool.is_err() {
+            tracing::error!("shutdown: the pool is still held, stopping backends anyway");
+        }
         for b in self.all_backends() {
             if b.cfg().tier != Tier::Remote {
-                b.bump_epoch();
-                let _ = b.driver().stop().await;
-                b.set_state(BackendState::Stopped);
+                if let Err(e) = self.stop_backend(&b).await {
+                    tracing::error!(model = %b.name, "shutdown: {e}");
+                }
             }
         }
+        drop(pool);
     }
 
     pub fn status(&self) -> serde_json::Value {
@@ -986,6 +1187,8 @@ impl Scheduler {
                 waiting_for: b.waiting_for.lock().unwrap().clone(),
                 config_stale: b.config_stale(),
                 removed: b.reload.removed(),
+                stop_unconfirmed: b.unconfirmed.load(Ordering::SeqCst),
+                unhealthy: b.unhealthy.load(Ordering::SeqCst),
             })
             .collect();
         bs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1018,6 +1221,8 @@ impl SchedError {
             SchedError::Unstable(_) => "unstable",
             SchedError::DependencyUnhealthy(..) => "dependency_unhealthy",
             SchedError::TestMode => "test_mode",
+            SchedError::PoolBusy => "pool_busy",
+            SchedError::StopFailed(..) => "stop_failed",
         }
     }
 }

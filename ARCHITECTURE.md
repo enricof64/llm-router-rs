@@ -294,6 +294,9 @@ The home model is never parked by TTL. Only `stop` is implemented so far. The TT
 `SIGINT/SIGTERM` → stop accepting → `Draining` all backends → wait for
 in-flight up to `shutdown_drain_s` → `stop()` every driver in parallel
 (group kill) → exit 0. A second signal skips the drain.
+Inside the scheduler `shutdown()` sets the shutting-down flag first (every transaction, crash restart and housekeeping action re-checks it
+under the pool and refuses to start anything), joins housekeeping and the spawned transactions / crash handlers within
+`shutdown_drain_s` (aborting what is left), drains, then stops every backend under the pool (bounded wait; stops anyway on timeout).
 
 ---
 
@@ -401,6 +404,17 @@ whatever is hot, with thinking off, in a free parallel slot.
 - Park strategies per model: `unload` (engine endpoint), `checkpoint` (cuda-checkpoint), `sleep` (engine-native), `stop`. Anything but `stop`
   requires a host-RAM check (I6) and a measured spike. Cold start time is dominated by the engine itself; the router's gains are zero-swap alias
   routing, parked wake-ups where RAM allows, and no shell-script polling.
+
+### Hang detection (alert only)
+
+An engine process can be alive and still stop answering. Every `scheduler.health_probe_interval_s` (default 15, `0` = off) the
+watchdog (`scheduler/hang.rs`) probes each **Hot local** backend with `driver.health()`; `scheduler.health_probe_failures` (default 3)
+consecutive failures (`Down` or a probe timeout; `Loading`/`Unloaded`/`Sleeping` count as answering) flag the backend `unhealthy`:
+`unhealthy: true` in `/admin/status`, one `unhealthy` event (ok=false) per episode, gauge `vram_router_backend_unhealthy{model}` = 1.
+The first good probe clears it (event ok=true, gauge 0). **The router never restarts or stops a backend because of this**: it is an
+alert. Probes run concurrently, each bounded by `health_timeout_s + 1`, never touch the pool lock, are skipped while test mode is on
+or the router shuts down and for any backend that is not Hot (a transition ends the previous verdict), and a verdict is discarded if
+the backend changed generation (epoch) while the probe ran.
 
 ### Test mode (hold the pool)
 
@@ -524,6 +538,15 @@ keep the allow-list minimal.
 
 - 17.1 Scheduler-owned transactions (never owned by an HTTP handler); subscribers get a terminal `(generation, Result)`; dependencies are resolved inside the
   transaction; exit events arrive on an independent channel; every driver call has a deadline; admission reserves a slot atomically; failures restore residents.
+- 17.2 **Hardening pass (code review of scheduler + drivers).** A queued transaction revalidates under the pool before any lifecycle
+  action (shutdown, test mode unless operator, suppressed resident, removed model) so state checked before queuing cannot be stale;
+  shutdown sets its flag first, joins the scheduler-owned tasks with `shutdown_drain_s`, then stops everything under the pool;
+  crash cleanup runs under the pool on the driver/epoch observed at the crash (the backend is `Stopping` meanwhile, `Failed` only
+  after); every wait that holds or waits for the pool is bounded (pool acquisition: `2 x swap_ready_timeout_s`, joiners: pool wait + drain + VRAM wait + the target's, its dependencies' and the residents' own start/health timeouts, both `pool_busy`; `ProcessDriver::stop`:
+  10 s after SIGKILL); a `stop()` that errors or cannot be confirmed never records `Stopped`: the backend becomes `Failed` with
+  `stop_unconfirmed` and stays a swap victim, so nothing is launched over an engine that may still hold VRAM; `ProcessDriver` keeps
+  the process-group id separately from the `Child`, so a leader reaped by `try_wait` cannot orphan its GPU workers; a removed
+  backend refuses admission (`try_admit`); the dependency deadline starts before the first probe and bounds each probe.
 - 17.3 Engine claims (unload cost, sleep RAM, cuda-checkpoint with multi-GPU/pinned memory) are unproven until measured: gate each per model.
 - 17.4 A Docker socket with an application allow-list is not a security boundary; use a minimal host helper.
 - 17.5 Operational controls from day one: metrics, correlated ids, readiness reasons, bounded queues, backpressure, upstream cancellation on disconnect,
@@ -651,6 +674,17 @@ Park strategies (`unload` via capy-flash endpoints, engine-managed `sleep`, `cud
 **Not yet:** wss:// upstreams; host helper and `driver = "container"` are done (§16.1; tested against a fake `docker` script, not a real Docker daemon); metrics gaps: no per-key/tenant labels, tokens/s only for streams, queue depth counts requests inside `acquire` (there is no separate waiting queue yet), requests rejected before the model is known (bad JSON, missing model) are not traced.
 
 **Dependency health gating** (§3 I9, §12, §16; `scheduler/deps.rs`, `drivers/remote.rs`, `tests/deps.rs`): done and tested against mock engines and a mock HTTP health server (target waits for a slow remote dependency with the event order asserted, timeout path restores residents and never starts the target, remote without `health_path`, `ready_json` body match, suppressed dependency skipped, `restore_order` waits for a remote probe, config validation). New config: `health_timeout_s`, `dependency_ready_timeout_s` (model, optional) and `scheduler.dependency_ready_timeout_s`; `health_path`/`ready_json` now also apply to `remote` models; event kind `dependency_wait`; `waiting_for` in the backend status; swap-failure reason `dependency_unhealthy`. **Not yet:** a UI line for `waiting_for` (API only), no abort of a wait when a *local* dependency crashes mid-wait (it times out), probing the container driver's dependency beyond what its own `health()` does, a live-engine run.
+**Scheduler/driver hardening pass (fix/harden-sched; §3, §7, §12, §17.2; `scheduler/harden_tests.rs`, `drivers/process.rs` tests):** done and tested with mock drivers
+(failure injection: stop failure, stop gate, unresponsive/slow health) and real processes: process-group kill after the leader was reaped (+ bounded post-SIGKILL
+wait, forwarder reaping); transaction revalidation under the pool (suppressed / removed / shutdown / test mode with the `operator` flag); crash cleanup under
+the pool on the observed driver and epoch; shutdown ordering and task joining; bounded pool and joiner waits (`pool_busy`); `try_admit` refuses removed backends;
+failed stops are never recorded as `Stopped` (`stop_failed`, `stop_unconfirmed` in status, victim stays selectable); dependency deadline; hang detection
+(`health_probe_interval_s`, `health_probe_failures`, `unhealthy` in status/events/metrics). **Backlog (not done, from the same review):** #7 reload can change a
+stopped target's config/driver while its transaction is planning (one immutable model/driver snapshot per transaction); #9 `restore_residents` swallows
+restore failures and the exclusive target starts anyway; #10 `check_resources` treats an unreadable GPU/RAM measurement or an unknown GPU uuid as "enough";
+#11 ordinary requests do not enforce `max_concurrency` (only `ride` ones do); #12 second half: `Sleeping`/`Unloaded` dependencies count as satisfied even though
+the dependent expects their VRAM to be held. Not verified: a live engine (all tests are mock engines or `sh`/`sleep` processes); the pid-recycling guard in
+`ProcessDriver::stop` and the 10 s unconfirmed-kill path (needs an uninterruptible process) have no test.
 **Anthropic adapter (library only, §22):** `src/providers/anthropic.rs` translates OpenAI chat/completions to and from Anthropic's native Messages API (request, response, SSE stream, errors, headers); pure functions, unit and fixture tests, **not wired into the gateway** and never run against the live API.
 
 **Test mode and `ctl`** (§12, `scheduler/test_mode.rs`, `src/ctl.rs`): done and tested against mock engines (cold request -> 503 `test_mode` with no start, Hot/fallback still served, watchdog and crash restart held and resumed, expiry, operator start, admin API + auth + audit + metrics, UI markers, `ctl` end to end in process and as the built binary). Not yet: persistence across restarts (by design), a live-engine run, per-model holds.

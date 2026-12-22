@@ -20,7 +20,7 @@ pub struct Event {
     pub seq: u64,
     pub time_ms: u64,
     /// `swap`, `swap_failed`, `crash`, `restart`, `park_fallback`, `backend_failed`, `config_apply`, `config_reload`,
-    /// `config_rollback`, `config_edit`, `dependency_wait`, `maintenance`, `test_mode` (on/off/expired).
+    /// `config_rollback`, `config_edit`, `dependency_wait`, `maintenance`, `test_mode` (on/off/expired), `unhealthy` (hang detection).
     pub kind: &'static str,
     pub model: Option<String>,
     pub ok: Option<bool>,
