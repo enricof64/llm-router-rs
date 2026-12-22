@@ -359,6 +359,24 @@ whatever is hot, with thinking off, in a free parallel slot.
   requires a host-RAM check (I6) and a measured spike. Cold start time is dominated by the engine itself; the router's gains are zero-swap alias
   routing, parked wake-ups where RAM allows, and no shell-script polling.
 
+### Test mode (hold the pool)
+
+For benchmarking or debugging other engines on the same GPUs, an in-memory flag on the scheduler (`scheduler/test_mode.rs`) makes the router
+**passive**: it never starts, swaps, loads, restores or unparks a model on its own.
+
+- Gate: `ensure_hot` (the single path of every start/swap/unpark) returns `SchedError::TestMode` for any backend that is not already Hot. The gateway
+  answers 503, error type `test_mode`, `Retry-After: 30`; candidates and fallbacks that are Hot (remote backends, resident helpers) still serve. Streaming
+  requests skip the keep-alive path (which exists to wait for a start) and get the plain pre-stream 503. In-flight requests are untouched.
+- Housekeeping returns right after `sync_sleeping`: no idle parking, no restore of residents or of `home_model`. Crash supervision marks the backend
+  Failed and reports it, but does not restart it unless `scheduler.test_mode_restart_crashed = true`.
+- Operator actions are exempt: `POST /admin/api/models/{name}/start|stop` and the rest of the admin API work (start uses an `operator` flag on the same path).
+- Always expires: `ttl_s` (default `scheduler.test_mode_default_ttl_s` = 14400, hard max 86400, 0 rejected). Expiry is lazy (every check compares the deadline)
+  and eager (a timer logs the `expired` event once). Not persisted: a restart turns it off.
+- **Turning it off (or expiry) reloads nothing by itself.** The normal watchdog restores residents and the home model on its next housekeeping tick.
+- API `GET/POST /admin/api/test-mode {on, ttl_s?, reason?}` (actor from `x-admin-actor`); `test_mode: {on, since_ms, expires_ms, reason, actor}` in
+  `/admin/status` and `/admin/api/status`; events of kind `test_mode` (`on`/`off`/`expired`), audit action `test_mode`, gauge `vram_router_test_mode`;
+  UI: "TEST MODE" status-bar chip and a card on the Maintenance page. CLI: `vram-router ctl ... test-mode on|off|status` (`src/ctl.rs`).
+
 ## 13. Out of scope: engine benchmarking
 
 Comparing inference engines is a separate activity; the router only needs each engine's launch command, health path and readiness rule.
@@ -567,6 +585,8 @@ Park strategies (`unload` via capy-flash endpoints, engine-managed `sleep`, `cud
 **Drop-in parity (done):** responses report the alias the client asked for in `model` (JSON bodies and SSE frames; binary/audio untouched; `gateway/rewrite.rs`), and `Model.listed = false` hides internal models from `/v1/models` (the LiteLLM importer marks the models it generates unlisted).
 
 **Not yet:** wss:// upstreams; host helper and `driver = "container"` are done (§16.1; tested against a fake `docker` script, not a real Docker daemon); metrics gaps: no per-key/tenant labels, tokens/s only for streams, queue depth counts requests inside `acquire` (there is no separate waiting queue yet), requests rejected before the model is known (bad JSON, missing model) are not traced.
+
+**Test mode and `ctl`** (§12, `scheduler/test_mode.rs`, `src/ctl.rs`): done and tested against mock engines (cold request -> 503 `test_mode` with no start, Hot/fallback still served, watchdog and crash restart held and resumed, expiry, operator start, admin API + auth + audit + metrics, UI markers, `ctl` end to end in process and as the built binary). Not yet: persistence across restarts (by design), a live-engine run, per-model holds.
 
 **Park strategies** (`src/scheduler/park.rs`, `src/drivers/{capy_flash,cuda_checkpoint}.rs`): done and tested against mock engines / a fake `cuda-checkpoint` script.
 - `park_verified` (per model, default false) gates everything: an eviction uses the model's `park` (default `scheduler.default_park`) only when it is true; otherwise `stop`, with a warning when a park was configured. Fallback to `stop` also on: driver lacks the capability, I6 RAM guard (`min(MemAvailable, cgroup headroom) >= host_ram_mib + ram_safety_margin_mib`), driver error, or a busy engine (HTTP 409) still busy after `park_timeout_s` (retried every 50 ms until then).

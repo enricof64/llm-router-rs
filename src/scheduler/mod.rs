@@ -13,9 +13,11 @@ use tokio::sync::{Notify, watch};
 mod housekeeping;
 mod park;
 pub mod reload;
+mod test_mode;
 mod warmup;
 
 pub use crate::config::Priority;
+pub use test_mode::{MAX_TTL_S as TEST_MODE_MAX_TTL_S, TestModeInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum BackendState {
@@ -50,6 +52,8 @@ pub enum SchedError {
     NotHot,
     #[error("backend {0} kept changing state")]
     Unstable(String),
+    #[error("test mode is on: the router does not start, swap, load or unpark models until it is turned off or expires")]
+    TestMode,
 }
 
 pub struct Backend {
@@ -235,6 +239,8 @@ pub struct Scheduler {
     home_busy: AtomicBool,
     /// (consecutive failed home restores, no restore attempt before this instant)
     home_backoff: Mutex<(u32, Option<Instant>)>,
+    /// Test mode (hold the pool), see `test_mode.rs`.
+    test_mode: Mutex<Option<test_mode::TestModeState>>,
     /// Shared metrics/tracing handle (cheap clone); the gateway and admin API use the same one.
     pub metrics: crate::metrics::Metrics,
 }
@@ -307,6 +313,7 @@ impl Scheduler {
             hk_handle: Mutex::new(None),
             home_busy: AtomicBool::new(false),
             home_backoff: Mutex::new((0, None)),
+            test_mode: Mutex::new(None),
             metrics: crate::metrics::Metrics::new(cfg_traffic),
         })
     }
@@ -367,12 +374,20 @@ impl Scheduler {
     /// `home` marks a housekeeping home restore: it is gated by the caller (no interactive traffic when it starts),
     /// re-checks right before it takes the pool, never waits for claims, and aborts if the router is shutting down.
     async fn ensure_hot_opts(self: &Arc<Self>, name: &str, prio: Priority, home: bool) -> Result<u64, SchedError> {
+        self.ensure_hot_inner(name, prio, home, false).await
+    }
+
+    /// `operator` marks an explicit admin start: it is the one path that still works while test mode is on.
+    async fn ensure_hot_inner(self: &Arc<Self>, name: &str, prio: Priority, home: bool, operator: bool) -> Result<u64, SchedError> {
         let b = self.backend(name).ok_or_else(|| SchedError::Unknown(name.into()))?;
         let t0 = Instant::now();
         b.touch();
         for _round in 0..8 {
             if b.state() == BackendState::Hot {
                 return Ok(t0.elapsed().as_millis() as u64);
+            }
+            if !operator && self.test_mode_on() {
+                return Err(SchedError::TestMode);
             }
             if b.suppressed.load(Ordering::SeqCst) {
                 return Err(SchedError::ResidentEvicted(name.into()));
@@ -822,7 +837,7 @@ impl Scheduler {
 
     /// Operator action: make a backend Hot (same path as a request, interactive priority).
     pub async fn start_model(self: &Arc<Self>, name: &str) -> Result<u64, SchedError> {
-        self.ensure_hot(name, Priority::Interactive).await
+        self.ensure_hot_inner(name, Priority::Interactive, false, true).await
     }
 
     /// Crash supervision (ARCHITECTURE §17.1): the exit event is delivered independently of `pool`.
@@ -860,13 +875,17 @@ impl Scheduler {
         b.set_state(BackendState::Failed);
         let _ = b.driver().stop().await; // reap whatever is left of the process group
         // Residents and CPU helpers come back by themselves; exclusive models restart on the next request.
-        if matches!(b.cfg().tier, Tier::GpuResident | Tier::AlwaysOnCpu) && !b.reload.removed() {
+        let hold = self.test_mode_on() && !self.cfg.current().scheduler.test_mode_restart_crashed;
+        if hold {
+            tracing::warn!(model = %b.name, "test mode: crashed backend is not restarted");
+        } else if matches!(b.cfg().tier, Tier::GpuResident | Tier::AlwaysOnCpu) && !b.reload.removed() {
             for attempt in 0..5u32 {
                 tokio::time::sleep(Duration::from_millis(self.cfg.current().scheduler.restart_backoff_ms << attempt.min(5))).await;
                 if b.suppressed.load(Ordering::SeqCst) || b.state() != BackendState::Failed {
                     return;
                 }
-                match self.ensure_hot(&b.name, Priority::Interactive).await {
+                // Restart is allowed here only if test mode is off or `test_mode_restart_crashed` is set: bypass the gate.
+                match self.ensure_hot_inner(&b.name, Priority::Interactive, false, true).await {
                     Ok(_) => {
                         self.metrics.restart(&b.name);
                         return;
@@ -940,6 +959,7 @@ impl Scheduler {
             "vram_reserve_mib": self.reserve.load(Ordering::Relaxed),
             "last_swap_ms": self.last_swap_ms.load(Ordering::Relaxed),
             "swap_count": self.swap_count.load(Ordering::Relaxed),
+            "test_mode": self.test_mode_info(),
             "config": { "restart_required": self.cfg.meta.restart_required.lock().unwrap().clone() },
         })
     }
@@ -958,6 +978,7 @@ impl SchedError {
             SchedError::SlotsFull => "slots_full",
             SchedError::NotHot => "not_hot",
             SchedError::Unstable(_) => "unstable",
+            SchedError::TestMode => "test_mode",
         }
     }
 }

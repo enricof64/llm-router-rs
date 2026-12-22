@@ -231,6 +231,12 @@ async fn prepare(st: &AppState, cfg: &Config, cand: &str, prio: Priority, ride: 
         Err(crate::scheduler::SchedError::SlotsFull) => {
             Err(Prep::Fail(err(StatusCode::SERVICE_UNAVAILABLE, "slots_full", "no free slot on the hot model")))
         }
+        Err(e @ crate::scheduler::SchedError::TestMode) => {
+            st.metrics.admission("test_mode");
+            let mut r = err(StatusCode::SERVICE_UNAVAILABLE, "test_mode", format!("{cand} is not hot: {e}"));
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+            Err(Prep::Fail(r))
+        }
         Err(e) => Err(Prep::Fail(err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", e))),
     }
 }

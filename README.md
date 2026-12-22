@@ -25,4 +25,23 @@ cargo run --bin vram-router-helper -- --config helper.toml --socket /run/vram-ro
 cargo run --bin litellm-import -- litellm/config.yaml > aliases.toml   # migration helper
 ```
 
+## Test mode and `ctl` (AI agent usage)
+
+When you benchmark or debug other inference engines on the same GPUs, hold the pool so the router does not reload a model on top of your experiment.
+While test mode is on, requests for a model that is not already Hot get `503` (`test_mode`, `Retry-After: 30`), the watchdog restores and parks
+nothing, and crashed backends are not restarted. Requests in flight and Hot backends are unaffected; `POST /admin/api/models/{name}/start|stop` still work.
+It always expires (default 4 h, max 24 h) and is not persisted across restarts.
+
+```sh
+export VRAM_ROUTER_ADMIN_TOKEN=...   # only if server.admin_token_env is set (or name another variable with --token-env VAR)
+vram-router ctl test-mode on --ttl 2h --reason "benchmarking engine X"   # enter; exit code 0 = on
+vram-router ctl test-mode status                                         # on/off, expiry, reason
+vram-router ctl test-mode off                                            # leave; exit code 0
+vram-router ctl status                                                   # backends and states, test mode
+```
+
+Add `--json` for machine-readable output and `--admin http://host:port` if the admin listener is not `http://127.0.0.1:8084`. TTL units: `30m`, `2h`,
+`1h30m`, `90s`, `1d`. Turning it off reloads nothing by itself: the built-in watchdog restores residents and the home model on its next
+housekeeping tick. Agents should always run `test-mode off` when finished (and rely on the TTL only as a safety net).
+
 License: AGPL-3.0-only.
