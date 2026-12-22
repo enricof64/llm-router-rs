@@ -59,11 +59,10 @@ pub struct SystemMonitor;
 impl HardwareMonitor for SystemMonitor {
     fn gpus(&self) -> anyhow::Result<Vec<GpuStats>> {
         #[cfg(feature = "nvml")]
-        {
-            return nvml::read_gpus();
-        }
+        let r = nvml::read_gpus();
         #[cfg(not(feature = "nvml"))]
-        Ok(Vec::new())
+        let r = Ok(Vec::new());
+        r
     }
     fn mem_available_mib(&self) -> anyhow::Result<u64> {
         let t = std::fs::read_to_string("/proc/meminfo")?;
@@ -92,25 +91,85 @@ pub fn parse_mem_available_mib(meminfo: &str) -> Option<u64> {
     })
 }
 
+/// A lazily created handle that is kept between calls and dropped (so the next call re-creates it) after any error,
+/// e.g. a driver reload. Generic so the policy is testable without a GPU.
+pub struct Cached<T> {
+    slot: Mutex<Option<T>>,
+}
+
+impl<T> Cached<T> {
+    pub const fn new() -> Self {
+        Self { slot: Mutex::new(None) }
+    }
+    pub fn with<R>(&self, init: impl FnOnce() -> anyhow::Result<T>, f: impl FnOnce(&T) -> anyhow::Result<R>) -> anyhow::Result<R> {
+        let mut g = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if g.is_none() {
+            *g = Some(init()?);
+        }
+        let r = f(g.as_ref().expect("just set"));
+        if r.is_err() {
+            *g = None;
+        }
+        r
+    }
+}
+
+impl<T> Default for Cached<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(feature = "nvml")]
 pub mod nvml {
-    use super::GpuStats;
+    use super::{Cached, GpuStats};
+    /// One NVML instance for the process: `Nvml::init()` per read (UI polling, every scrape, 250 ms during a swap) is wasteful.
+    static NVML: Cached<nvml_wrapper::Nvml> = Cached::new();
     pub fn read_gpus() -> anyhow::Result<Vec<GpuStats>> {
-        let n = nvml_wrapper::Nvml::init()?;
-        let mut out = Vec::new();
-        for i in 0..n.device_count()? {
-            let d = n.device_by_index(i)?;
-            let m = d.memory_info()?;
-            const MIB: u64 = 1024 * 1024;
-            out.push(GpuStats { index: i, uuid: d.uuid()?, total_mib: m.total / MIB, used_mib: m.used / MIB, free_mib: m.free / MIB });
-        }
-        Ok(out)
+        NVML.with(
+            || Ok(nvml_wrapper::Nvml::init()?),
+            |n| {
+                let mut out = Vec::new();
+                for i in 0..n.device_count()? {
+                    let d = n.device_by_index(i)?;
+                    let m = d.memory_info()?;
+                    const MIB: u64 = 1024 * 1024;
+                    out.push(GpuStats {
+                        index: i,
+                        uuid: d.uuid()?,
+                        total_mib: m.total / MIB,
+                        used_mib: m.used / MIB,
+                        free_mib: m.free / MIB,
+                    });
+                }
+                Ok(out)
+            },
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_handle_is_created_once_and_recreated_after_error() {
+        use std::sync::atomic::AtomicUsize;
+        let inits = AtomicUsize::new(0);
+        let c: Cached<usize> = Cached::new();
+        let init = || Ok(inits.fetch_add(1, Ordering::SeqCst));
+        for _ in 0..5 {
+            c.with(init, |_| Ok(())).unwrap();
+        }
+        assert_eq!(inits.load(Ordering::SeqCst), 1, "handle must be reused across reads");
+        assert!(c.with(init, |_| -> anyhow::Result<()> { anyhow::bail!("driver gone") }).is_err());
+        c.with(init, |h| {
+            assert_eq!(*h, 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(inits.load(Ordering::SeqCst), 2, "an error drops the handle so the next read re-inits");
+    }
+
     #[test]
     fn meminfo_parse() {
         assert_eq!(parse_mem_available_mib("MemTotal: 1 kB\nMemAvailable:   2097152 kB\n"), Some(2048));
