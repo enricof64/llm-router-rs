@@ -15,18 +15,44 @@ fn file_name(path: &Path) -> anyhow::Result<String> {
     path.file_name().and_then(|n| n.to_str()).map(str::to_string).ok_or_else(|| anyhow::anyhow!("config path has no file name"))
 }
 
-/// Write `text` next to `path` and rename it over the target, so readers never see a half-written file.
+/// Create a fresh file in `dir` with `create_new` (O_EXCL: never follows a symlink, never reuses an existing name), under an
+/// unpredictable name, mode 0600 at creation. Returns the path and the open handle.
+fn create_temp(dir: &Path, name: &str, tag: &str) -> anyhow::Result<(PathBuf, std::fs::File)> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::os::unix::fs::OpenOptionsExt;
+    for _ in 0..32 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        h.write_u32(std::process::id());
+        let tmp = dir.join(format!(".{name}.{tag}-{:016x}", h.finish()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("could not create a temporary file next to the config")
+}
+
+/// Write `text` next to `path` and rename it over the target, so readers never see a half-written file. The temporary file is
+/// created exclusively under a random name; the mode of an existing target is applied before any content is written.
 pub fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".{}.tmp-{}", file_name(path)?, std::process::id()));
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
+    let (tmp, mut f) = create_temp(dir, &file_name(path)?, "tmp")?;
+    let res = (|| -> anyhow::Result<()> {
+        if let Ok(m) = std::fs::metadata(path) {
+            f.set_permissions(m.permissions())?;
+        }
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
     drop(f);
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = res.and_then(|()| std::fs::rename(&tmp, path).map_err(Into::into)) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
+        return Err(e);
     }
     if let Ok(d) = std::fs::File::open(dir) {
         let _ = d.sync_all();
@@ -57,7 +83,23 @@ pub fn make_backup(path: &Path) -> anyhow::Result<Option<String>> {
         }
         ts += 1;
     };
-    std::fs::copy(path, dir.join(&bak))?;
+    // Exclusive creation (never follows a planted symlink); the source's mode is applied before any content is copied.
+    let target = dir.join(&bak);
+    let mut src = std::fs::File::open(path)?;
+    let mut dst = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&target)?
+    };
+    let copied = (|| -> anyhow::Result<()> {
+        dst.set_permissions(src.metadata()?.permissions())?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&target);
+        return Err(e);
+    }
     Ok(Some(bak))
 }
 
@@ -105,4 +147,63 @@ pub fn backup_path(path: &Path, backup: &str) -> Option<PathBuf> {
     parse_stamp(stamp)?;
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     Some(dir.join(backup))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vr-files-{tag}-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+    fn private_file(p: &Path, text: &str) {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).unwrap();
+        std::io::Write::write_all(&mut f, text.as_bytes()).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn write_and_backup_keep_a_private_mode() {
+        let d = dir("mode");
+        let p = d.join("router.toml");
+        private_file(&p, "old");
+        let bak = make_backup(&p).unwrap().unwrap();
+        assert_eq!(mode(&d.join(&bak)), 0o600, "backup must copy the mode");
+        write_atomic(&p, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(mode(&p), 0o600, "replacement must keep the original mode");
+        // restoring a backup goes through the same path
+        write_atomic(&p, &std::fs::read_to_string(d.join(&bak)).unwrap()).unwrap();
+        assert_eq!(mode(&p), 0o600);
+        // a new file (no original) is never group/world readable
+        let q = d.join("fresh.toml");
+        write_atomic(&q, "x").unwrap();
+        assert_eq!(mode(&q) & 0o077, 0);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn planted_symlinks_are_not_followed() {
+        let d = dir("link");
+        let p = d.join("router.toml");
+        private_file(&p, "old");
+        let victim = d.join("victim.txt");
+        std::fs::write(&victim, "precious").unwrap();
+        // the old predictable temp name, and a predictable backup name
+        symlink(&victim, d.join(format!(".router.toml.tmp-{}", std::process::id()))).unwrap();
+        for ms in 0..3u64 {
+            symlink(&victim, d.join(format!("router.toml.bak-{}", now_ms() + ms))).unwrap();
+        }
+        write_atomic(&p, "new").unwrap();
+        let _ = make_backup(&p);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        std::fs::remove_dir_all(&d).ok();
+    }
 }

@@ -34,6 +34,17 @@ impl KeyOverlay {
         m.insert(hash.to_ascii_lowercase(), models);
         *g = Arc::new(m);
     }
+    pub fn remove(&self, hash: &str) -> bool {
+        let mut g = self.0.write().unwrap();
+        let h = hash.to_ascii_lowercase();
+        if !g.contains_key(&h) {
+            return false;
+        }
+        let mut m = (**g).clone();
+        m.remove(&h);
+        *g = Arc::new(m);
+        true
+    }
     pub fn set_all(&self, all: Vec<(String, Vec<String>)>) {
         *self.0.write().unwrap() = Arc::new(all.into_iter().map(|(h, m)| (h.to_ascii_lowercase(), m)).collect());
     }
@@ -103,8 +114,11 @@ pub fn parse_duration(s: &str) -> Option<u64> {
         "mo" => 30 * 86_400,
         _ => return None,
     };
-    n.checked_mul(mult)
+    n.checked_mul(mult).filter(|s| *s <= MAX_WINDOW_S)
 }
+
+/// Longest accepted budget window: 366 days. Keeps every millisecond/timestamp computation far from overflow.
+pub const MAX_WINDOW_S: u64 = 366 * 86_400;
 
 fn secret_like(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
@@ -252,7 +266,7 @@ impl Dep {
 
     fn roll(&self, st: &mut DepState, now: u64) {
         if let Some(w) = self.budget_window_s {
-            if now >= st.window_start_ms.saturating_add(w * 1000) {
+            if now >= st.window_start_ms.saturating_add(w.saturating_mul(1000)) {
                 st.window_start_ms = now;
                 st.spend_window = 0.0;
                 st.dirty = true;
@@ -267,7 +281,7 @@ impl Dep {
     }
 
     pub fn reset_at_ms(&self, st: &DepState) -> Option<u64> {
-        self.budget_window_s.map(|w| st.window_start_ms + w * 1000)
+        self.budget_window_s.map(|w| st.window_start_ms.saturating_add(w.saturating_mul(1000)))
     }
 
     /// `Err(message)` when the window spend reached `max_budget`.
@@ -470,6 +484,40 @@ impl ApiModels {
         Ok(true)
     }
 
+    fn drop_overlay(&self, cfg: &Config, k: &crate::config::ApiKey) -> bool {
+        let Some(hash) = key_hash(k) else { return false };
+        let had = cfg.overlay.remove(&hash);
+        if let Some(store) = &self.store {
+            if let Err(e) = store.delete_overlay(&hash) {
+                tracing::error!("API model store error while dropping an overlay: {e}");
+            }
+        }
+        if had {
+            tracing::warn!(key = %k.name, "key overlay dropped: allowed_aliases changed in the config file");
+        }
+        had
+    }
+
+    /// Drop the persisted `/key/update` overlay of every key whose `allowed_aliases` differ between two config snapshots (or
+    /// that is new), so a restriction written in the file cannot be silently overridden. Returns the names of the keys affected.
+    pub fn drop_stale_overlays(&self, old: &Config, new: &Config) -> Vec<String> {
+        let _g = self.mgmt.lock().unwrap(); // serialise with `/key/update`
+        let mut dropped = Vec::new();
+        for k in &new.server.api_keys {
+            let same = old.server.api_keys.iter().any(|o| o.name == k.name && o.allowed_aliases == k.allowed_aliases);
+            if !same && self.drop_overlay(new, k) {
+                dropped.push(k.name.clone());
+            }
+        }
+        dropped
+    }
+
+    /// An explicit edit of one key's `allowed_aliases` in the file always supersedes its runtime overlay.
+    pub fn drop_overlay_of(&self, cfg: &Config, name: &str) -> bool {
+        let _g = self.mgmt.lock().unwrap();
+        cfg.server.api_keys.iter().find(|k| k.name == name).is_some_and(|k| self.drop_overlay(cfg, k))
+    }
+
     pub fn put_overlay(&self, hash: &str, models: &[String]) -> Result<(), String> {
         self.store.as_ref().ok_or("API models are not enabled")?.put_overlay(hash, models)
     }
@@ -533,6 +581,16 @@ impl ApiModels {
     }
 }
 
+/// sha256 (hex) of a configured key, from `key_sha256` or the current value of `key_env`.
+pub fn key_hash(k: &crate::config::ApiKey) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if let Some(h) = &k.key_sha256 {
+        return Some(h.to_ascii_lowercase());
+    }
+    let v = k.key_env.as_ref().and_then(|e| std::env::var(e).ok()).filter(|v| !v.is_empty())?;
+    Some(hex::encode(Sha256::digest(v.as_bytes())))
+}
+
 /// Effective allowed list of a config key: the runtime overlay wins over the file.
 pub fn effective_models(cfg: &Config, key: &crate::config::ApiKey, hash: &str) -> Vec<String> {
     cfg.overlay.get(hash).unwrap_or_else(|| key.allowed_aliases.clone())
@@ -551,6 +609,11 @@ mod tests {
         assert_eq!(parse_duration("d"), None);
         assert_eq!(parse_duration("5x"), None);
         assert_eq!(parse_duration("5"), None);
+        assert_eq!(parse_duration("366d"), Some(366 * 86400));
+        assert_eq!(parse_duration("367d"), None);
+        assert_eq!(parse_duration("13mo"), None);
+        assert_eq!(parse_duration("20000000000000000s"), None, "would overflow milliseconds");
+        assert_eq!(parse_duration("99999999999999999999999d"), None);
     }
 
     #[test]
@@ -566,5 +629,19 @@ mod tests {
         assert_eq!(cost_usd(&q, &json!({})), 0.0);
         // Responses-API naming
         assert!((cost_usd(&q, &json!({"input_tokens": 10, "output_tokens": 5})) - (10e-6 + 10e-6)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn anthropic_cache_usage_is_priced_once() {
+        // Anthropic reports input_tokens EXCLUDING cache tokens; map_usage makes prompt_tokens inclusive.
+        let a = json!({"input_tokens": 100, "cache_read_input_tokens": 700, "cache_creation_input_tokens": 200, "output_tokens": 50});
+        let u = crate::providers::anthropic::map_usage(&a);
+        assert_eq!(u["prompt_tokens"], 1000);
+        let p = Prices { input: 3e-6, output: 15e-6, cache_read: Some(0.3e-6), cache_creation: Some(3.75e-6) };
+        let want = 100.0 * 3e-6 + 700.0 * 0.3e-6 + 200.0 * 3.75e-6 + 50.0 * 15e-6;
+        assert!((cost_usd(&p, &u) - want).abs() < 1e-12, "{} vs {want}", cost_usd(&p, &u));
+        // without cache prices every token (100 + 700 + 200) is billed as ordinary input
+        let q = Prices { input: 3e-6, output: 15e-6, ..Default::default() };
+        assert!((cost_usd(&q, &u) - (1000.0 * 3e-6 + 50.0 * 15e-6)).abs() < 1e-12);
     }
 }

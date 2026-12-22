@@ -220,6 +220,11 @@ impl Store {
         Ok(out)
     }
 
+    pub fn delete_overlay(&self, hash: &str) -> Result<(), String> {
+        self.conn.lock().unwrap().execute("DELETE FROM key_overlay WHERE key_hash = ?1", params![hash.to_ascii_lowercase()]).map_err(e)?;
+        Ok(())
+    }
+
     pub fn put_overlay(&self, hash: &str, models: &[String]) -> Result<(), String> {
         self.conn
             .lock()

@@ -116,7 +116,7 @@ fn merge_map(t: &mut dyn TableLike, m: &Map<String, Value>) -> Result<(), Reload
 }
 
 fn parse_doc(base: &str) -> Result<DocumentMut, ReloadError> {
-    base.parse::<DocumentMut>().map_err(|e| ReloadError::Io(format!("active config is not editable: {e}")))
+    base.parse::<DocumentMut>().map_err(|e| ReloadError::Io(super::config_api::scrub(&format!("active config is not editable: {e}"))))
 }
 
 fn section<'a>(doc: &'a mut DocumentMut, name: &str) -> Result<&'a mut dyn TableLike, ReloadError> {
@@ -143,6 +143,7 @@ async fn run(
     extra: Option<(&str, Value)>,
     f: impl FnOnce(&mut DocumentMut) -> Result<(), ReloadError>,
 ) -> Response {
+    let before = a.st.cfg.current();
     let res =
         a.st.sched
             .edit_text(
@@ -162,6 +163,7 @@ async fn run(
             Json(j).into_response()
         }
         Ok(EditOutcome::Applied(rep)) => {
+            super::config_api::reconcile_overlays(a, &before, &who);
             audit::record(a, &who, action, &format!("{subject}: {}", rep.diff.summary()), "applied");
             let mut j = serde_json::to_value(&rep).unwrap_or(Value::Null);
             j["dry_run"] = json!(false);
@@ -171,6 +173,10 @@ async fn run(
             Json(j).into_response()
         }
         Err(e) => {
+            let e = match e {
+                ReloadError::Invalid(v) => ReloadError::Invalid(super::config_api::scrub_all(&v)),
+                o => o,
+            };
             if !dry {
                 audit::record(a, &who, action, subject, &format!("rejected: {e}"));
             }
@@ -546,14 +552,19 @@ pub(super) async fn update_key(
 ) -> Response {
     let allowed = b.allowed_aliases;
     let subject = format!("key {name} (allowed_aliases: {})", allowed.join(","));
-    run(&a, &h, is_dry(&q), "key.update", &subject, None, move |doc| {
+    let (dry, n2) = (is_dry(&q), name.clone());
+    let r = run(&a, &h, dry, "key.update", &subject, None, move |doc| {
         let item = keys_item(doc)?;
         let i = key_index(item, &name).ok_or_else(|| ReloadError::NotFound(format!("unknown key {name}")))?;
         let t = key_at(item, i).ok_or_else(|| bad("malformed key entry"))?;
         set_json(t, "allowed_aliases", &json!(allowed))?;
         check_allowed(&doc.to_string(), &allowed)
     })
-    .await
+    .await;
+    if !dry && r.status().is_success() && a.st.api.drop_overlay_of(&a.st.cfg.current(), &n2) {
+        audit::record(&a, &audit::actor(&h), "key.overlay_dropped", &n2, "allowed_aliases edited in the config file");
+    }
+    r
 }
 
 pub(super) async fn delete_key(State(a): State<Admin>, h: HeaderMap, Path(name): Path<String>, Query(q): Q) -> Response {
@@ -592,7 +603,14 @@ pub(super) async fn list_keys(State(a): State<Admin>) -> Json<Value> {
                 (false, true) => "sha256",
                 _ => "none",
             };
-            json!({"name": k.name, "kind": kind, "allowed_aliases": k.allowed_aliases, "last_seen_ms": crate::events::key_last_seen(&k.name)})
+            // The EFFECTIVE list (a `/key/update` overlay wins over the file), with a marker when an overlay is active.
+            let overlay = crate::apimodels::key_hash(k).and_then(|h| cfg.overlay.get(&h));
+            let mut j = json!({"name": k.name, "kind": kind, "allowed_aliases": overlay.clone().unwrap_or_else(|| k.allowed_aliases.clone()), "last_seen_ms": crate::events::key_last_seen(&k.name)});
+            if overlay.is_some() {
+                j["overlay_active"] = json!(true);
+                j["file_allowed_aliases"] = json!(k.allowed_aliases);
+            }
+            j
         })
         .collect();
     Json(json!({"keys": keys, "auth_enabled": !cfg.server.api_keys.is_empty()}))
