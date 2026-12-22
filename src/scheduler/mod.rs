@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 
+mod deps;
 mod housekeeping;
 mod park;
 pub mod reload;
@@ -52,6 +53,8 @@ pub enum SchedError {
     NotHot,
     #[error("backend {0} kept changing state")]
     Unstable(String),
+    #[error("dependency {0} not healthy after {1} s")]
+    DependencyUnhealthy(String, u64),
     #[error("test mode is on: the router does not start, swap, load or unpark models until it is turned off or expires")]
     TestMode,
 }
@@ -71,6 +74,8 @@ pub struct Backend {
     epoch: AtomicU64,
     epoch_notify: Notify,
     last_error: Mutex<Option<String>>,
+    /// `waiting for <dep>` while a transaction of this backend waits for a dependency to report Ready (`deps.rs`).
+    waiting_for: Mutex<Option<String>>,
     /// Last admission or completion of a request; drives the idle TTL (ARCHITECTURE §6, §12).
     last_activity: Mutex<Instant>,
     /// When the backend entered a parked state (oldest retained is reclaimed first, I6).
@@ -112,6 +117,7 @@ impl Backend {
             epoch: AtomicU64::new(0),
             epoch_notify: Notify::new(),
             last_error: Mutex::new(None),
+            waiting_for: Mutex::new(None),
             last_activity: Mutex::new(Instant::now()),
             parked_at: Mutex::new(None),
             reload: Default::default(),
@@ -265,6 +271,8 @@ pub struct BackendStatus {
     pub in_flight: usize,
     pub suppressed: bool,
     pub last_error: Option<String>,
+    /// `waiting for <dep>` while the backend's start transaction waits for a dependency health probe (ARCHITECTURE §3).
+    pub waiting_for: Option<String>,
     /// Running with an older launch config than the active one; picks the new one up at its next start (ARCHITECTURE §18).
     pub config_stale: bool,
     /// No longer in the config; stopped once idle.
@@ -613,9 +621,14 @@ impl Scheduler {
             self.make_ram_room(&target).await;
             for d in &target.cfg().depends_on {
                 let db = self.bk(d);
-                if db.state() != BackendState::Hot && !db.suppressed.load(Ordering::SeqCst) {
+                if db.suppressed.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if db.state() != BackendState::Hot {
                     self.start_backend(&db).await?;
                 }
+                // Engines that take all free VRAM at launch need their dependencies holding memory first (deps.rs).
+                self.wait_healthy(&target, &db).await?;
             }
             self.wait_resources(&target, !victims.is_empty()).await?;
             self.activate_backend(&target).await
@@ -720,7 +733,16 @@ impl Scheduler {
 
     async fn restore_residents(self: &Arc<Self>) {
         let evicted: Vec<String> = self.evicted.lock().unwrap().clone();
-        let mut order: Vec<String> = self.cfg.current().scheduler.restore_order.iter().filter(|n| evicted.contains(n)).cloned().collect();
+        let cfg = self.cfg.current();
+        // restore_order first (evicted residents, plus remote services with a health probe: they are waited for in
+        // place), then any other evicted resident.
+        let mut order: Vec<String> = cfg
+            .scheduler
+            .restore_order
+            .iter()
+            .filter(|n| evicted.contains(n) || cfg.models.get(*n).is_some_and(|m| m.tier == Tier::Remote && m.health_path.is_some()))
+            .cloned()
+            .collect();
         for e in &evicted {
             if !order.contains(e) {
                 order.push(e.clone());
@@ -728,15 +750,30 @@ impl Scheduler {
         }
         for n in order {
             let b = self.bk(&n);
+            if !evicted.contains(&n) {
+                // an external service in restore_order: nothing to start, but the next step waits for its probe
+                if let Err(e) = self.wait_healthy(&b, &b).await {
+                    tracing::error!(model = %n, "restore wait failed: {e}");
+                }
+                continue;
+            }
             b.suppressed.store(false, Ordering::SeqCst);
             if b.reload.removed() {
                 // removed from the config while evicted: it must not come back
                 self.evicted.lock().unwrap().retain(|x| x != &n);
                 continue;
             }
-            if let Err(e) = self.start_backend(&b).await {
-                tracing::error!(model = %n, "resident restore failed: {e}");
-                // stays Failed; will be retried on next ensure_hot
+            match self.start_backend(&b).await {
+                // each step waits for real readiness before the next one (a no-op for engines whose start already did)
+                Ok(()) => {
+                    if let Err(e) = self.wait_healthy(&b, &b).await {
+                        tracing::error!(model = %n, "resident restore: {e}");
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(model = %n, "resident restore failed: {e}");
+                    // stays Failed; will be retried on next ensure_hot
+                }
             }
             self.evicted.lock().unwrap().retain(|x| x != &n);
         }
@@ -946,6 +983,7 @@ impl Scheduler {
                 in_flight: b.in_flight(),
                 suppressed: b.suppressed.load(Ordering::SeqCst),
                 last_error: b.last_error.lock().unwrap().clone(),
+                waiting_for: b.waiting_for.lock().unwrap().clone(),
                 config_stale: b.config_stale(),
                 removed: b.reload.removed(),
             })
@@ -978,6 +1016,7 @@ impl SchedError {
             SchedError::SlotsFull => "slots_full",
             SchedError::NotHot => "not_hot",
             SchedError::Unstable(_) => "unstable",
+            SchedError::DependencyUnhealthy(..) => "dependency_unhealthy",
             SchedError::TestMode => "test_mode",
         }
     }
@@ -1072,5 +1111,19 @@ allow_evict_resident = true
         // previews never touch the pool
         assert_eq!(log.lock().unwrap().len(), after_start);
         assert_eq!(s.bk("a").state(), BackendState::Hot);
+    }
+
+    #[tokio::test]
+    async fn suppressed_dependency_is_skipped_and_never_waited_for() {
+        let (s, log) = sched().await;
+        let res = s.bk("res");
+        res.driver().stop().await.unwrap();
+        res.set_state(BackendState::Stopped);
+        res.suppressed.store(true, Ordering::SeqCst);
+        let t0 = Instant::now();
+        s.ensure_hot("a", Priority::Interactive).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?} {:?}", t0.elapsed(), log.lock().unwrap());
+        assert_eq!(log.lock().unwrap().iter().filter(|e| *e == "start:res").count(), 1, "only the boot start");
+        assert_eq!(res.state(), BackendState::Stopped);
     }
 }

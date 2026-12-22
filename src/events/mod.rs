@@ -20,7 +20,7 @@ pub struct Event {
     pub seq: u64,
     pub time_ms: u64,
     /// `swap`, `swap_failed`, `crash`, `restart`, `park_fallback`, `backend_failed`, `config_apply`, `config_reload`,
-    /// `config_rollback`, `config_edit`, `maintenance`, `test_mode` (on/off/expired).
+    /// `config_rollback`, `config_edit`, `dependency_wait`, `maintenance`, `test_mode` (on/off/expired).
     pub kind: &'static str,
     pub model: Option<String>,
     pub ok: Option<bool>,
@@ -30,6 +30,8 @@ pub struct Event {
     /// Swap phase timings in milliseconds (`drain`, `park`, `start`).
     pub phases_ms: Option<BTreeMap<String, u64>>,
     pub detail: Option<String>,
+    /// `dependency_wait`: the dependency the transaction of `model` waited for.
+    pub dependency: Option<String>,
 }
 
 #[derive(Default)]
@@ -85,6 +87,7 @@ impl Hub {
             total_ms: None,
             phases_ms: None,
             detail: None,
+            dependency: None,
         }
     }
 
@@ -167,6 +170,17 @@ impl Hub {
         let mut e = Self::base("backend_failed", Some(model));
         e.ok = Some(false);
         e.detail = Some(clip(why));
+        self.push(e);
+    }
+
+    /// A start transaction (or a restore step) of `model` waited `waited_ms` for `dependency` to report Ready.
+    /// Only recorded when a wait really happened (the first probe was not Ready) or timed out.
+    pub fn dependency_wait(&self, model: &str, dependency: &str, waited_ms: u64, ok: bool) {
+        let mut e = Self::base("dependency_wait", Some(model));
+        e.ok = Some(ok);
+        e.total_ms = Some(waited_ms);
+        e.dependency = Some(dependency.to_string());
+        e.detail = Some(clip(&format!("dependency {dependency} {} after {waited_ms} ms", if ok { "ready" } else { "not healthy" })));
         self.push(e);
     }
 

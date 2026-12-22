@@ -56,6 +56,7 @@ home_model = "qwen4-35b"                 # restored when the pool is empty (buil
 restore_order = ["embedder", "reranker", "whisper-cpp", "chatterbox", "qwen4-35b"]
 test_mode_default_ttl_s = 14400          # test mode (hold the pool): TTL when none is given; hard max 86400
 test_mode_restart_crashed = false        # while test mode is on, still restart crashed backends
+dependency_ready_timeout_s = 180         # per depends_on entry: wait this long for Ready (probe every 250 ms) before failing the start
 
 # --------------------------------------------------------------------------
 # A resident living in ANOTHER container, driven through the host helper (ARCHITECTURE §16.1).
@@ -291,6 +292,19 @@ upstream_model = "stt-fallback"
 audio_normalize = "wav16k_mono"          # audio pipeline: convert input with ffmpeg first (buffered uploads)...
 audio_normalize_optional = true          # ...but pass the original audio through when ffmpeg is missing
 fallback_max_audio_s = 600               # as a fallback candidate: refuse audio longer than this (503, clear message)
+
+# An external service (not managed by the router) that a model depends on. With `health_path` the router probes
+# `<base_url minus /v1><health_path>` and a dependent start waits until it reports Ready (same ready_json semantics
+# as a local engine); without it the service counts as Ready at once.
+[models.shared-embedder]
+tier = "remote"
+driver = "remote_http"
+capabilities = ["embeddings"]
+base_url = "http://embedder-host:8001/v1"       # placeholder internal host
+upstream_model = "embedder"
+health_path = "/health"                  # optional: enables dependency gating
+ready_json = { state = "ready" }         # optional: Ready only when the body matches
+health_timeout_s = 5                     # per-probe HTTP timeout (default 5)
 
 [models.openrouter]
 tier = "remote"

@@ -32,6 +32,19 @@ impl Config {
                     }
                 }
             }
+            if let Some(p) = &m.health_path {
+                if !p.starts_with('/') {
+                    e.push(format!("model {n}: health_path must start with /"));
+                }
+            } else if m.tier == Tier::Remote && m.ready_json.is_some() {
+                e.push(format!("model {n}: ready_json needs health_path"));
+            }
+            if !(1..=60).contains(&m.health_timeout_s) {
+                e.push(format!("model {n}: health_timeout_s must be 1..=60"));
+            }
+            if m.dependency_ready_timeout_s.is_some_and(|t| !(1..=3600).contains(&t)) {
+                e.push(format!("model {n}: dependency_ready_timeout_s must be 1..=3600"));
+            }
             for d in &m.depends_on {
                 match self.models.get(d) {
                     None => e.push(format!("model {n}: depends_on unknown model {d}")),
@@ -62,6 +75,9 @@ impl Config {
                     e.push(format!("model {n}: cpu_fallback {f} unknown"));
                 }
             }
+        }
+        if !(1..=3600).contains(&self.scheduler.dependency_ready_timeout_s) {
+            e.push("scheduler: dependency_ready_timeout_s must be 1..=3600".to_string());
         }
         let mut ports = BTreeMap::new();
         for (n, m) in &self.models {

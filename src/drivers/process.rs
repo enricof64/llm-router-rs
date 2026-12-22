@@ -41,33 +41,7 @@ impl ProcessDriver {
     async fn probe(&self) -> Health {
         let Some(path) = &self.cfg.health_path else { return Health::Ready };
         let url = format!("http://127.0.0.1:{}{}", self.port(), path);
-        match self.http.get(&url).send().await {
-            Ok(r) if r.status().is_success() => {
-                let c = &self.cfg;
-                if c.ready_json.is_none() && c.unloaded_json.is_none() && c.sleeping_json.is_none() {
-                    return Health::Ready;
-                }
-                let body = r.json::<serde_json::Value>().await.ok();
-                let matches = |want: &Option<std::collections::BTreeMap<String, serde_json::Value>>| match (want, &body) {
-                    (Some(w), Some(v)) => w.iter().all(|(k, x)| v.get(k) == Some(x)),
-                    _ => false,
-                };
-                if matches(&c.ready_json) {
-                    Health::Ready
-                } else if matches(&c.unloaded_json) {
-                    Health::Unloaded
-                } else if matches(&c.sleeping_json) {
-                    Health::Sleeping
-                } else if c.ready_json.is_none() {
-                    // no readiness spec: any 2xx that is neither unloaded nor sleeping counts as ready
-                    Health::Ready
-                } else {
-                    Health::Loading
-                }
-            }
-            Ok(r) => Health::Down(format!("http {}", r.status())),
-            Err(e) => Health::Down(e.to_string()),
-        }
+        classify_health(&self.cfg, self.http.get(&url).send().await).await
     }
 
     /// Child pid while it runs (what `cuda-checkpoint --pid` needs).

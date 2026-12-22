@@ -74,6 +74,38 @@ pub trait RuntimeDriver: Send + Sync {
     }
 }
 
+/// Classify one HTTP health response of `c` (shared by the process and remote drivers): a 2xx whose JSON body matches
+/// `ready_json` is Ready, `unloaded_json` Unloaded, `sleeping_json` Sleeping; without a readiness spec any other 2xx is
+/// Ready, with one it is Loading. Non-2xx and transport errors are Down.
+pub(crate) async fn classify_health(c: &crate::config::Model, r: reqwest::Result<reqwest::Response>) -> Health {
+    match r {
+        Ok(r) if r.status().is_success() => {
+            if c.ready_json.is_none() && c.unloaded_json.is_none() && c.sleeping_json.is_none() {
+                return Health::Ready;
+            }
+            let body = r.json::<serde_json::Value>().await.ok();
+            let matches = |want: &Option<std::collections::BTreeMap<String, serde_json::Value>>| match (want, &body) {
+                (Some(w), Some(v)) => w.iter().all(|(k, x)| v.get(k) == Some(x)),
+                _ => false,
+            };
+            if matches(&c.ready_json) {
+                Health::Ready
+            } else if matches(&c.unloaded_json) {
+                Health::Unloaded
+            } else if matches(&c.sleeping_json) {
+                Health::Sleeping
+            } else if c.ready_json.is_none() {
+                // no readiness spec: any 2xx that is neither unloaded nor sleeping counts as ready
+                Health::Ready
+            } else {
+                Health::Loading
+            }
+        }
+        Ok(r) => Health::Down(format!("http {}", r.status())),
+        Err(e) => Health::Down(e.to_string()),
+    }
+}
+
 pub mod capy_flash;
 pub mod container;
 pub mod cuda_checkpoint;
