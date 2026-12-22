@@ -277,6 +277,11 @@ async fn route_test(State(a): State<Admin>, Json(req): Json<RouteTest>) -> Respo
         v.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
         v
     };
+    // The gateway turns background requests away while maintenance mode is on, before any routing.
+    if prio == Priority::Background && a.st.metrics.events().maintenance() {
+        let why = "maintenance mode is on: new background requests get 503 maintenance";
+        return Json(base(json!({"ok": false, "http_status": 503, "verdict": "reject", "error": why, "reasons": [why]}))).into_response();
+    }
     let r = match crate::resolver::Resolver::new(a.st.cfg.current()).resolve(
         &req.alias,
         &RouteCtx { est_tokens: req.est_tokens },
@@ -312,6 +317,14 @@ async fn route_test(State(a): State<Admin>, Json(req): Json<RouteTest>) -> Respo
             verdict = "reject";
             status = 503;
             reasons.push(format!("{} is suppressed (evicted by an exclusive model); fallbacks are tried instead", r.backend));
+        } else if sched.test_mode_on() {
+            // Test mode: requests never start or swap anything; only an already Hot model answers.
+            verdict = "reject";
+            status = 503;
+            reasons.push(format!(
+                "test mode is on and {} is {:?}: the gateway answers 503 test_mode instead of starting it",
+                r.backend, p.state
+            ));
         } else if r.ride {
             verdict = "reject";
             status = 503;

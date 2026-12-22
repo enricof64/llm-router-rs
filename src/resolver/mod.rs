@@ -30,6 +30,9 @@ pub struct Resolved {
     pub appends: std::collections::BTreeMap<String, String>,
     /// Alias `response_headers`.
     pub response_headers: std::collections::BTreeMap<String, String>,
+    /// `spillover` alias that stayed on its primary: an interactive request waiting longer than this for the primary (a swap or
+    /// start in progress) gives up on it and moves on to the next candidate, the overflow target. `None` = wait as long as needed.
+    pub primary_wait_ms: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +77,7 @@ impl Resolver {
                     overrides: Map::new(),
                     appends: Default::default(),
                     response_headers: Default::default(),
+                    primary_wait_ms: None,
                 });
             }
             return Err(ResolveError::Unknown(name.into()));
@@ -125,6 +129,7 @@ impl Resolver {
                     overrides: Map::new(),
                     appends: Default::default(),
                     response_headers: Default::default(),
+                    primary_wait_ms: None,
                 }
             }
             Alias::Affinity { candidates, preferred, defaults, .. } => {
@@ -141,11 +146,24 @@ impl Resolver {
                 merge_low(&mut r.defaults, defaults);
                 r
             }
-            Alias::Spillover { primary, overflow_target, overflow_context_tokens, defaults, .. } => {
+            Alias::Spillover { primary, overflow_target, overflow_context_tokens, queue_timeout_ms, defaults, .. } => {
                 let p = self.go(primary, ctx, view, depth + 1)?;
                 let too_big = overflow_context_tokens.map(|t| ctx.est_tokens > t).unwrap_or(false);
                 let failed = view.state(&p.backend) == BackendState::Failed;
-                let mut r = if too_big || failed { self.go(overflow_target, ctx, view, depth + 1)? } else { p };
+                let mut r = if too_big || failed {
+                    self.go(overflow_target, ctx, view, depth + 1)?
+                } else {
+                    // Staying on the primary: the overflow target is also its fallback (primary cannot start, 5xx before the
+                    // first byte) and, with `queue_timeout_ms`, the place to go when the primary takes too long to become ready.
+                    let mut p = p;
+                    if let Ok(o) = self.go(overflow_target, ctx, view, depth + 1) {
+                        if o.backend != p.backend && !p.fallbacks.contains(&o.backend) {
+                            p.fallbacks.push(o.backend);
+                            p.primary_wait_ms = *queue_timeout_ms;
+                        }
+                    }
+                    p
+                };
                 merge_low(&mut r.defaults, defaults);
                 r
             }

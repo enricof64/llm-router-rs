@@ -424,7 +424,7 @@ strategy = "spillover"
 primary = "local-hot"
 overflow_target = "openrouter"
 overflow_context_tokens = 100000
-queue_timeout_ms = 20000
+queue_timeout_ms = 20000    # interactive requests wait at most this long for the primary to be ready, then use overflow_target
 
 # Non-LLM aliases (OpenAI-standard names clients already use)
 [aliases.whisper-1]
