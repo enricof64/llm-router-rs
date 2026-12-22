@@ -39,6 +39,8 @@ pub struct AppState {
     pub cfg: ConfigHandle,
     pub sched: Arc<Scheduler>,
     pub http: reqwest::Client,
+    /// Client for API-model (remote provider) calls: same settings, plus the guarded resolver (`apimodels::policy`).
+    pub api_http: reqwest::Client,
     /// Same handle as `sched.metrics`.
     pub metrics: Metrics,
     /// Sticky-engine tracker of the audio pipeline (`gateway/audio`).
@@ -58,7 +60,14 @@ impl AppState {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        Self { cfg: sched.cfg.clone(), metrics: sched.metrics.clone(), api: sched.cfg.api_models(), sched, http, audio: Default::default() }
+        let api = sched.cfg.api_models();
+        let api_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(crate::apimodels::policy::GuardedResolver { api: api.clone() }))
+            .build()
+            .unwrap();
+        Self { cfg: sched.cfg.clone(), metrics: sched.metrics.clone(), api, sched, http, api_http, audio: Default::default() }
     }
 }
 

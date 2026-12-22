@@ -97,6 +97,16 @@ fn put_err(e: PutError) -> Response {
     }
 }
 
+/// DNS half of the destination policy (`policy::check_resolved`) for the params a deployment would end up with. Malformed
+/// params are left to `Dep::build`, which reports them.
+async fn resolve_check(params: &Map<String, Value>) -> Result<(), String> {
+    let Some((provider, _)) = params.get("model").and_then(Value::as_str).and_then(crate::providers::Provider::parse) else {
+        return Ok(());
+    };
+    let base = params.get("api_base").and_then(Value::as_str).map(|s| s.trim_end_matches('/').to_string());
+    policy::check_resolved(provider, base.as_deref(), params).await
+}
+
 async fn model_new(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let actor = match require_admin(&st, &headers) {
         Ok(a) => a,
@@ -120,6 +130,10 @@ async fn model_new(State(st): State<AppState>, headers: HeaderMap, body: Bytes) 
         Some(Value::String(s)) => s,
         _ => return lerr(StatusCode::BAD_REQUEST, "invalid_request", "litellm_params.api_key is required"),
     };
+    // Resolution check first, without holding the std mutex across the lookup (the locked section re-checks the literal rules).
+    if let Err(e) = resolve_check(&params).await {
+        return lerr(StatusCode::BAD_REQUEST, "invalid_request", e);
+    }
     // Held until the deployment is inserted: the id choice and the ledger adoption must not race another create or delete.
     let _g = st.api.mgmt.lock().unwrap();
     if !info.contains_key("id") {
@@ -207,6 +221,19 @@ async fn model_update(State(st): State<AppState>, headers: HeaderMap, Path(id): 
         (Ok(p), Ok(i)) => (p, i),
         (Err(r), _) | (_, Err(r)) => return r,
     };
+    if let Some(old) = st.api.get(&id) {
+        let mut eff = old.params.clone();
+        for (k, v) in &lp {
+            if v.is_null() {
+                eff.remove(k)
+            } else {
+                eff.insert(k.clone(), v.clone())
+            };
+        }
+        if let Err(e) = resolve_check(&eff).await {
+            return lerr(StatusCode::BAD_REQUEST, "invalid_request", e);
+        }
+    }
     let _g = st.api.mgmt.lock().unwrap();
     let Some(old) = st.api.get(&id) else {
         return lerr(StatusCode::NOT_FOUND, "not_found", format!("no deployment with id {id}"));

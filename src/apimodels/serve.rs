@@ -350,7 +350,7 @@ pub async fn handle(
     if stream {
         tr.set_stream();
     }
-    let mut rb = st.http.post(url).json(&body);
+    let mut rb = st.api_http.post(url).json(&body);
     for (k, v) in req_headers {
         rb = rb.header(k, v);
     }
