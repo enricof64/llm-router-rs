@@ -652,6 +652,7 @@ async fn ui_has_the_new_tabs_and_stays_self_contained() {
         "#/events",
         "#/config",
         "#/keys",
+        "#/api-models",
         "#/maintenance",
         "#/test",
         "Routing",

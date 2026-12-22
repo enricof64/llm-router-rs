@@ -22,8 +22,8 @@ pub fn actor(h: &HeaderMap) -> String {
     if s.is_empty() { "admin".into() } else { s }
 }
 
-fn path(a: &Admin) -> Option<PathBuf> {
-    let p = a.st.cfg.meta.path.lock().unwrap().clone()?;
+fn path(h: &crate::config::ConfigHandle) -> Option<PathBuf> {
+    let p = h.meta.path.lock().unwrap().clone()?;
     let mut name = p.file_name()?.to_os_string();
     name.push(".audit.jsonl");
     Some(p.with_file_name(name))
@@ -34,7 +34,7 @@ fn clip(s: &str) -> String {
 }
 
 /// Proleptic Gregorian date from days since 1970-01-01 (Howard Hinnant's civil_from_days).
-fn iso(ms: u64) -> String {
+pub(crate) fn iso(ms: u64) -> String {
     let secs = (ms / 1000) as i64;
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     let z = days + 719_468;
@@ -50,8 +50,13 @@ fn iso(ms: u64) -> String {
 }
 
 /// Append one line. Failures are logged and never fail the action that was already done.
-pub fn record(a: &Admin, actor: &str, action: &str, summary: &str, result: &str) {
-    let Some(p) = path(a) else { return };
+pub(super) fn record(a: &Admin, actor: &str, action: &str, summary: &str, result: &str) {
+    record_in(&a.st.cfg, actor, action, summary, result)
+}
+
+/// Same as [`record`] for callers without an `Admin` (the management API on the main listener).
+pub fn record_in(h: &crate::config::ConfigHandle, actor: &str, action: &str, summary: &str, result: &str) {
+    let Some(p) = path(h) else { return };
     let now = crate::metrics::now_ms();
     let line =
         json!({"time_ms": now, "time": iso(now), "actor": actor, "action": action, "summary": clip(summary), "result": clip(result)});
@@ -67,8 +72,8 @@ pub fn record(a: &Admin, actor: &str, action: &str, summary: &str, result: &str)
 }
 
 /// Newest first, up to `limit` lines across the current and the previous generation.
-pub fn read(a: &Admin, limit: usize) -> Vec<Value> {
-    let Some(p) = path(a) else { return vec![] };
+pub(super) fn read(a: &Admin, limit: usize) -> Vec<Value> {
+    let Some(p) = path(&a.st.cfg) else { return vec![] };
     let mut old = p.clone().into_os_string();
     old.push(".1");
     let mut out: Vec<Value> = Vec::new();

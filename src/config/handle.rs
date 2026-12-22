@@ -16,6 +16,8 @@ pub(crate) struct Meta {
     pub lock: tokio::sync::Mutex<()>,
     /// Startup-only settings that differ from the boot config (see `diff::restart_required`).
     pub restart_required: Mutex<Vec<String>>,
+    /// API models state (store, deployments, spend), created on first use and shared by every clone of the handle.
+    pub api: std::sync::OnceLock<Arc<crate::apimodels::ApiModels>>,
 }
 
 #[derive(Clone)]
@@ -37,7 +39,21 @@ impl ConfigHandle {
     }
 
     pub(crate) fn store(&self, cfg: Arc<Config>) {
+        // Key permissions set at runtime survive a reload: the new snapshot starts from the old overlay.
+        cfg.overlay.adopt(&self.current().overlay);
         *self.cur.write().unwrap() = cfg;
+    }
+
+    /// The shared API models state (initialised lazily from the config active at first use).
+    pub fn api_models(&self) -> Arc<crate::apimodels::ApiModels> {
+        self.meta
+            .api
+            .get_or_init(|| {
+                let a = Arc::new(crate::apimodels::ApiModels::init(self));
+                a.spawn_flusher();
+                a
+            })
+            .clone()
     }
 
     /// Remember the config file path and its text so reload/apply/rollback have something to work on.

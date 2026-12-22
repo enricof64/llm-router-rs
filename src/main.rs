@@ -35,6 +35,12 @@ async fn main() -> anyhow::Result<()> {
     let sched = Scheduler::new(cfg.clone(), hw, drivers::build(&cfg, reserve.clone()), reserve);
     sched.cfg.set_source(cli.config.clone(), source_text);
     let st = gateway::AppState::new(cfg.clone(), sched.clone());
+    let api = st.api.clone();
+    if cfg.server.api_keys.iter().any(|k| k.admin) {
+        if let Some(why) = st.api.init_error() {
+            anyhow::bail!("management API (admin key) cannot start: {why}");
+        }
+    }
     // SIGHUP = reload the config file. A rejected config is logged and the previous one stays active.
     let hup_sched = sched.clone();
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -81,5 +87,6 @@ async fn main() -> anyhow::Result<()> {
     }
     let _ = stop_tx.send(true);
     sched.shutdown().await;
+    api.flush();
     Ok(())
 }

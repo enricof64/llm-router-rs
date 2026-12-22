@@ -21,6 +21,9 @@ pub struct Config {
     pub models: BTreeMap<String, Model>,
     #[serde(default)]
     pub aliases: BTreeMap<String, Alias>,
+    /// Runtime key permissions set through `POST /key/update` (API models). Not part of the file: carried over on reload.
+    #[serde(skip)]
+    pub overlay: crate::apimodels::KeyOverlay,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -82,6 +85,11 @@ pub struct Server {
     /// Externally reachable base URL of this router, used to build the URLs of served assets handed to engines
     /// (`form_tts` voices). Placeholder example: `http://router.internal:8080`.
     pub public_base_url: Option<String>,
+    /// Directory of the dynamic store (API models, key overlays, spend). Default: `state` next to the config file.
+    pub state_dir: Option<String>,
+    /// Name of the env var holding the master secret that encrypts the API keys of API models at rest. Required when an
+    /// admin key exists or the store already holds API models.
+    pub secret_key_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
@@ -101,6 +109,9 @@ pub struct ApiKey {
     pub key_sha256: Option<String>,
     #[serde(default)]
     pub allowed_aliases: Vec<String>,
+    /// May call the management API (`/model/*`, `/key/*`). Admin keys still need `allowed_aliases` for inference.
+    #[serde(default)]
+    pub admin: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]

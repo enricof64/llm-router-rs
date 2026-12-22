@@ -20,7 +20,20 @@ assets_dir = "/var/lib/vram-router/assets"        # flat directory served read-o
 ffmpeg_bin = "ffmpeg"                    # used by audio_normalize; ffmpeg_timeout_s / ffmpeg_max_output_bytes bound one run
 metrics_public = false                   # true also serves /metrics on the main listener; by default it is admin-only
 config_backups_keep = 20   # timestamped <file>.bak-<ms> copies kept by POST /admin/api/config/apply|rollback (SIGHUP and /admin/api/config/reload re-read the file)
-# Static bearer keys. Empty = open (bind to loopback/LAN only). Real budgets are out of scope v1.
+# API models (remote/cloud deployments registered at runtime through the LiteLLM-style management API on this listener).
+# state_dir defaults to `state` next to this file. secret_key_env names an env var holding a high-entropy master secret: the API
+# keys of deployments are stored encrypted with it (XChaCha20-Poly1305). It is required as soon as an admin key exists below.
+state_dir = "/var/lib/vram-router/state"
+secret_key_env = "ROUTER_SECRET_KEY"
+# Static bearer keys. Empty = open (bind to loopback/LAN only). Budgets exist only for API models (per deployment).
+# `admin = true` allows /model/new, /model/delete, /model/{id}/update, /model/info and /key/update; other keys are inference-only.
+# A key may also be allowed an API model through its access groups (entries of `allowed_aliases` naming a group).
+[[server.api_keys]]
+name = "admin"
+key_env = "ROUTER_ADMIN_KEY"
+admin = true
+allowed_aliases = ["*"]
+
 [[server.api_keys]]
 name = "default"
 key_env = "ROUTER_API_KEY"               # read from the environment, never from this file

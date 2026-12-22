@@ -37,6 +37,8 @@ pub struct AppState {
     pub metrics: Metrics,
     /// Sticky-engine tracker of the audio pipeline (`gateway/audio`).
     pub audio: Arc<audio::AudioState>,
+    /// API models (remote deployments managed at runtime); shared with every other `AppState` of the same scheduler.
+    pub api: Arc<crate::apimodels::ApiModels>,
 }
 
 impl AppState {
@@ -45,7 +47,7 @@ impl AppState {
     pub fn new(_cfg: impl Into<ConfigHandle>, sched: Arc<Scheduler>) -> Self {
         // No total timeout: streams can be long. Connect timeout only (per-phase timeouts: ARCHITECTURE §19 rule 3).
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().unwrap();
-        Self { cfg: sched.cfg.clone(), metrics: sched.metrics.clone(), sched, http, audio: Default::default() }
+        Self { cfg: sched.cfg.clone(), metrics: sched.metrics.clone(), api: sched.cfg.api_models(), sched, http, audio: Default::default() }
     }
 }
 
@@ -63,6 +65,7 @@ pub fn public_router(st: AppState) -> Router {
         .route("/v1/audio/transcriptions", post(upload::transcriptions).layer(DefaultBodyLimit::max(boot.server.max_upload_bytes as usize)))
         .merge(ws::routes())
         .route("/v1/models", get(models))
+        .merge(crate::apimodels::mgmt::routes())
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .layer(DefaultBodyLimit::max(limit));
     if boot.server.metrics_public {
@@ -94,7 +97,7 @@ async fn request_id(State(st): State<AppState>, mut req: axum::extract::Request,
     resp
 }
 
-fn req_id(h: &HeaderMap) -> &str {
+pub(crate) fn req_id(h: &HeaderMap) -> &str {
     h.get("x-request-id").and_then(|v| v.to_str().ok()).unwrap_or("-")
 }
 
@@ -119,7 +122,7 @@ fn err(status: StatusCode, kind: &str, msg: impl ToString) -> Response {
     (status, Json(json!({"error": {"type": kind, "message": msg.to_string()}}))).into_response()
 }
 
-fn priority(h: &HeaderMap) -> Priority {
+pub(crate) fn priority(h: &HeaderMap) -> Priority {
     match h.get("x-priority").and_then(|v| v.to_str().ok()) {
         Some("background") => Priority::Background,
         _ => Priority::Interactive,
@@ -130,27 +133,37 @@ fn bearer(h: &HeaderMap) -> Option<String> {
     h.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(|s| s.trim().to_string())
 }
 
+/// The configured key a request authenticates with, and the sha256 (hex) of the presented token.
+pub(crate) fn find_key<'a>(cfg: &'a Config, h: &HeaderMap) -> Option<(&'a crate::config::ApiKey, String)> {
+    find_token(cfg, &bearer(h).unwrap_or_default())
+}
+
+pub(crate) fn find_token<'a>(cfg: &'a Config, tok: &str) -> Option<(&'a crate::config::ApiKey, String)> {
+    let hash = hex::encode(Sha256::digest(tok.as_bytes()));
+    cfg.server.api_keys.iter().find_map(|k| {
+        let ok = k.key_env.as_ref().and_then(|e| std::env::var(e).ok()).map(|v| !v.is_empty() && v == tok).unwrap_or(false)
+            || k.key_sha256.as_ref().map(|s| s.eq_ignore_ascii_case(&hash)).unwrap_or(false);
+        ok.then(|| (k, hash.clone()))
+    })
+}
+
 /// None = allowed.
 pub(crate) fn authorize(cfg: &Config, h: &HeaderMap, alias: &str) -> Option<Response> {
+    authorize_groups(cfg, h, alias, &[])
+}
+
+/// Like [`authorize`]; the key may also use `alias` when its allowed list names one of `groups` (access groups of an API
+/// model). The allowed list is the runtime overlay (`POST /key/update`) when there is one, else the config file's.
+pub(crate) fn authorize_groups(cfg: &Config, h: &HeaderMap, alias: &str, groups: &[String]) -> Option<Response> {
     if cfg.server.api_keys.is_empty() {
         return None;
     }
-    let tok = bearer(h).unwrap_or_default();
-    let hash = hex::encode(Sha256::digest(tok.as_bytes()));
-    for k in &cfg.server.api_keys {
-        let ok = k.key_env.as_ref().and_then(|e| std::env::var(e).ok()).map(|v| !v.is_empty() && v == tok).unwrap_or(false)
-            || k.key_sha256.as_ref().map(|s| s.eq_ignore_ascii_case(&hash)).unwrap_or(false);
-        if ok {
-            crate::events::key_seen(&k.name);
-            let allowed = k.allowed_aliases.iter().any(|a| a == "*" || a == alias);
-            return if allowed {
-                None
-            } else {
-                Some(err(StatusCode::FORBIDDEN, "alias_not_allowed", format!("key not allowed for {alias}")))
-            };
-        }
-    }
-    Some(err(StatusCode::UNAUTHORIZED, "invalid_api_key", "invalid or missing bearer token"))
+    let Some((k, hash)) = find_key(cfg, h) else {
+        return Some(err(StatusCode::UNAUTHORIZED, "invalid_api_key", "invalid or missing bearer token"));
+    };
+    crate::events::key_seen(&k.name);
+    let allowed = crate::apimodels::effective_models(cfg, k, &hash).iter().any(|a| a == "*" || a == alias || groups.contains(a));
+    if allowed { None } else { Some(err(StatusCode::FORBIDDEN, "alias_not_allowed", format!("key not allowed for {alias}"))) }
 }
 
 /// Rough routing hint (not a tokenizer): characters of all string content / 3.5.
@@ -287,6 +300,13 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
     };
     // Config snapshot for the whole life of this request: a reload only affects later requests.
     let cfg = st.cfg.current();
+    // API models (remote deployments added at runtime) sit beside the config models; a config name always wins.
+    if !cfg.aliases.contains_key(&model) && !cfg.models.contains_key(&model) {
+        let deps = st.api.lookup(&model);
+        if !deps.is_empty() {
+            return crate::apimodels::serve::handle(&st, &cfg, &headers, v, path, &model, deps).await;
+        }
+    }
     let prio = priority(&headers);
     let mut tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
     if let Some(r) = authorize(&cfg, &headers, &model) {

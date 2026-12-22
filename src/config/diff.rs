@@ -230,7 +230,9 @@ pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
             traffic_buffer,
             metrics_public,
             helper_socket,
-            helper_token_env
+            helper_token_env,
+            state_dir,
+            secret_key_env
         ]
     );
     d.hardware_changed =
@@ -252,6 +254,8 @@ pub fn restart_required(boot: &Config, new: &Config) -> Vec<String> {
         "admin_token_env",
         "traffic_buffer",
         "metrics_public",
+        "state_dir",
+        "secret_key_env",
     ];
     for f in &d.server_changed {
         if server_restart.contains(&f.as_str()) {

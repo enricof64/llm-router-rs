@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-mod audit;
+pub(crate) mod audit;
 mod config_api;
 mod edit;
 mod ops;
@@ -61,8 +61,23 @@ pub fn router_with_token(st: AppState, token: Option<String>) -> Router {
         .route("/admin/api/audit", get(ops::audit_log))
         .route("/admin/api/maintenance", get(ops::maintenance_get).post(ops::maintenance_set))
         .route("/admin/api/test-mode", get(ops::test_mode_get).post(ops::test_mode_set))
+        .route("/admin/api/api-models", get(api_models_list))
+        .route("/admin/api/api-models/{id}", axum::routing::delete(api_models_delete))
         .route_layer(middleware::from_fn_with_state(a.clone(), auth));
     Router::new().route("/ui", get(ui)).merge(api).with_state(a)
+}
+
+/// API models (remote deployments): redacted listing and delete. Creating and updating them is the LiteLLM-style API on the
+/// main listener (`apimodels::mgmt`).
+async fn api_models_list(State(a): State<Admin>) -> Json<Value> {
+    Json(crate::apimodels::mgmt::admin_list(&a.st))
+}
+
+async fn api_models_delete(State(a): State<Admin>, Path(id): Path<String>, headers: axum::http::HeaderMap) -> Response {
+    if !a.st.api.enabled() {
+        return jerr(StatusCode::SERVICE_UNAVAILABLE, "API models are not enabled");
+    }
+    crate::apimodels::mgmt::delete_by_id(&a.st, &id, &audit::actor(&headers))
 }
 
 #[derive(Deserialize)]
