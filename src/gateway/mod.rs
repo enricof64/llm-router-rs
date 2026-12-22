@@ -96,13 +96,21 @@ async fn request_id(State(st): State<AppState>, mut req: axum::extract::Request,
         return r;
     }
     let hv = HeaderValue::from_str(&id).unwrap();
+    // Per-key metrics labels (`metrics.per_key_labels`): the configured key NAME of the bearer token, or `none`. Never the token.
+    let key = st.cfg.current();
+    let key =
+        key.metrics.per_key_labels.then(|| find_key(&key, req.headers()).map(|(k, _)| k.name.clone()).unwrap_or_else(|| "none".into()));
     req.headers_mut().insert("x-request-id", hv.clone());
     // Trusted-internal marker: only the compat listener's middleware sets the request extension; a client-sent header is dropped.
     req.headers_mut().remove(TRUSTED_HDR);
     if req.extensions().get::<TrustedInternal>().is_some() {
         req.headers_mut().insert(TRUSTED_HDR, HeaderValue::from_static("1"));
     }
-    let mut resp = next.run(req).instrument(tracing::info_span!("request", request_id = %id)).await;
+    let run = next.run(req).instrument(tracing::info_span!("request", request_id = %id));
+    let mut resp = match key {
+        Some(k) => crate::metrics::REQUEST_KEY.scope(k, run).await,
+        None => run.await,
+    };
     resp.headers_mut().insert("x-request-id", hv);
     resp
 }

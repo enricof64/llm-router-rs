@@ -649,7 +649,7 @@ impl Scheduler {
         req: &str,
     ) -> Result<(InFlightGuard, u64), SchedError> {
         let b = self.backend(name).ok_or_else(|| SchedError::Unknown(name.into()))?;
-        let _queued = self.metrics.queue_guard(prio == Priority::Interactive);
+        let _queued = self.metrics.queue_guard(name, prio == Priority::Interactive);
         let mut total = 0;
         for _ in 0..8 {
             if ride {

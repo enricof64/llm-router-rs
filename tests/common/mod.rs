@@ -62,7 +62,7 @@ pub async fn upstream(m: Mock) -> String {
                 .body(axum::body::Body::from_stream(s))
                 .unwrap();
         }
-        Json(serde_json::json!({"backend": m.name, "model_seen": v["model"], "temperature": v.get("temperature"), "kwargs": v.get("chat_template_kwargs"), "max_tokens": v.get("max_tokens")})).into_response()
+        Json(serde_json::json!({"backend": m.name, "model_seen": v["model"], "temperature": v.get("temperature"), "kwargs": v.get("chat_template_kwargs"), "max_tokens": v.get("max_tokens"), "usage": {"prompt_tokens": 7, "completion_tokens": 11, "total_tokens": 18}})).into_response()
     }
     /// Echo endpoint for embeddings / rerank: reports the backend and what it received.
     async fn echo(State(m): State<Mock>, Json(v): Json<serde_json::Value>) -> Json<serde_json::Value> {

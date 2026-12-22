@@ -17,6 +17,9 @@ pub struct Config {
     pub hardware: Hardware,
     #[serde(default)]
     pub scheduler: SchedulerCfg,
+    /// Metrics extras: per-key labels and the persisted daily statistics (`[metrics]`).
+    #[serde(default)]
+    pub metrics: MetricsCfg,
     #[serde(default)]
     pub models: BTreeMap<String, Model>,
     #[serde(default)]
@@ -24,6 +27,28 @@ pub struct Config {
     /// Runtime key permissions set through `POST /key/update` (API models). Not part of the file: carried over on reload.
     #[serde(skip)]
     pub overlay: crate::apimodels::KeyOverlay,
+}
+
+/// `[metrics]`: everything optional. `persist` is read at startup only (listed in `restart_required`).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetricsCfg {
+    /// Add `vram_router_key_*` series labelled by API key NAME (never by secret or hash). Off by default: it multiplies
+    /// series by the number of keys. Only keys that exist in the config get their own label; at most 256 distinct names
+    /// are tracked per process, the rest collapse to `other`; unauthenticated callers are `none`.
+    pub per_key_labels: bool,
+    /// Persist daily aggregates under `server.state_dir` (`metrics.sqlite`). Unset = on when `server.state_dir` is set.
+    pub persist: Option<bool>,
+    /// Days of daily statistics kept (older rows are pruned). Clamped to 1..=3650.
+    pub retention_days: u32,
+    /// How often pending aggregates are written to SQLite (seconds, 1..=3600).
+    pub flush_interval_s: u64,
+}
+
+impl Default for MetricsCfg {
+    fn default() -> Self {
+        Self { per_key_labels: false, persist: None, retention_days: 90, flush_interval_s: 30 }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
