@@ -364,6 +364,19 @@ async fn streamed_duplicate_model_is_a_400_before_any_engine_contact() {
 }
 
 #[tokio::test]
+async fn streamed_late_model_or_second_file_is_a_400_and_never_completes_upstream() {
+    let w = world().await;
+    // a late `model` after the file: refused, the engine only ever saw an unfinished body
+    let f = text_form(&[("model", "whisper-1")]).part("file", file_part(2 * MIB)).text("model", "qwen");
+    assert_eq!(err_type(post_form(&w, f).await).await, (400, "duplicate_field".into()));
+    let f = text_form(&[("model", "whisper-1")]).part("file", file_part(2 * MIB)).part("file", file_part(10));
+    assert_eq!(err_type(post_form(&w, f).await).await, (400, "duplicate_field".into()));
+    // a late harmless field is fine, and so is a normal upload afterwards
+    let f = text_form(&[("model", "whisper-1")]).part("file", file_part(2 * MIB)).text("prompt", "late");
+    assert_eq!(post_form(&w, f).await.status(), 200);
+}
+
+#[tokio::test]
 async fn streamed_field_count_and_size_are_capped() {
     let w = world().await;
     let mut f = text_form(&[("model", "whisper-1")]);

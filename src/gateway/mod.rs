@@ -11,6 +11,7 @@ pub mod rewrite;
 pub mod session;
 pub mod stream;
 pub mod upload;
+pub mod upload_scan;
 pub mod ws;
 
 use crate::config::{Config, ConfigHandle, Priority};
