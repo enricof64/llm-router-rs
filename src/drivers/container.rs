@@ -18,8 +18,10 @@ pub struct ContainerDriver {
 }
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-/// Client-side bound for `stop`: helper default/max stop timeout plus margin.
-const STOP_TIMEOUT: Duration = Duration::from_secs(150);
+/// Client-side bound for `start` and `stop`: the helper's full operation (docker call up to 60 s + `-t` up to 60 s + follow-up
+/// inspect up to 60 s) plus a wait behind the previous operation on the same container (the helper serializes them) and
+/// margin. A shorter client deadline would declare failure while the helper is still legitimately working.
+const OP_TIMEOUT: Duration = Duration::from_secs(300);
 
 impl ContainerDriver {
     pub fn new(name: &str, m: &Model, socket: impl Into<PathBuf>, token: Option<String>) -> Self {
@@ -68,7 +70,7 @@ impl ContainerDriver {
 #[async_trait]
 impl RuntimeDriver for ContainerDriver {
     async fn start(&self) -> DriverResult<()> {
-        let v = self.call("POST", "/start", CALL_TIMEOUT).await?;
+        let v = self.call("POST", "/start", OP_TIMEOUT).await?;
         let mut status = v["status"].as_str().unwrap_or("unknown").to_string();
         let deadline = Instant::now() + Duration::from_secs(self.cfg.ready_timeout_s);
         loop {
@@ -89,7 +91,7 @@ impl RuntimeDriver for ContainerDriver {
     }
 
     async fn stop(&self) -> DriverResult<()> {
-        self.call("POST", "/stop", STOP_TIMEOUT).await.map(|_| ())
+        self.call("POST", "/stop", OP_TIMEOUT).await.map(|_| ())
     }
 
     async fn health(&self) -> Health {
