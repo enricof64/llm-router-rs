@@ -18,6 +18,7 @@ pub(crate) mod audit;
 mod config_api;
 mod edit;
 mod ops;
+mod stats;
 
 const UI_HTML: &str = include_str!("ui.html");
 
@@ -47,6 +48,7 @@ pub fn router_with_token(st: AppState, token: Option<String>) -> Router {
         .route("/admin/api/models/{name}/logs", get(logs))
         .route("/admin/api/route-test", post(route_test))
         .route("/admin/api/traffic", get(traffic))
+        .route("/admin/api/stats/daily", get(stats::daily))
         .route("/metrics", get(metrics))
         .route("/admin/api/config", get(config_api::get_config))
         .route("/admin/api/config/reload", post(config_api::reload))
