@@ -159,7 +159,7 @@ async fn upstream(State(st): State<AppState>, Path((model, path)): Path<(String,
         Admit::Admitted(g) => g,
         _ => return jerr(StatusCode::SERVICE_UNAVAILABLE, "not_ready", format!("{model} is not running")),
     };
-    let act = st.sched.begin_request(crate::config::Priority::Interactive);
+    let act = st.sched.begin_untracked();
     let ep = b.driver().endpoint();
     let mut url = format!("{}/{}", engine_root(&ep.base_url), path);
     if let Some(q) = req.uri().query() {

@@ -13,27 +13,40 @@ use super::*;
 const MAX_HOME_BACKOFF: Duration = Duration::from_secs(300);
 
 impl Scheduler {
-    /// Spawn the housekeeping task. `shutdown()` stops it and waits for it to finish. Calling it twice replaces the handle
-    /// of the first task, which keeps running until shutdown, so call it once.
+    /// Spawn the housekeeping tasks: a fast loop (sleep sync, hang probes, idle parking) and a restore loop (residents, home
+    /// model). They are separate so one slow resident restore can never starve hang detection or TTL parking (review finding
+    /// 11). `shutdown()` stops both and waits for them. Calling it twice adds a second pair that keeps running until shutdown,
+    /// so call it once.
     pub fn start_housekeeping(self: &Arc<Self>) {
+        let period = Duration::from_millis(self.cfg.current().scheduler.housekeeping_ms.max(1));
+        let fast = self.spawn_hk_loop(period, true);
+        let slow = self.spawn_hk_loop(period, false);
+        self.hk_handle.lock().unwrap().extend([fast, slow]);
+    }
+
+    fn spawn_hk_loop(self: &Arc<Self>, period: Duration, fast: bool) -> tokio::task::JoinHandle<()> {
         let s = self.clone();
         let mut stop = self.hk_stop.subscribe();
-        let period = Duration::from_millis(self.cfg.current().scheduler.housekeeping_ms.max(1));
-        let h = tokio::spawn(async move {
+        tokio::spawn(async move {
             let mut iv = tokio::time::interval(period);
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
-                    _ = iv.tick() => s.housekeeping_pass().await,
+                    _ = iv.tick() => if fast { s.fast_pass().await } else { s.restore_pass().await },
                     _ = async { let _ = stop.wait_for(|v| *v).await; } => break,
                 }
             }
-        });
-        *self.hk_handle.lock().unwrap() = Some(h);
+        })
     }
 
-    /// One housekeeping pass. Public so tests and operators can drive it deterministically.
+    /// One full housekeeping pass (both halves in sequence). Public so tests and operators can drive it deterministically.
     pub async fn housekeeping_pass(self: &Arc<Self>) {
+        self.fast_pass().await;
+        self.restore_pass().await;
+    }
+
+    /// Sleep sync, hang probes, idle parking: every step is time-bounded and never waits for the pool.
+    async fn fast_pass(self: &Arc<Self>) {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
@@ -44,10 +57,16 @@ impl Scheduler {
             return;
         }
         self.park_idle_models().await;
+    }
+
+    async fn restore_pass(self: &Arc<Self>) {
+        if self.shutting_down.load(Ordering::SeqCst) || self.test_mode_on() {
+            return;
+        }
         self.restore_pool().await;
     }
 
-    fn pool_quiet(&self) -> bool {
+    pub(super) fn pool_quiet(&self) -> bool {
         let busy = self.all_backends().iter().any(|b| {
             b.cfg().tier == Tier::GpuExclusive
                 && (b.unconfirmed.load(Ordering::SeqCst)
@@ -102,11 +121,7 @@ impl Scheduler {
         // 1. residents an evict_all model pushed out, in restore_order, each waiting for Ready.
         let backed_off = self.restore_backoff.lock().unwrap().1.is_some_and(|until| Instant::now() < until);
         if !backed_off && !self.evicted.lock().unwrap().is_empty() {
-            let Ok(_pool) = self.pool.try_lock() else { return };
-            if !self.pool_quiet() || self.shutting_down.load(Ordering::SeqCst) {
-                return;
-            }
-            let r = self.restore_residents().await;
+            let r = self.restore_residents_stepwise().await;
             self.recompute_reserve();
             let mut bo = self.restore_backoff.lock().unwrap();
             match r {

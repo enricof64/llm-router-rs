@@ -118,6 +118,9 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     tokio::join!(sched.shutdown(), finish_serving);
+    // Drop the serving futures first: they own the request bodies and with them the live spend meters of open streams, which
+    // settle on drop. Only then flush the API-models spend store, so that spend is not lost.
+    drop(serving);
     api.flush();
     metrics.flush_persistence().await;
     Ok(())

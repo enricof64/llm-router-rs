@@ -114,6 +114,7 @@ pub(super) async fn validate(State(a): State<Admin>, h: HeaderMap, body: Bytes) 
         Ok(t) => {
             let mut r = a.st.sched.validate_text(&t);
             r.errors = scrub_all(&r.errors);
+            r.warnings = scrub_all(&r.warnings);
             Json(r).into_response()
         }
         Err(r) => r,

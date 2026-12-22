@@ -348,7 +348,7 @@ async fn stream_upload(
         Ok(r) => r,
         Err(e) => return rec(tr, resolve_err(e)),
     };
-    let act = st.sched.begin_request(prio);
+    let act = st.sched.begin_request_for(prio, resolved.candidate_names());
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     let mut chosen: Option<Attempt> = None;
     // Audio length as far as it is known (Content-Length only: the body is not held). Chunked uploads count as 0 here.

@@ -5,6 +5,7 @@ use std::path::Path;
 
 mod validate;
 mod voice;
+mod warnings;
 
 pub mod diff;
 pub mod files;
@@ -381,6 +382,11 @@ pub struct Model {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Crash detection that follows the engine, not the wrapper shell: after this many consecutive failed health probes while
+    /// the leader process is still alive, a Hot backend is treated as crashed (stopped, `Failed`, resident restart path).
+    /// 0 = off (default: hang detection stays alert only). Needs `scheduler.health_probe_interval_s` > 0.
+    #[serde(default)]
+    pub engine_health_fail_fast: u32,
     pub port: Option<u16>,
     #[serde(default)]
     pub depends_on: Vec<String>,

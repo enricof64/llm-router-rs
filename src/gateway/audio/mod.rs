@@ -222,7 +222,7 @@ pub(crate) async fn speech(State(st): State<AppState>, headers: HeaderMap, body:
         Ok(r) => r,
         Err(e) => return fail(tr, resolve_err(e)),
     };
-    let act = st.sched.begin_request(prio);
+    let act = st.sched.begin_request_for(prio, resolved.candidate_names());
     let mut body = v;
     apply_defaults(&mut body, &resolved.defaults);
     edit::apply_json(&mut body, &resolved.overrides, &resolved.appends);
