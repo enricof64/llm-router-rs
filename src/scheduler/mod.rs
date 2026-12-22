@@ -19,6 +19,8 @@ mod test_mode;
 mod warmup;
 
 #[cfg(test)]
+mod audit2_tests;
+#[cfg(test)]
 mod harden_tests;
 
 pub use crate::config::Priority;
@@ -554,7 +556,8 @@ impl Scheduler {
                 secs += start(dm) + dep_wait(&t);
             }
         }
-        for m in c.models.values().filter(|m| matches!(m.tier, Tier::GpuResident | Tier::AlwaysOnCpu)) {
+        // Only evicted residents are restarted by a transaction (`restore_residents`); CPU helpers are never evicted.
+        for m in c.models.values().filter(|m| m.tier == Tier::GpuResident) {
             secs += start(m) + dep_wait(m);
         }
         self.pool_wait() + Duration::from_secs(c.scheduler.drain_timeout_s + c.scheduler.vram_wait_s + secs)
@@ -974,7 +977,17 @@ impl Scheduler {
     fn recompute_reserve(&self) {
         let mut per_gpu: HashMap<&str, u64> = HashMap::new();
         let all = self.all_backends();
-        let cfgs: Vec<_> = all.iter().map(|b| (b.cfg(), b.suppressed.load(Ordering::SeqCst))).collect();
+        // A resident removed by a reload stops counting once it is down (until then it still holds its VRAM).
+        let cfgs: Vec<_> = all
+            .iter()
+            .map(|b| {
+                (
+                    b.cfg(),
+                    b.suppressed.load(Ordering::SeqCst)
+                        || (b.removed() && matches!(b.state(), BackendState::Stopped | BackendState::Failed)),
+                )
+            })
+            .collect();
         for (c, suppressed) in &cfgs {
             if c.tier == Tier::GpuResident && !suppressed {
                 for (g, v) in &c.reserved_vram_mib {
@@ -1153,23 +1166,26 @@ impl Scheduler {
                 h.abort();
             }
         }
-        for b in self.all_backends() {
-            if b.cfg().tier != Tier::Remote {
-                let _ = b.drain(to).await;
-            }
-        }
+        // One shared deadline for every drain, run side by side: N stuck backends must not cost N * shutdown_drain_s
+        // (the container runtime's stop timeout would SIGKILL us before the stops below ran, leaving orphan GPU processes).
+        let local: Vec<_> = self.all_backends().into_iter().filter(|b| b.cfg().tier != Tier::Remote).collect();
+        futures_util::future::join_all(local.iter().map(|b| async move {
+            let _ = b.drain(deadline.saturating_duration_since(Instant::now())).await;
+        }))
+        .await;
         // Final stop under the pool, so nothing can be mid-start while we tear down.
         let pool = self.lock_pool().await;
         if pool.is_err() {
             tracing::error!("shutdown: the pool is still held, stopping backends anyway");
         }
-        for b in self.all_backends() {
-            if b.cfg().tier != Tier::Remote {
-                if let Err(e) = self.stop_backend(&b).await {
-                    tracing::error!(model = %b.name, "shutdown: {e}");
-                }
+        // Stops are independent (each has its own TERM grace): run them side by side as well.
+        let local: Vec<_> = self.all_backends().into_iter().filter(|b| b.cfg().tier != Tier::Remote).collect();
+        futures_util::future::join_all(local.iter().map(|b| async move {
+            if let Err(e) = self.stop_backend(b).await {
+                tracing::error!(model = %b.name, "shutdown: {e}");
             }
-        }
+        }))
+        .await;
         drop(pool);
     }
 
