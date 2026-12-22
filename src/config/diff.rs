@@ -124,6 +124,7 @@ pub fn model_fields_changed(a: &Model, b: &Model) -> Vec<String> {
             reserved_vram_mib,
             min_free_mib,
             host_ram_mib,
+            park_extra_ram_mib,
             autostart,
             ready_timeout_s,
             park,

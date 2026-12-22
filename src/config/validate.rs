@@ -28,6 +28,14 @@ impl Config {
             e.push(format!("server.log_ring_lines must be 1..={}", crate::logring::MAX_LINES));
         }
         for (n, m) in &self.models {
+            if let Some(x) = m.park_extra_ram_mib {
+                if m.park.unwrap_or(self.scheduler.default_park) == Park::Stop {
+                    e.push(format!("model {n}: park_extra_ram_mib needs park != \"stop\" (it sizes the I6 guard of a park)"));
+                }
+                if x > m.host_ram_mib.saturating_mul(2) {
+                    e.push(format!("model {n}: park_extra_ram_mib {x} is more than twice host_ram_mib {}", m.host_ram_mib));
+                }
+            }
             if m.tier != Tier::Remote && (m.daily_request_cap.is_some() || m.block_background) {
                 e.push(format!("model {n}: daily_request_cap and block_background are cloud spend guards and need tier = \"remote\""));
             }

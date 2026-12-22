@@ -305,7 +305,11 @@ ttl_idle_s = 300
 # health_path = "/health"
 # ready_json = { loaded = true }           # checked after the wake call (the engine's /health can say loaded while asleep, so the 200 of /wake is the real confirmation)
 # upstream_model = "big-moe"
-# host_ram_mib = 6000                      # RAM the sleeping engine keeps; parking is refused when it would not fit (I6)
+# host_ram_mib = 28000                     # the model's whole host footprint (start side: a target above ram_evict_threshold_mib reclaims parked models first)
+# park_extra_ram_mib = 6000                # EXTRA RAM a sleeping engine holds beyond its awake footprint (measure it). The I6 park guard is
+#                                          # then budget >= park_extra_ram_mib + ram_safety_margin_mib. Unset = budget >= host_ram_mib + margin,
+#                                          # which double-counts for an engine that stays resident (the awake RSS is already out of MemAvailable).
+#                                          # Needs park != stop and must be <= 2 * host_ram_mib.
 # park = "sleep"
 # park_verified = false                    # set true only after you measured sleep/wake on your hardware
 # park_timeout_s = 30                      # sleep call + retry window while the engine is busy (409)

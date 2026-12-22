@@ -446,6 +446,12 @@ pub struct Model {
     pub min_free_mib: BTreeMap<String, u64>,
     #[serde(default)]
     pub host_ram_mib: u64,
+    /// Additional host RAM a *park* of this model needs beyond what it already holds while awake (I6). For an engine whose
+    /// process stays resident while parked (`engine_sleep`), the weights are already counted in the live RAM budget, so
+    /// the guard only has to cover the growth: `budget >= park_extra_ram_mib + ram_safety_margin_mib`.
+    /// Unset = the original rule `budget >= host_ram_mib + ram_safety_margin_mib`. Only meaningful with `park != stop`.
+    #[serde(default)]
+    pub park_extra_ram_mib: Option<u64>,
     #[serde(default)]
     pub autostart: bool,
     #[serde(default = "d_model_ready")]

@@ -94,9 +94,12 @@ impl Scheduler {
         }
     }
 
-    /// I6: parking requires `budget >= retained_size_estimate + ram_safety_margin`.
+    /// I6: parking requires `budget >= retained_size_estimate + ram_safety_margin`, where the estimate is the model's
+    /// `park_extra_ram_mib` when set (the growth of its footprint while parked: the awake footprint is already out of
+    /// the live budget) and its whole `host_ram_mib` otherwise.
     fn ram_guard_ok(&self, v: &Backend) -> bool {
-        let need = v.cfg().host_ram_mib + self.cfg.current().hardware.ram_safety_margin_mib;
+        let c = v.cfg();
+        let need = c.park_extra_ram_mib.unwrap_or(c.host_ram_mib).saturating_add(self.cfg.current().hardware.ram_safety_margin_mib);
         self.hw.mem_budget_mib().map(|b| b >= need).unwrap_or(false)
     }
 
