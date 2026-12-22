@@ -18,6 +18,7 @@ request_timeout_s = 900                  # total timeout of NON-streaming proxie
 upstream_header_timeout_s = 300          # request sent -> response headers, all proxied requests except streamed uploads (504); 0 = off
 default_max_tokens = 32768               # injected into chat/completions of config models without max_tokens/max_completion_tokens; 0 = off
 # allow_open_admin = false               # UNSAFE: allow a non-loopback admin_listen without admin_token_env (startup is refused otherwise)
+log_ring_lines = 300                    # engine stdout/stderr lines kept in memory per backend (1..=5000) for GET /admin/api/models/{name}/logs; scrubbed of bearer tokens/keys; restart to change
 traffic_buffer = 500                     # finished-request summaries kept in memory for /admin/api/traffic (never any prompt/response content)
 public_base_url = "http://router.internal:8083"   # how engines reach THIS router (builds the voice URLs handed to form_tts engines)
 assets_dir = "/var/lib/vram-router/assets"        # flat directory served read-only at GET /assets/{file} (reference voices)
@@ -206,7 +207,7 @@ depends_on = ["whisper-cpp", "chatterbox"]   # wait for residents to be Ready be
 port = 9201
 health_path = "/health"
 upstream_model = "qwen4-35b"
-max_concurrency = 3
+max_concurrency = 3                          # parallel slots: held for ordinary requests too (they wait up to the slot wait, then 503); unset or 0 = unlimited for ordinary requests, 1 slot for ride
 rideable = true
 profiles = { nothink = { cache_prompt = false, chat_template_kwargs = { enable_thinking = false } } }   # keys used by common OpenAI-compatible clients
 min_free_mib = { gpu0 = 9000, gpu1 = 9000 }   # router-side check against real NVML free
@@ -332,6 +333,9 @@ capabilities = ["chat"]
 base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
 upstream_model = "anthropic/claude-sonnet-4.5"     # placeholder id
+# Cloud spend guard (remote models only, both opt-in, default off). Counters are in memory: they reset on restart.
+# daily_request_cap = 500               # rolling 24 h; over it: skipped as a fallback, 429 daily_cap_exceeded as primary
+# block_background = true               # X-Priority: background is never sent here (403 background_blocked if nothing else answers)
 
 # --------------------------------------------------------------------------
 # audio pipeline (ARCHITECTURE "Audio pipeline"): the work a speech proxy in front of STT/TTS engines normally does.

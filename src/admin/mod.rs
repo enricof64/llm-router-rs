@@ -44,6 +44,7 @@ pub fn router_with_token(st: AppState, token: Option<String>) -> Router {
         .route("/admin/api/models/{name}/start", post(start))
         .route("/admin/api/models/{name}/stop", post(stop))
         .route("/admin/api/models/{name}/warmup", post(warmup))
+        .route("/admin/api/models/{name}/logs", get(logs))
         .route("/admin/api/route-test", post(route_test))
         .route("/admin/api/traffic", get(traffic))
         .route("/metrics", get(metrics))
@@ -148,7 +149,7 @@ fn model_info(a: &Admin) -> Value {
             json!({
                 "tier": c.tier,
                 "capabilities": c.capabilities,
-                "max_concurrency": c.max_concurrency,
+                "max_concurrency": c.slots(),
                 "rideable": c.rideable,
                 "ttl_idle_s": c.ttl_idle_s,
                 "park": c.park.map(|p| format!("{p:?}").to_lowercase()),
@@ -169,6 +170,7 @@ fn model_info(a: &Admin) -> Value {
                 "cpu_fallback": c.cpu_fallback,
                 "suppressed": a.st.sched.is_suppressed(n),
                 "config_stale": a.st.sched.backend(n).is_some_and(|b| b.config_stale()),
+                "cloud_guard": crate::cloudguard::snapshot(n, c),
             }),
         );
     }
@@ -241,6 +243,32 @@ async fn stop(State(a): State<Admin>, Path(name): Path<String>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct LogsQuery {
+    n: Option<usize>,
+    stream: Option<String>,
+}
+
+/// Tail of the engine's stdout/stderr (in-memory ring, secrets scrubbed; empty for remote models and engines that never ran).
+async fn logs(State(a): State<Admin>, Path(name): Path<String>, axum::extract::Query(q): axum::extract::Query<LogsQuery>) -> Response {
+    if a.st.sched.backend(&name).is_none() {
+        return jerr(StatusCode::NOT_FOUND, format!("unknown model {name}"));
+    }
+    let stream = q.stream.as_deref().unwrap_or("all");
+    if !matches!(stream, "all" | "stdout" | "stderr") {
+        return jerr(StatusCode::BAD_REQUEST, "stream must be stdout, stderr or all");
+    }
+    let n = q.n.unwrap_or(200).clamp(1, crate::logring::MAX_LINES);
+    let ring = crate::logring::get(&name);
+    Json(json!({
+        "model": name,
+        "stream": stream,
+        "lines": ring.as_ref().map(|r| r.tail(n, stream)).unwrap_or_default(),
+        "total_seen": ring.as_ref().map_or(0, |r| r.total()),
+    }))
+    .into_response()
+}
+
 /// Fire the model's `warmup` request now and report the engine's answer (the model must be Hot).
 async fn warmup(State(a): State<Admin>, Path(name): Path<String>) -> Response {
     let Some(b) = a.st.sched.backend(&name) else {
@@ -310,7 +338,7 @@ async fn route_test(State(a): State<Admin>, Json(req): Json<RouteTest>) -> Respo
             if r.ride && !b.cfg().rideable {
                 reasons.push("backend is not rideable".into());
             }
-            if r.ride && b.in_flight() >= b.cfg().max_concurrency as usize {
+            if r.ride && b.in_flight() >= b.cfg().slots() {
                 reasons.push("ride request would wait for a free slot (no swap)".into());
             }
         } else if p.suppressed {

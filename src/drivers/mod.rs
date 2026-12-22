@@ -118,6 +118,7 @@ pub type DriverFactoryFn = dyn Fn(&Config, &str, &crate::config::Model) -> Arc<d
 
 /// Build the real driver of one model. `reserve` is the shared `{vram_reserve_mib}` value the scheduler keeps current.
 pub fn build_one(cfg: &Config, n: &str, m: &crate::config::Model, reserve: Arc<AtomicU64>) -> Arc<dyn RuntimeDriver> {
+    crate::logring::set_capacity(cfg.server.log_ring_lines);
     match (m.tier, m.driver) {
         (Tier::Remote, _) | (_, DriverKind::RemoteHttp) => Arc::new(remote::RemoteHttpDriver::new(n, m)),
         (_, DriverKind::Container) => Arc::new(container::ContainerDriver::from_config(cfg, n, m)),

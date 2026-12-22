@@ -183,7 +183,8 @@ async fn admin_token_protects_metrics_and_traffic() {
 
 #[tokio::test]
 async fn thousand_concurrent_requests_do_not_panic_and_are_all_counted() {
-    let rig = rig().await;
+    // 0 = no limit on ordinary requests (an explicit non-zero max_concurrency now queues them for a slot)
+    let rig = rig_with(&CFG.replace("max_concurrency = 2", "max_concurrency = 0")).await;
     let admin = serve_admin(&rig, None).await;
     assert_eq!(rig.chat("qwen", serde_json::json!({})).await.status(), 200); // warm
     let mut tasks = Vec::new();

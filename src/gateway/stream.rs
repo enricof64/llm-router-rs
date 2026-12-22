@@ -114,10 +114,10 @@ pub async fn route(
     let idle = Duration::from_secs(cfg.server.stream_idle_timeout_s.max(1));
     let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(16);
     // Fast path: the primary is Hot and (for ride aliases, which never swap) has a free slot. Nothing to wait for.
-    let fast = st
-        .sched
-        .backend(&resolved.backend)
-        .is_some_and(|b| b.state() == BackendState::Hot && (!resolved.ride || b.in_flight() < b.cfg().max_concurrency as usize));
+    let fast = st.sched.backend(&resolved.backend).is_some_and(|b| {
+        b.state() == BackendState::Hot
+            && (if resolved.ride { b.in_flight() < b.cfg().slots() } else { b.cfg().slot_limit().is_none_or(|l| b.in_flight() < l) })
+    });
     // Test mode never starts a model: skip the keep-alive path (it exists to wait for a start) so a cold model gets the plain 503.
     if fast || st.sched.test_mode_on() {
         return match dispatch(&st, &cfg, &headers, &v, path, &model, prio, est).await {
