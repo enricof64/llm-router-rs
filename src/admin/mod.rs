@@ -151,7 +151,7 @@ fn model_info(a: &Admin) -> Value {
             json!({
                 "tier": c.tier,
                 "capabilities": c.capabilities,
-                "max_concurrency": c.max_concurrency,
+                "max_concurrency": c.slots(),
                 "rideable": c.rideable,
                 "ttl_idle_s": c.ttl_idle_s,
                 "park": c.park.map(|p| format!("{p:?}").to_lowercase()),
@@ -340,7 +340,7 @@ async fn route_test(State(a): State<Admin>, Json(req): Json<RouteTest>) -> Respo
             if r.ride && !b.cfg().rideable {
                 reasons.push("backend is not rideable".into());
             }
-            if r.ride && b.in_flight() >= b.cfg().max_concurrency as usize {
+            if r.ride && b.in_flight() >= b.cfg().slots() {
                 reasons.push("ride request would wait for a free slot (no swap)".into());
             }
         } else if p.suppressed {

@@ -24,6 +24,9 @@ pub struct BackendReload {
     pub(super) removed: AtomicBool,
     /// Full new model config waiting for the next start of a running backend.
     pending: Mutex<Option<crate::config::Model>>,
+    /// A transaction targeting this backend is running: its model/driver are one immutable snapshot until it ends; reloads
+    /// only stage into `pending` (set and cleared under the state lock, see `Scheduler::hold_target`).
+    held: AtomicBool,
 }
 
 impl BackendReload {
@@ -32,6 +35,9 @@ impl BackendReload {
     }
     pub fn stale(&self) -> bool {
         self.pending.lock().unwrap().is_some()
+    }
+    pub(super) fn held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
     }
 }
 
@@ -308,6 +314,11 @@ impl Scheduler {
         let launch = helper || diff::launch_changed(&cur, m);
         // The state lock is held across the swap so a start (which sets Starting under the same lock) cannot interleave.
         let st = b.state.lock().unwrap();
+        if b.reload.held() {
+            // A transaction is planning/launching this backend with the config it started from: stage everything for the next one.
+            *b.reload.pending.lock().unwrap() = if *cur == *m && !helper { None } else { Some(m.clone()) };
+            return;
+        }
         let idle = matches!(*st, BackendState::Stopped | BackendState::Failed) && b.in_flight() == 0;
         let remote = m.tier == Tier::Remote && cur.tier == Tier::Remote;
         // Parked backends (Unloaded/Checkpointed/Sleeping) keep a live process: they count as running here, and
@@ -325,6 +336,33 @@ impl Scheduler {
             keep_launch_fields(&mut eff, &cur);
             *b.model.write().unwrap() = Arc::new(eff);
             *b.reload.pending.lock().unwrap() = Some(m.clone());
+        }
+    }
+
+    /// Start of a transaction for `b` (pool held): from now on reloads only stage. A stopped target takes its pending config
+    /// right away, so the whole plan (victims, dependencies, resource check) and the launch see the same one.
+    pub(super) fn hold_target(self: &Arc<Self>, b: &Arc<Backend>) -> TargetHold {
+        {
+            let _st = b.state.lock().unwrap();
+            b.reload.held.store(true, Ordering::SeqCst);
+        }
+        TargetHold { s: self.clone(), b: b.clone() }
+    }
+
+    /// End of the transaction: what was staged meanwhile applies as a reload would have (policy fields at once to a running
+    /// backend, everything to an idle one).
+    fn release_target(&self, b: &Arc<Backend>) {
+        let st = b.state.lock().unwrap();
+        b.reload.held.store(false, Ordering::SeqCst);
+        let Some(m) = b.reload.pending.lock().unwrap().clone() else { return };
+        if matches!(*st, BackendState::Stopped | BackendState::Failed) && b.in_flight() == 0 {
+            *b.driver.write().unwrap() = self.make_driver(&self.cfg.current(), &b.name, &m);
+            *b.model.write().unwrap() = Arc::new(m);
+            *b.reload.pending.lock().unwrap() = None;
+        } else {
+            let mut eff = m;
+            keep_launch_fields(&mut eff, &b.cfg());
+            *b.model.write().unwrap() = Arc::new(eff);
         }
     }
 
@@ -383,6 +421,18 @@ impl Scheduler {
             drop(_pool);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+}
+
+/// Held for the duration of a transaction on its target (see [`Scheduler::hold_target`]).
+pub(super) struct TargetHold {
+    s: Arc<Scheduler>,
+    b: Arc<Backend>,
+}
+
+impl Drop for TargetHold {
+    fn drop(&mut self) {
+        self.s.release_target(&self.b);
     }
 }
 

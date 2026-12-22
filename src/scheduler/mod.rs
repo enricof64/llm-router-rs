@@ -21,6 +21,8 @@ mod warmup;
 #[cfg(test)]
 mod audit2_tests;
 #[cfg(test)]
+mod hard5_tests;
+#[cfg(test)]
 mod harden_tests;
 
 pub use crate::config::Priority;
@@ -98,6 +100,17 @@ pub struct Backend {
     /// Hang detection (`hang.rs`): consecutive failed health probes and the alert flag. Never acted upon automatically.
     probe_fails: AtomicU32,
     unhealthy: AtomicBool,
+}
+
+/// Which slot limit an admission is held to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Slots {
+    /// None: the caller manages its own concurrency (warm-up, compat metadata).
+    Off,
+    /// `ride` requests: `max_concurrency` (unset = 1).
+    Ride,
+    /// Ordinary requests: only an explicit non-zero `max_concurrency`.
+    Ordinary,
 }
 
 pub enum Admit {
@@ -206,12 +219,22 @@ impl Backend {
 
     /// Atomic check-and-reserve: state is Hot and (if `enforce_slots`) a slot is free (ARCHITECTURE I3).
     pub fn try_admit(self: &Arc<Self>, enforce_slots: bool) -> Admit {
+        self.try_admit_slots(if enforce_slots { Slots::Ride } else { Slots::Off })
+    }
+
+    pub fn try_admit_slots(self: &Arc<Self>, slots: Slots) -> Admit {
         let st = self.state.lock().unwrap();
         // A removed backend takes no new work (the flag is set under this same lock, see `reload.rs`).
         if *st != BackendState::Hot || self.reload.removed() {
             return Admit::NotHot;
         }
-        if enforce_slots && self.in_flight.load(Ordering::SeqCst) >= self.cfg().max_concurrency as usize {
+        let cfg = self.cfg();
+        let limit = match slots {
+            Slots::Off => None,
+            Slots::Ride => Some(cfg.slots()),
+            Slots::Ordinary => cfg.slot_limit(),
+        };
+        if limit.is_some_and(|l| self.in_flight.load(Ordering::SeqCst) >= l) {
             return Admit::SlotsFull;
         }
         self.in_flight.fetch_add(1, Ordering::SeqCst);
@@ -221,12 +244,16 @@ impl Backend {
 
     /// Wait (up to `timeout`) for a free slot on a Hot backend. Used by `ride` aliases: never touches the swap path.
     pub async fn admit_wait(self: &Arc<Self>, enforce_slots: bool, timeout: Duration) -> Admit {
+        self.admit_wait_slots(if enforce_slots { Slots::Ride } else { Slots::Off }, timeout).await
+    }
+
+    pub async fn admit_wait_slots(self: &Arc<Self>, slots: Slots, timeout: Duration) -> Admit {
         let deadline = Instant::now() + timeout;
         loop {
             let fut = self.notify.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
-            match self.try_admit(enforce_slots) {
+            match self.try_admit_slots(slots) {
                 Admit::SlotsFull => {}
                 other => return other,
             }
@@ -288,6 +315,8 @@ pub struct Scheduler {
     home_busy: AtomicBool,
     /// (consecutive failed home restores, no restore attempt before this instant)
     home_backoff: Mutex<(u32, Option<Instant>)>,
+    /// Same, for housekeeping retries of residents whose restore failed (`restore_pool`).
+    restore_backoff: Mutex<(u32, Option<Instant>)>,
     /// Test mode (hold the pool), see `test_mode.rs`.
     test_mode: Mutex<Option<test_mode::TestModeState>>,
     /// Shared metrics/tracing handle (cheap clone); the gateway and admin API use the same one.
@@ -370,6 +399,7 @@ impl Scheduler {
             last_probe: Mutex::new(None),
             home_busy: AtomicBool::new(false),
             home_backoff: Mutex::new((0, None)),
+            restore_backoff: Mutex::new((0, None)),
             test_mode: Mutex::new(None),
             metrics: crate::metrics::Metrics::new(cfg_traffic),
         })
@@ -501,6 +531,8 @@ impl Scheduler {
                         if ok && !home {
                             let b = s.bk(&n);
                             let deadline = Instant::now() + Duration::from_millis(1500);
+                            // Waiters beyond an explicit slot limit queue for a slot after the transaction: not awaited here.
+                            let waiters = b.cfg().slot_limit().map_or(waiters, |l| waiters.min(l));
                             while b.claims.load(Ordering::SeqCst) < waiters && Instant::now() < deadline {
                                 tokio::time::sleep(Duration::from_millis(5)).await;
                             }
@@ -640,10 +672,19 @@ impl Scheduler {
                 self.metrics.note_joiner(name, req);
             }
             total += self.ensure_hot(name, prio).await?;
-            if let Admit::Admitted(g) = b.try_admit(false) {
-                b.claims.fetch_add(1, Ordering::SeqCst);
-                self.metrics.admission("admitted");
-                return Ok((g, total));
+            // An explicit `max_concurrency` holds ordinary requests too: wait (bounded) for a slot on the Hot backend. The wait
+            // never swaps; if the backend stopped being Hot meanwhile the loop makes it Hot again.
+            match b.admit_wait_slots(Slots::Ordinary, slot_wait).await {
+                Admit::Admitted(g) => {
+                    b.claims.fetch_add(1, Ordering::SeqCst);
+                    self.metrics.admission("admitted");
+                    return Ok((g, total));
+                }
+                Admit::SlotsFull => {
+                    self.metrics.admission("slots_full");
+                    return Err(SchedError::SlotsFull);
+                }
+                Admit::NotHot => {}
             }
         }
         Err(SchedError::Unstable(name.into()))
@@ -666,6 +707,15 @@ impl Scheduler {
         let t0 = Instant::now();
         let target = self.bk(name);
         target.claims.store(0, Ordering::SeqCst);
+        // One model/driver snapshot for the whole transaction: reloads stage from here on (reload.rs).
+        let _hold = self.hold_target(&target);
+        if matches!(target.state(), BackendState::Stopped | BackendState::Failed) {
+            self.apply_pending(&target);
+        } else if target.state().is_parked() && target.reload.stale() {
+            // A parked engine runs with the old launch config and is cold-started with the new one anyway: do it now, before planning.
+            self.stop_backend(&target).await?;
+            self.apply_pending(&target);
+        }
         let mut from: Vec<String> = self.select_victims(&target).iter().map(|v| v.name.clone()).collect();
         from.sort();
         let from = if from.is_empty() { "none".to_string() } else { from.join("+") };
@@ -734,7 +784,10 @@ impl Scheduler {
             }
             if v.cfg().tier == Tier::GpuResident {
                 v.suppressed.store(true, Ordering::SeqCst);
-                self.evicted.lock().unwrap().push(v.name.clone());
+                let mut ev = self.evicted.lock().unwrap();
+                if !ev.contains(&v.name) {
+                    ev.push(v.name.clone()); // a resident whose earlier restore failed is still listed
+                }
             }
             if v.cfg().evict_all {
                 left_evict_all = true;
@@ -744,12 +797,15 @@ impl Scheduler {
         // ---- everything after parking: any error must bring evicted residents back (no stranded suppression)
         let must_restore = !target.cfg().evict_all && (left_evict_all || !self.evicted.lock().unwrap().is_empty());
         tracing::debug!(%txn_id, phase = "start_backend", model = name, "transaction");
+        let restore_tried = AtomicBool::new(false);
         let res: TxnResult = if let Some(e) = park_err {
             Err(e)
         } else {
             async {
                 if must_restore {
-                    self.restore_residents().await;
+                    restore_tried.store(true, Ordering::SeqCst);
+                    // A resident that did not come back keeps its VRAM claim: the exclusive target does not start over it.
+                    self.restore_residents().await?;
                 }
                 self.recompute_reserve();
                 self.make_ram_room(&target).await;
@@ -759,7 +815,8 @@ impl Scheduler {
                         continue;
                     }
                     if db.state() != BackendState::Hot {
-                        self.start_backend(&db).await?;
+                        // Wakes a parked dependency (load/restore/sleep) instead of starting a second process over it.
+                        self.activate_backend(&db).await?;
                     }
                     // Engines that take all free VRAM at launch need their dependencies holding memory first (deps.rs).
                     self.wait_healthy(&target, &db).await?;
@@ -770,8 +827,8 @@ impl Scheduler {
             .await
         };
         ev.phase(name, "start");
-        if res.is_err() && !self.evicted.lock().unwrap().is_empty() {
-            self.restore_residents().await;
+        if res.is_err() && !restore_tried.load(Ordering::SeqCst) && !self.evicted.lock().unwrap().is_empty() {
+            let _ = self.restore_residents().await; // best effort: the transaction already failed; failures stay tracked
         }
         if res.is_ok() {
             self.last_swap_ms.store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -866,9 +923,13 @@ impl Scheduler {
         }
     }
 
-    async fn restore_residents(self: &Arc<Self>) {
+    /// Bring evicted residents back. Every one is attempted; the first failure is returned so the caller never launches an
+    /// exclusive model over VRAM a resident still needs. A resident that failed to start or to become healthy stays in
+    /// `evicted` (retried by the next restore), one that came back (or was removed from the config) leaves it.
+    async fn restore_residents(self: &Arc<Self>) -> TxnResult {
         let evicted: Vec<String> = self.evicted.lock().unwrap().clone();
         let cfg = self.cfg.current();
+        let mut first_err: Option<SchedError> = None;
         // restore_order first (evicted residents, plus remote services with a health probe: they are waited for in
         // place), then any other evicted resident.
         let mut order: Vec<String> = cfg
@@ -898,26 +959,31 @@ impl Scheduler {
                 self.evicted.lock().unwrap().retain(|x| x != &n);
                 continue;
             }
-            match self.start_backend(&b).await {
-                // each step waits for real readiness before the next one (a no-op for engines whose start already did)
-                Ok(()) => {
-                    if let Err(e) = self.wait_healthy(&b, &b).await {
-                        tracing::error!(model = %n, "resident restore: {e}");
-                    }
-                }
+            // A resident that already started but never became healthy is only waited for again: restarting a running
+            // engine would kill it.
+            let started = if b.state() == BackendState::Hot { Ok(()) } else { self.start_backend(&b).await };
+            // each step waits for real readiness before the next one (a no-op for engines whose start already did)
+            let r = match started {
+                Ok(()) => self.wait_healthy(&b, &b).await,
+                Err(e) => Err(e),
+            };
+            match r {
+                Ok(()) => self.evicted.lock().unwrap().retain(|x| x != &n),
                 Err(e) => {
-                    tracing::error!(model = %n, "resident restore failed: {e}");
-                    // stays Failed; will be retried on next ensure_hot
+                    tracing::error!(model = %n, "resident restore failed (kept for retry): {e}");
+                    first_err.get_or_insert(e);
                 }
             }
-            self.evicted.lock().unwrap().retain(|x| x != &n);
         }
+        first_err.map_or(Ok(()), Err)
     }
 
     async fn start_backend(self: &Arc<Self>, b: &Arc<Backend>) -> TxnResult {
         b.bump_epoch();
         b.set_state(BackendState::Starting);
-        self.apply_pending(b); // a config reload staged launch changes for this backend: they apply now
+        if !b.reload.held() {
+            self.apply_pending(b); // a config reload staged launch changes for this backend: they apply now
+        }
         let to = Duration::from_secs(b.cfg().ready_timeout_s.max(1) + 5);
         match tokio::time::timeout(to, b.driver().start()).await {
             Ok(Ok(())) => {
@@ -950,24 +1016,42 @@ impl Scheduler {
         }
     }
 
+    /// A requirement the model declares but that cannot be measured is a failure, never an approval: an unreadable GPU
+    /// monitor, a configured GPU that is not in the measurement, an unreadable RAM budget. A model that declares nothing
+    /// on a resource is never blocked by its monitor. A `min_free_mib` id with no `[[hardware.gpus]]` entry has no device
+    /// to look up (hosts without a GPU map, mock setups): it is skipped with a warning, as before.
     fn check_resources(&self, t: &Backend) -> TxnResult {
-        if !t.cfg().min_free_mib.is_empty() {
-            if let Ok(gpus) = self.hw.gpus() {
-                for (gid, min) in &t.cfg().min_free_mib {
-                    let uuid = self.cfg.current().hardware.gpus.iter().find(|g| &g.id == gid).map(|g| g.uuid.clone());
-                    if let Some(g) = uuid.and_then(|u| gpus.iter().find(|x| x.uuid == u)) {
-                        if g.free_mib < *min {
-                            return Err(SchedError::Insufficient(format!("{gid}: free {} MiB < required {min} MiB", g.free_mib)));
-                        }
+        let tcfg = t.cfg();
+        if !tcfg.min_free_mib.is_empty() {
+            let cfg = self.cfg.current();
+            let mapped: Vec<(&String, &u64, &str)> = tcfg
+                .min_free_mib
+                .iter()
+                .filter_map(|(gid, min)| match cfg.hardware.gpus.iter().find(|g| &g.id == gid) {
+                    Some(g) => Some((gid, min, g.uuid.as_str())),
+                    None => {
+                        tracing::warn!(model = %t.name, gpu = %gid, "min_free_mib names a GPU with no [[hardware.gpus]] entry: not checked");
+                        None
+                    }
+                })
+                .collect();
+            if !mapped.is_empty() {
+                let gpus = self.hw.gpus().map_err(|e| SchedError::Insufficient(format!("GPU monitoring failed: {e}")))?;
+                for (gid, min, uuid) in mapped {
+                    let Some(g) = gpus.iter().find(|x| x.uuid == uuid) else {
+                        return Err(SchedError::Insufficient(format!("{gid}: GPU {uuid} not found by the monitor")));
+                    };
+                    if g.free_mib < *min {
+                        return Err(SchedError::Insufficient(format!("{gid}: free {} MiB < required {min} MiB", g.free_mib)));
                     }
                 }
             }
         }
-        if t.cfg().host_ram_mib > 0 {
-            if let Ok(b) = self.hw.mem_budget_mib() {
-                if b < t.cfg().host_ram_mib + self.cfg.current().hardware.ram_safety_margin_mib {
-                    return Err(SchedError::Insufficient(format!("host RAM budget {b} MiB < {} + margin", t.cfg().host_ram_mib)));
-                }
+        if tcfg.host_ram_mib > 0 {
+            let b = self.hw.mem_budget_mib().map_err(|e| SchedError::Insufficient(format!("host RAM monitoring failed: {e}")))?;
+            let need = tcfg.host_ram_mib.checked_add(self.cfg.current().hardware.ram_safety_margin_mib);
+            if need.is_none_or(|n| b < n) {
+                return Err(SchedError::Insufficient(format!("host RAM budget {b} MiB < {} + margin", tcfg.host_ram_mib)));
             }
         }
         Ok(())
@@ -1249,7 +1333,7 @@ impl crate::resolver::PoolView for Scheduler {
         self.backend(m).map(|b| b.state()).unwrap_or(BackendState::Stopped)
     }
     fn free_slot(&self, m: &str) -> bool {
-        self.backend(m).map(|b| b.in_flight() < b.cfg().max_concurrency as usize).unwrap_or(false)
+        self.backend(m).map(|b| b.in_flight() < b.cfg().slots()).unwrap_or(false)
     }
     fn hot_exclusive(&self) -> Vec<String> {
         // A model removed by a reload keeps running until drained but takes no new traffic.
