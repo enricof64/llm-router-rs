@@ -270,6 +270,9 @@ async fn prepare(st: &AppState, cfg: &Config, cand: &str, prio: Priority, ride: 
             r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
             Err(Prep::Fail(r))
         }
+        Err(e @ crate::scheduler::SchedError::PoolBusy) => {
+            Err(Prep::Fail(err(StatusCode::SERVICE_UNAVAILABLE, "pool_busy", format!("{cand} could not be started: {e}"))))
+        }
         Err(e) => Err(Prep::Fail(err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", e))),
     }
 }

@@ -38,6 +38,7 @@ impl Scheduler {
             return;
         }
         self.sync_sleeping().await;
+        self.health_probe_tick().await;
         // Test mode holds the pool: no idle parking, no restore of residents or the home model (ARCHITECTURE §12).
         if self.test_mode_on() {
             return;
@@ -77,6 +78,9 @@ impl Scheduler {
             }
             // Never wait for the pool: a running transaction means the model is (or is about to be) wanted.
             let Ok(_pool) = self.pool.try_lock() else { continue };
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
             if !self.txns.lock().unwrap().is_empty() || self.interactive_pending.load(Ordering::SeqCst) > 0 {
                 continue;
             }
@@ -84,7 +88,9 @@ impl Scheduler {
                 continue;
             }
             tracing::info!(model = %b.name, idle_s = b.cfg().ttl_idle_s, "idle TTL reached, parking");
-            self.park_victim(&b).await;
+            if let Err(e) = self.park_victim(&b).await {
+                tracing::warn!(model = %b.name, "idle park failed: {e}");
+            }
         }
     }
 

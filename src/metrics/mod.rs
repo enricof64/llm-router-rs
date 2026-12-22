@@ -398,6 +398,10 @@ impl Metrics {
         for b in &bs {
             let _ = writeln!(o, "{pre}in_flight{{backend=\"{}\"}} {}", esc(&b.name), b.in_flight());
         }
+        header(&mut o, &format!("{pre}backend_unhealthy"), "1 while a Hot backend keeps failing its health probes (alert only).", "gauge");
+        for b in &bs {
+            let _ = writeln!(o, "{pre}backend_unhealthy{{model=\"{}\"}} {}", esc(&b.name), u8::from(b.is_unhealthy()));
+        }
         header(&mut o, &format!("{pre}backend_state"), "One-hot backend state.", "gauge");
         const STATES: [BackendState; 9] = [
             BackendState::Stopped,

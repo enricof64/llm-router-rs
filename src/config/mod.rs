@@ -211,6 +211,18 @@ pub struct SchedulerCfg {
     /// it fails without starting the target. A model's own `dependency_ready_timeout_s` wins.
     #[serde(default = "d_dep_ready")]
     pub dependency_ready_timeout_s: u64,
+    /// Hang detection: probe each Hot local backend this often (seconds, 0 = off). Alert only, never restarts anything.
+    #[serde(default = "d_probe_interval")]
+    pub health_probe_interval_s: u64,
+    /// Consecutive failed probes before a Hot backend is flagged `unhealthy`.
+    #[serde(default = "d_probe_failures")]
+    pub health_probe_failures: u32,
+}
+fn d_probe_interval() -> u64 {
+    15
+}
+fn d_probe_failures() -> u32 {
+    3
 }
 fn d_test_ttl() -> u64 {
     14_400
@@ -231,6 +243,8 @@ impl Default for SchedulerCfg {
             test_mode_default_ttl_s: d_test_ttl(),
             test_mode_restart_crashed: false,
             dependency_ready_timeout_s: d_dep_ready(),
+            health_probe_interval_s: d_probe_interval(),
+            health_probe_failures: d_probe_failures(),
         }
     }
 }

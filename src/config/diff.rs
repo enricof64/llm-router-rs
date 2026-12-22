@@ -207,7 +207,9 @@ pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
             restore_order,
             test_mode_default_ttl_s,
             test_mode_restart_crashed,
-            dependency_ready_timeout_s
+            dependency_ready_timeout_s,
+            health_probe_interval_s,
+            health_probe_failures
         ]
     );
     d.server_changed = changed_fields!(

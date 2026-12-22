@@ -31,6 +31,10 @@ pub struct MockDriver {
     caps: Mutex<DriverCaps>,
     inject: Mutex<HashMap<&'static str, VecDeque<Inject>>>,
     crashed: tokio::sync::Notify,
+    fail_stop: AtomicBool,
+    unresponsive: AtomicBool,
+    health_delay_ms: AtomicU64,
+    stop_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl MockDriver {
@@ -47,6 +51,10 @@ impl MockDriver {
             caps: Mutex::new(DriverCaps::default()),
             inject: Mutex::new(HashMap::new()),
             crashed: tokio::sync::Notify::new(),
+            fail_stop: AtomicBool::new(false),
+            unresponsive: AtomicBool::new(false),
+            health_delay_ms: AtomicU64::new(0),
+            stop_gate: Mutex::new(None),
         }
     }
     pub fn with_start_delay(self, d: Duration) -> Self {
@@ -58,6 +66,31 @@ impl MockDriver {
     }
     pub fn set_fail_start(&self, v: bool) {
         self.fail_start.store(v, Ordering::SeqCst);
+    }
+    /// `stop()` fails (the process is left running), like a helper that rejects or times out `/stop`.
+    pub fn set_fail_stop(&self, v: bool) {
+        self.fail_stop.store(v, Ordering::SeqCst);
+    }
+    /// `health()` reports `Down` while the process is still up (a hung engine).
+    pub fn set_unresponsive(&self, v: bool) {
+        self.unresponsive.store(v, Ordering::SeqCst);
+    }
+    /// `health()` answers only after this long (a slow probe).
+    pub fn set_health_delay(&self, d: Duration) {
+        self.health_delay_ms.store(d.as_millis() as u64, Ordering::SeqCst);
+    }
+    /// The next `stop()` calls log `stop:<name>` and then block until [`release_stop`](Self::release_stop).
+    pub fn arm_stop_gate(&self) {
+        *self.stop_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+    pub fn release_stop(&self) {
+        if let Some(g) = self.stop_gate.lock().unwrap().take() {
+            g.add_permits(1 << 20);
+        }
+    }
+    /// Whether the simulated engine process is running.
+    pub fn is_up(&self) -> bool {
+        self.up.load(Ordering::SeqCst)
     }
     /// Which park operations this mock claims to support (default: none, like a plain process).
     pub fn set_caps(&self, unload: bool, checkpoint: bool, sleep: bool) {
@@ -113,6 +146,14 @@ impl RuntimeDriver for MockDriver {
     }
     async fn stop(&self) -> DriverResult<()> {
         self.ev("stop");
+        let gate = self.stop_gate.lock().unwrap().clone();
+        if let Some(g) = gate {
+            let _ = g.acquire().await;
+        }
+        if self.fail_stop.load(Ordering::SeqCst) {
+            self.ev("stop_failed");
+            return Err(DriverError::Failed("mock stop failure".into()));
+        }
         self.up.store(false, Ordering::SeqCst);
         self.parked.store(NOT_PARKED, Ordering::SeqCst);
         Ok(())
@@ -130,6 +171,13 @@ impl RuntimeDriver for MockDriver {
         self.op("restore", NOT_PARKED, CHECKPOINTED)
     }
     async fn health(&self) -> Health {
+        let delay = self.health_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if self.unresponsive.load(Ordering::SeqCst) {
+            return Health::Down("unresponsive".into());
+        }
         if !self.up.load(Ordering::SeqCst) {
             Health::Down("stopped".into())
         } else if self.parked.load(Ordering::SeqCst) != NOT_PARKED {

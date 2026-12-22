@@ -21,7 +21,7 @@ pub type DriverFactory = Arc<DriverFactoryFn>;
 /// Per-backend reload bookkeeping.
 #[derive(Default)]
 pub struct BackendReload {
-    removed: AtomicBool,
+    pub(super) removed: AtomicBool,
     /// Full new model config waiting for the next start of a running backend.
     pending: Mutex<Option<crate::config::Model>>,
 }
@@ -224,7 +224,7 @@ impl Scheduler {
 
     /// Infallible once the config is validated. Order matters: models are added to the pool *before* the snapshot is
     /// swapped (nothing resolves to an unknown backend) and removed ones are flagged *after* it.
-    fn apply_config(self: &Arc<Self>, new: Arc<Config>, text: &str) -> ReloadReport {
+    pub(super) fn apply_config(self: &Arc<Self>, new: Arc<Config>, text: &str) -> ReloadReport {
         let old = self.cfg.current();
         let d = diff::diff(&old, &new);
         let mut rep = ReloadReport { applied: true, ..Default::default() };
@@ -253,7 +253,12 @@ impl Scheduler {
         // 3. removed models: flagged, then stopped when idle
         let mut removed = Vec::new();
         for b in self.all_backends() {
-            if !new.models.contains_key(&b.name) && !b.reload.removed.swap(true, Ordering::SeqCst) {
+            // Under the state lock: `try_admit` reads the flag under the same lock, so admission closes atomically with it.
+            let newly_removed = !new.models.contains_key(&b.name) && {
+                let _st = b.state.lock().unwrap();
+                !b.reload.removed.swap(true, Ordering::SeqCst)
+            };
+            if newly_removed {
                 removed.push(b.name.clone());
                 let s = self.clone();
                 tokio::spawn(async move { s.retire(b).await });
@@ -339,16 +344,18 @@ impl Scheduler {
                 return;
             }
             let resident = matches!(b.cfg().tier, Tier::GpuResident | Tier::AlwaysOnCpu);
-            let _pool = self.pool.lock().await;
-            if !b.reload.removed() {
+            let Ok(_pool) = self.lock_pool().await else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            if !b.reload.removed() || self.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
             // Parked-but-alive states (unloaded/sleeping/...) have nothing in flight: stop them straight away.
             if !matches!(b.state(), BackendState::Hot | BackendState::Starting | BackendState::Draining | BackendState::Stopping) {
-                b.bump_epoch();
-                b.set_state(BackendState::Stopping);
-                let _ = b.driver().stop().await;
-                b.set_state(BackendState::Stopped);
+                if let Err(e) = self.stop_backend(&b).await {
+                    tracing::error!(model = %b.name, "removed model could not be stopped: {e}");
+                }
                 return;
             }
             // Residents are never made to wait in a drain queue: they are stopped only at the exact moment nothing uses them.
@@ -363,11 +370,10 @@ impl Scheduler {
                 ok
             };
             if idle {
-                tracing::info!(model = %b.name, "model removed by reload: stopped (idle)");
-                b.bump_epoch();
-                b.set_state(BackendState::Stopping);
-                let _ = b.driver().stop().await;
-                b.set_state(BackendState::Stopped);
+                tracing::info!(model = %b.name, "model removed by reload: stopping (idle)");
+                if let Err(e) = self.stop_backend(&b).await {
+                    tracing::error!(model = %b.name, "removed model could not be stopped: {e}");
+                }
                 return;
             }
             drop(_pool);
