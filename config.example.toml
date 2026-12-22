@@ -348,6 +348,15 @@ upstream_model = "anthropic/claude-sonnet-4.5"     # placeholder id
 # daily_request_cap = 500               # rolling 24 h; over it: skipped as a fallback, 429 daily_cap_exceeded as primary
 # block_background = true               # X-Priority: background is never sent here (403 background_blocked if nothing else answers)
 
+# A remote or local engine that only speaks chat/completions: `/v1/responses` is translated for it (request -> chat, reply and SSE
+# stream -> Responses events; function tools and function calls included; no previous_response_id, hosted tools are dropped).
+# [models.chat-only-engine]
+# tier = "remote"
+# driver = "remote_http"
+# base_url = "http://engine.internal:8000/v1"
+# upstream_model = "some-chat-model"
+# api = "chat_only"
+
 # --------------------------------------------------------------------------
 # audio pipeline (ARCHITECTURE "Audio pipeline"): the work a speech proxy in front of STT/TTS engines normally does.
 # Names are placeholders: stt-main / stt-fallback / tts-main / tts-fallback.

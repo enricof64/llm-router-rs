@@ -8,7 +8,8 @@
 //!
 //! Idle policy: a session with no text/binary frame in either direction for `server.ws_idle_timeout_s` is closed (1001);
 //! pings go to both peers every half of that, so intermediaries keep the connection open but pongs do not count as traffic.
-//! Upstream `wss://` needs a TLS connector this build does not include: use `ws://` (plain, local) engines.
+//! Upstream `wss://` (an engine `base_url` starting with `https://`) uses rustls with the webpki root set; a private CA is not
+//! configurable yet (see ARCHITECTURE §20).
 use super::upload::rec;
 use super::{AppState, Attempt, Prep, authorize, err, prepare, priority, req_id, resolve_err};
 use crate::resolver::RouteCtx;
@@ -144,7 +145,16 @@ async fn connect_upstream(att: &Attempt, path: &str, query: &str) -> Result<Upst
             req.headers_mut().insert(k, v);
         }
     }
-    match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(req)).await {
+    connect_with(req, None).await
+}
+
+/// Connect with an optional explicit TLS connector (None: tokio-tungstenite's default, rustls + webpki roots for `wss://`).
+async fn connect_with(
+    req: tokio_tungstenite::tungstenite::http::Request<()>,
+    connector: Option<tokio_tungstenite::Connector>,
+) -> Result<Upstream, String> {
+    match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async_tls_with_config(req, None, false, connector)).await
+    {
         Ok(Ok((s, _))) => Ok(s),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("connect timeout".into()),
@@ -307,5 +317,98 @@ mod tests {
         q.insert("language".to_string(), "it".to_string());
         q.insert("voice".to_string(), "a b&c".to_string());
         assert_eq!(upstream_query(&q, "real/model"), "model=real%2Fmodel&language=it&voice=a%20b%26c");
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use std::sync::Arc;
+
+    /// One throw-away self-signed certificate for 127.0.0.1 per test process: (certificate PEM, private key PEM).
+    fn test_cert() -> &'static (String, String) {
+        static C: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+        C.get_or_init(|| {
+            let k = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+            (k.cert.pem(), k.key_pair.serialize_pem())
+        })
+    }
+
+    #[allow(deprecated)] // the plain ring provider is what the rest of the build (reqwest) uses
+    fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(rustls::crypto::ring::default_provider())
+    }
+
+    /// A local TLS WebSocket echo server (self-signed certificate for 127.0.0.1). Returns its port.
+    async fn tls_echo() -> u16 {
+        let cert = CertificateDer::from_pem_slice(test_cert().0.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(test_cert().1.as_bytes()).unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = l.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else { return };
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else { return };
+                    while let Some(Ok(m)) = ws.next().await {
+                        if m.is_text() || m.is_binary() {
+                            let _ = ws.send(m).await;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn client_cfg(trust_test_cert: bool) -> tokio_tungstenite::Connector {
+        let mut roots = rustls::RootCertStore::empty();
+        if trust_test_cert {
+            roots.add(CertificateDer::from_pem_slice(test_cert().0.as_bytes()).unwrap()).unwrap();
+        }
+        tokio_tungstenite::Connector::Rustls(Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ))
+    }
+
+    fn req(port: u16) -> tokio_tungstenite::tungstenite::http::Request<()> {
+        format!("wss://127.0.0.1:{port}/realtime?model=m").into_client_request().unwrap()
+    }
+
+    #[tokio::test]
+    async fn wss_upstream_handshakes_and_relays_when_the_certificate_is_trusted() {
+        let port = tls_echo().await;
+        let mut up = connect_with(req(port), Some(client_cfg(true))).await.expect("wss handshake");
+        up.send(UMsg::text("ping-over-tls")).await.unwrap();
+        let m = tokio::time::timeout(Duration::from_secs(5), up.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(m.into_text().unwrap().as_str(), "ping-over-tls");
+    }
+
+    #[tokio::test]
+    async fn wss_upstream_with_an_untrusted_certificate_is_refused_by_default_roots() {
+        let port = tls_echo().await;
+        // The default connector (webpki roots only) must reject the self-signed test certificate: proves TLS is really compiled in
+        // and verified, rather than "TLS support not compiled in" or an unverified connection.
+        let e = connect_with(req(port), None).await.expect_err("self-signed certificate must be refused");
+        assert!(!e.contains("not compiled"), "TLS connector missing: {e}");
+        assert!(
+            e.to_lowercase().contains("certificate") || e.to_lowercase().contains("tls") || e.to_lowercase().contains("unknown"),
+            "{e}"
+        );
+        let e2 = connect_with(req(port), Some(client_cfg(false))).await.expect_err("empty root store must refuse");
+        assert!(!e2.is_empty());
     }
 }
