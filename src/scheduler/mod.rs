@@ -901,19 +901,35 @@ impl Scheduler {
                 }
                 self.recompute_reserve();
                 self.make_ram_room(&target).await;
-                for d in &target.cfg().depends_on {
-                    let db = self.bk(d);
-                    if db.suppressed.load(Ordering::SeqCst) {
-                        continue;
+                let was_parked = target.state().is_parked();
+                let pre: TxnResult = async {
+                    for d in &target.cfg().depends_on {
+                        let db = self.bk(d);
+                        if db.suppressed.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        if db.state() != BackendState::Hot {
+                            // Wakes a parked dependency (load/restore/sleep) instead of starting a second process over it.
+                            self.activate_backend(&db).await?;
+                        }
+                        // Engines that take all free VRAM at launch need their dependencies holding memory first (deps.rs).
+                        self.wait_healthy(&target, &db).await?;
                     }
-                    if db.state() != BackendState::Hot {
-                        // Wakes a parked dependency (load/restore/sleep) instead of starting a second process over it.
-                        self.activate_backend(&db).await?;
-                    }
-                    // Engines that take all free VRAM at launch need their dependencies holding memory first (deps.rs).
-                    self.wait_healthy(&target, &db).await?;
+                    self.wait_resources(&target, !victims.is_empty()).await
                 }
-                self.wait_resources(&target, !victims.is_empty()).await?;
+                .await;
+                if let Err(e) = pre {
+                    if !(was_parked && target.state().is_parked()) {
+                        return Err(e);
+                    }
+                    // Never leave a parked target wedged: every later request would hit the same wall. Drop the park
+                    // (stop) and retry as a plain cold start, which reclaims retained RAM and checks its full footprint.
+                    tracing::warn!(model = name, "wake preconditions failed ({e}): stopping the parked backend for a cold start");
+                    self.metrics.events().park_fallback(&target.name, &format!("wake preconditions failed ({e}): cold start"));
+                    self.stop_backend(&target).await?;
+                    self.make_ram_room(&target).await;
+                    self.wait_resources(&target, true).await?;
+                }
                 self.activate_backend(&target).await
             }
             .await
@@ -1198,7 +1214,8 @@ impl Scheduler {
                 }
             }
         }
-        if tcfg.host_ram_mib > 0 {
+        // A Sleeping engine already holds its RSS (the live budget excludes it): waking it needs no host RAM again.
+        if tcfg.host_ram_mib > 0 && t.state() != BackendState::Sleeping {
             let b = self.hw.mem_budget_mib().map_err(|e| SchedError::Insufficient(format!("host RAM monitoring failed: {e}")))?;
             let need = tcfg.host_ram_mib.checked_add(self.cfg.current().hardware.ram_safety_margin_mib);
             if need.is_none_or(|n| b < n) {
