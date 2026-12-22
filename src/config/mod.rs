@@ -369,6 +369,10 @@ pub struct Model {
     #[serde(default = "d_true")]
     pub listed: bool,
     pub health_path: Option<String>,
+    /// Optional per-slot stats of the engine (e.g. `/slots`), polled while the model is Hot (local tiers only) and shown in
+    /// `/admin/api/status` and as `vram_router_engine_slot*` gauges. Default off. Relative to the engine origin (base URL minus `/v1`).
+    #[serde(default)]
+    pub slots_stats_path: Option<String>,
     /// Per-request timeout of the HTTP health probe (`health_path`) of every driver, seconds.
     #[serde(default = "d_health_timeout")]
     pub health_timeout_s: u64,

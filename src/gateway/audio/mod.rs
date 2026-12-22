@@ -213,7 +213,8 @@ pub(crate) async fn speech(State(st): State<AppState>, headers: HeaderMap, body:
     };
     let cfg = st.cfg.current();
     let prio = priority(&headers);
-    let tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
+    let mut tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
+    tr.set_session(super::session::effective(&headers, Some(&v)).as_deref());
     if let Some(r) = authorize(&cfg, &headers, &model) {
         return fail(tr, r);
     }
@@ -240,7 +241,7 @@ pub(crate) async fn speech(State(st): State<AppState>, headers: HeaderMap, body:
         if let Some((k, val)) = &att.ep.auth_header {
             rb = rb.header(k, val);
         }
-        Ok(super::headers::forward_request_headers(rb, &headers))
+        Ok(super::session::forward(super::headers::forward_request_headers(rb, &headers), &headers, m.tier != crate::config::Tier::Remote))
     };
     match run_candidates(&st, &cfg, &headers, prio, &resolved, &|_| 0.0, &mut build).await {
         Ok(w) => {
@@ -342,7 +343,7 @@ pub(super) async fn stt_buffered(
         if let Some((k, val)) = &att.ep.auth_header {
             rb = rb.header(k, val);
         }
-        Ok(super::headers::forward_request_headers(rb, &headers))
+        Ok(super::session::forward(super::headers::forward_request_headers(rb, &headers), &headers, m.tier != crate::config::Tier::Remote))
     };
     match run_candidates(&st, &cfg, &headers, prio, &resolved, &secs_for, &mut build).await {
         Ok(w) => {

@@ -341,7 +341,8 @@ async fn stream_upload(
         return r;
     }
     let prio = priority(&headers);
-    let tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
+    let mut tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
+    tr.set_session(super::session::effective(&headers, None).as_deref());
     let resolver = crate::resolver::Resolver::new(cfg.clone());
     let mut resolved = match resolver.resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
         Ok(r) => r,
@@ -428,9 +429,9 @@ async fn stream_upload(
         counted.held = 0;
         CURRENT.fetch_sub(n, Ordering::SeqCst);
     }
-    let mut rb = super::headers::forward_request_headers(st.http.post(format!("{}/audio/transcriptions", att.ep.base_url)), &headers)
-        .header(header::CONTENT_TYPE, content_type)
-        .body(reqwest::Body::wrap_stream(counted));
+    let local = super::backend_is_local(&st, &att.backend);
+    let mut rb = super::headers::forward_request_headers(st.http.post(format!("{}/audio/transcriptions", att.ep.base_url)), &headers);
+    rb = super::session::forward(rb, &headers, local).header(header::CONTENT_TYPE, content_type).body(reqwest::Body::wrap_stream(counted));
     if let Some(n) = new_len {
         rb = rb.header(header::CONTENT_LENGTH, n);
     }

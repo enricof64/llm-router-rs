@@ -115,6 +115,7 @@ pub fn model_fields_changed(a: &Model, b: &Model) -> Vec<String> {
             depends_on,
             listed,
             health_path,
+            slots_stats_path,
             health_timeout_s,
             dependency_ready_timeout_s,
             gpus,

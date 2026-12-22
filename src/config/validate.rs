@@ -59,6 +59,9 @@ impl Config {
             } else if m.tier == Tier::Remote && m.ready_json.is_some() {
                 e.push(format!("model {n}: ready_json needs health_path"));
             }
+            if m.slots_stats_path.as_deref().is_some_and(|p| !p.starts_with('/')) {
+                e.push(format!("model {n}: slots_stats_path must start with /"));
+            }
             if !(1..=60).contains(&m.health_timeout_s) {
                 e.push(format!("model {n}: health_timeout_s must be 1..=60"));
             }

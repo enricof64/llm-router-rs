@@ -80,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
     tracing::info!(listen = %cfg.server.listen, admin = %cfg.server.admin_listen, "vram-router up");
+    vram_router::slotstats::spawn(sched.clone(), metrics.clone());
     let boot = sched.clone();
     // Housekeeping (idle TTL, home restore) only starts once boot has brought the residents up.
     tokio::spawn(async move {

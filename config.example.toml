@@ -99,6 +99,7 @@ health_probe_failures = 3                # consecutive failed probes before a ba
 # container = "speech"                    # alias in the helper's allow-list
 # base_url = "http://speech-engine:8000/v1"
 # health_path = "/health"
+# slots_stats_path = "/slots"            # optional (default off): poll the engine's per-slot view while Hot (local tiers only) -> vram_router_engine_slots*, /admin/api/status "slots"
 # upstream_model = "speech"
 # reserved_vram_mib = { gpu1 = 2048 }
 # autostart = true

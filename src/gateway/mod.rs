@@ -6,6 +6,7 @@ pub mod guards;
 pub mod headers;
 pub mod responses;
 pub mod rewrite;
+pub mod session;
 pub mod stream;
 pub mod upload;
 pub mod ws;
@@ -100,8 +101,8 @@ async fn request_id(State(st): State<AppState>, mut req: axum::extract::Request,
     let hv = HeaderValue::from_str(&id).unwrap();
     // Per-key metrics labels (`metrics.per_key_labels`): the configured key NAME of the bearer token, or `none`. Never the token.
     let key = st.cfg.current();
-    let key =
-        key.metrics.per_key_labels.then(|| find_key(&key, req.headers()).map(|(k, _)| k.name.clone()).unwrap_or_else(|| "none".into()));
+    let key_name = find_key(&key, req.headers()).map(|(k, _)| k.name.clone()).unwrap_or_else(|| "none".into());
+    let key = key.metrics.per_key_labels.then(|| key_name.clone());
     req.headers_mut().insert("x-request-id", hv.clone());
     // Trusted-internal marker: only the compat listener's middleware sets the request extension; a client-sent header is dropped.
     req.headers_mut().remove(TRUSTED_HDR);
@@ -109,6 +110,7 @@ async fn request_id(State(st): State<AppState>, mut req: axum::extract::Request,
         req.headers_mut().insert(TRUSTED_HDR, HeaderValue::from_static("1"));
     }
     let run = next.run(req).instrument(tracing::info_span!("request", request_id = %id));
+    let run = crate::metrics::REQUEST_KEY_NAME.scope(key_name, run);
     let mut resp = match key {
         Some(k) => crate::metrics::REQUEST_KEY.scope(k, run).await,
         None => run.await,
@@ -398,6 +400,7 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
     }
     let prio = priority(&headers);
     let mut tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
+    tr.set_session(session::effective(&headers, Some(&v)).as_deref());
     if let Some(r) = authorize(&cfg, &headers, &model) {
         return fail(tr, r);
     }
@@ -513,6 +516,7 @@ async fn dispatch(
                 rb = rb.header(k, val);
             }
             rb = headers::forward_request_headers(rb, headers);
+            rb = session::forward(rb, headers, backend_is_local(st, &cand));
             // Total timeout for non-streaming requests only (streams have per-phase idle timeouts).
             if cfg.server.request_timeout_s > 0 && !stream::wants_stream(path, v) {
                 rb = rb.timeout(Duration::from_secs(cfg.server.request_timeout_s));
@@ -550,6 +554,11 @@ async fn dispatch(
         }
     }
     Err(last)
+}
+
+/// Session headers go to local engines only: a `tier = "remote"` model is another party's server.
+fn backend_is_local(st: &AppState, backend: &str) -> bool {
+    st.sched.backend(backend).is_some_and(|b| b.cfg().tier != crate::config::Tier::Remote)
 }
 
 /// Gateway policy: chat/completions requests of config models without any output cap get `server.default_max_tokens`.
@@ -611,7 +620,8 @@ pub(crate) async fn transcriptions_buffered(st: AppState, headers: HeaderMap, mu
         return err(StatusCode::BAD_REQUEST, "missing_model", "multipart has no `model` field");
     };
     let prio = priority(&headers);
-    let tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
+    let mut tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
+    tr.set_session(session::effective(&headers, None).as_deref());
     if let Some(r) = authorize(&cfg, &headers, &model) {
         return fail(tr, r);
     }
