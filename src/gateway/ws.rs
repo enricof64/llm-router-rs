@@ -68,6 +68,7 @@ async fn ws_route(
     }
     let prio = priority(&headers);
     let mut tr = st.metrics.begin(req_id(&headers).to_string(), &super::alias_label(&cfg, &model), prio.label());
+    tr.set_session(super::session::effective(&headers, None).as_deref());
     let resolved = match crate::resolver::Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
         Ok(r) => r,
         Err(e) => return rec(tr, resolve_err(e)),
@@ -86,7 +87,8 @@ async fn ws_route(
             }
             Err(Prep::Retry) => continue,
         };
-        match connect_upstream(&att, path, &upstream_query(&q, &att.upstream_model)).await {
+        let local = super::backend_is_local(&st, &att.backend);
+        match connect_upstream(&att, path, &upstream_query(&q, &att.upstream_model), &headers, local).await {
             Ok(up) => {
                 let Attempt { backend, swap_ms, guard, queue_ms, .. } = att;
                 let idle = Duration::from_secs(cfg.server.ws_idle_timeout_s.max(1));
@@ -139,8 +141,16 @@ fn upstream_query(q: &HashMap<String, String>, upstream_model: &str) -> String {
     out
 }
 
-async fn connect_upstream(att: &Attempt, path: &str, query: &str) -> Result<Upstream, String> {
+async fn connect_upstream(att: &Attempt, path: &str, query: &str, client: &HeaderMap, local: bool) -> Result<Upstream, String> {
     let mut req = format!("{}?{query}", ws_url(&att.ep.base_url, path)).into_client_request().map_err(|e| e.to_string())?;
+    // Session-affinity headers (same rules as the HTTP path, `gateway/session.rs`): valid ones, local engines only.
+    if local {
+        for n in super::session::SESSION_HEADERS {
+            if let Some(v) = client.get(n).filter(|v| super::session::valid(v.as_bytes())) {
+                req.headers_mut().insert(header::HeaderName::from_static(n), v.clone());
+            }
+        }
+    }
     if let Some((k, v)) = &att.ep.auth_header {
         if let (Ok(k), Ok(v)) = (header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
             req.headers_mut().insert(k, v);

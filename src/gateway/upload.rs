@@ -19,6 +19,7 @@ use axum::response::Response;
 use futures_util::{Stream, StreamExt, stream};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 /// Largest preamble (everything before the file part) we are willing to hold in memory.
@@ -129,7 +130,7 @@ fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
     h[from..].windows(n.len()).position(|w| w == n).map(|p| p + from)
 }
 
-fn part_name(hdrs: &str) -> (Option<String>, bool) {
+pub(super) fn part_name(hdrs: &str) -> (Option<String>, bool) {
     let mut name = None;
     let mut file = false;
     for line in hdrs.split("\r\n") {
@@ -261,6 +262,9 @@ struct Counted {
     sent: u64,
     cap: u64,
     first: Option<Bytes>,
+    /// Late-part scanner over the streamed remainder; `tripped` records why it aborted the stream (read after a send error).
+    scan: Option<super::upload_scan::LateScan>,
+    tripped: Arc<Mutex<Option<String>>>,
 }
 impl Counted {
     fn hold(&mut self, n: usize) {
@@ -274,8 +278,15 @@ impl Stream for Counted {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let held = std::mem::take(&mut self.held);
         CURRENT.fetch_sub(held, Ordering::SeqCst);
+        // The rewritten preamble is ours (already validated and used to seed the scanner): only the client's remainder is scanned.
+        let from_client = self.first.is_none();
         let item = if let Some(h) = self.first.take() { Poll::Ready(Some(Ok(h))) } else { self.inner.as_mut().poll_next(cx) };
         if let Poll::Ready(Some(Ok(b))) = &item {
+            if let Some(why) = from_client.then(|| self.scan.as_mut().and_then(|s| s.feed(b).err())).flatten() {
+                *self.tripped.lock().unwrap() = Some(why.clone());
+                self.scan = None;
+                return Poll::Ready(Some(Err(std::io::Error::other(why))));
+            }
             self.sent += b.len() as u64;
             if self.sent > self.cap {
                 return Poll::Ready(Some(Err(std::io::Error::other("upload exceeds server.max_upload_bytes"))));
@@ -414,6 +425,16 @@ async fn stream_upload(
     };
     // The rewritten preamble may be longer than the original: the cap applies to what the client sent, so give the delta back.
     let grow = (new_head.len() as u64).saturating_sub(head.len() as u64);
+    // Everything after the first file part is passed through untouched; watch it for a late `model`, a second file part or a field
+    // the alias forces (the original head from the file's boundary line on seeds the scanner).
+    let mut forbidden: Vec<String> = edit::touched_names(&resolved.overrides, &resolved.appends).into_iter().map(String::from).collect();
+    forbidden.push("model".into());
+    let mut scan = super::upload_scan::LateScan::new(&boundary, forbidden);
+    let seed = [b"\r\n".as_slice(), &head[file_at..]].concat();
+    if let Err(why) = scan.feed(&seed) {
+        return rec(tr, err(StatusCode::BAD_REQUEST, "duplicate_field", why));
+    }
+    let tripped: Arc<Mutex<Option<String>>> = Default::default();
     drop(head);
     let mut counted = Counted {
         inner: incoming,
@@ -421,6 +442,8 @@ async fn stream_upload(
         sent: 0,
         cap: cfg.server.max_upload_bytes.saturating_add(grow),
         first: Some(Bytes::from(new_head)),
+        scan: Some(scan),
+        tripped: tripped.clone(),
     };
     // The head is accounted as soon as it exists, not when first polled.
     if let Some(h) = &counted.first {
@@ -458,6 +481,11 @@ async fn stream_upload(
         ),
         Err(first_byte::FirstByteError::HeaderTimeout(_)) => {
             rec(tr, err(StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", "no response headers"))
+        }
+        Err(first_byte::FirstByteError::Net(_)) if tripped.lock().unwrap().is_some() => {
+            // The scanner aborted the upload: the engine got an incomplete body, never the late field.
+            let why = tripped.lock().unwrap().clone().unwrap_or_default();
+            rec(tr, err(StatusCode::BAD_REQUEST, "duplicate_field", why))
         }
         Err(first_byte::FirstByteError::Net(e)) => {
             rec(tr, err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}: {e}", att.backend)))

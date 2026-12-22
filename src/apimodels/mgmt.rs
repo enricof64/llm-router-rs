@@ -97,6 +97,25 @@ fn put_err(e: PutError) -> Response {
     }
 }
 
+/// Runs a synchronous management section (SQLite write under the `mgmt` std mutex) off the async workers. The closure takes
+/// and drops the guard entirely inside the blocking thread: a std guard is never held across an await.
+async fn blocking(f: impl FnOnce() -> Response + Send + 'static) -> Response {
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| {
+        tracing::error!("management task failed: {e}");
+        lerr(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "the management task failed (see the router log)")
+    })
+}
+
+/// DNS half of the destination policy (`policy::check_resolved`) for the params a deployment would end up with. Malformed
+/// params are left to `Dep::build`, which reports them.
+async fn resolve_check(params: &Map<String, Value>) -> Result<(), String> {
+    let Some((provider, _)) = params.get("model").and_then(Value::as_str).and_then(crate::providers::Provider::parse) else {
+        return Ok(());
+    };
+    let base = params.get("api_base").and_then(Value::as_str).map(|s| s.trim_end_matches('/').to_string());
+    policy::check_resolved(provider, base.as_deref(), params).await
+}
+
 async fn model_new(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let actor = match require_admin(&st, &headers) {
         Ok(a) => a,
@@ -120,43 +139,52 @@ async fn model_new(State(st): State<AppState>, headers: HeaderMap, body: Bytes) 
         Some(Value::String(s)) => s,
         _ => return lerr(StatusCode::BAD_REQUEST, "invalid_request", "litellm_params.api_key is required"),
     };
-    // Held until the deployment is inserted: the id choice and the ledger adoption must not race another create or delete.
-    let _g = st.api.mgmt.lock().unwrap();
-    if !info.contains_key("id") {
-        // a re-created deployment of the same name picks up the spend history of the one deleted before (when unambiguous)
-        let id = st.api.reusable_id(name).unwrap_or_else(random_id);
-        info.insert("id".into(), json!(id));
-    }
-    if name_taken_by_config(&st, name) {
-        return lerr(
-            StatusCode::CONFLICT,
-            "conflict",
-            format!("{name} is already a config alias or model; config names win at routing time"),
-        );
-    }
-    let now = st.api.now_ms();
-    let id = info.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-    let ledger = st.api.ledger_for(&id, name, now);
-    let dep = match Dep::build(name, params, info, key, now, ledger) {
-        Ok(d) => d,
-        Err(e) => return lerr(StatusCode::BAD_REQUEST, "invalid_request", e),
-    };
-    if let Err(e) = policy::check(dep.provider, dep.api_base.as_deref(), &dep.params) {
+    // Resolution check first, without holding the std mutex across the lookup (the locked section re-checks the literal rules).
+    if let Err(e) = resolve_check(&params).await {
         return lerr(StatusCode::BAD_REQUEST, "invalid_request", e);
     }
-    match st.api.insert(dep) {
-        Ok(d) => {
-            audit::record_in(
-                &st.cfg,
-                &format!("key:{actor}"),
-                "api_model_create",
-                &format!("{} id={} provider={}", d.model_name, d.id, d.provider.name()),
-                "ok",
-            );
-            Json(d.public_json(now)).into_response()
+    let name_owned = name.to_string();
+    blocking(move || {
+        let name = name_owned.as_str();
+        // Held until the deployment is inserted: the id choice and the ledger adoption must not race another create or delete.
+        let _g = st.api.mgmt.lock().unwrap();
+        if !info.contains_key("id") {
+            // a re-created deployment of the same name picks up the spend history of the one deleted before (when unambiguous)
+            let id = st.api.reusable_id(name).unwrap_or_else(random_id);
+            info.insert("id".into(), json!(id));
         }
-        Err(e) => put_err(e),
-    }
+        if name_taken_by_config(&st, name) {
+            return lerr(
+                StatusCode::CONFLICT,
+                "conflict",
+                format!("{name} is already a config alias or model; config names win at routing time"),
+            );
+        }
+        let now = st.api.now_ms();
+        let id = info.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let ledger = st.api.ledger_for(&id, name, now);
+        let dep = match Dep::build(name, params, info, key, now, ledger) {
+            Ok(d) => d,
+            Err(e) => return lerr(StatusCode::BAD_REQUEST, "invalid_request", e),
+        };
+        if let Err(e) = policy::check(dep.provider, dep.api_base.as_deref(), &dep.params) {
+            return lerr(StatusCode::BAD_REQUEST, "invalid_request", e);
+        }
+        match st.api.insert(dep) {
+            Ok(d) => {
+                audit::record_in(
+                    &st.cfg,
+                    &format!("key:{actor}"),
+                    "api_model_create",
+                    &format!("{} id={} provider={}", d.model_name, d.id, d.provider.name()),
+                    "ok",
+                );
+                Json(d.public_json(now)).into_response()
+            }
+            Err(e) => put_err(e),
+        }
+    })
+    .await
 }
 
 async fn model_delete(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -171,7 +199,8 @@ async fn model_delete(State(st): State<AppState>, headers: HeaderMap, body: Byte
     let Some(id) = b.get("id").and_then(Value::as_str) else {
         return lerr(StatusCode::BAD_REQUEST, "invalid_request", "id is required");
     };
-    delete_by_id(&st, id, &format!("key:{actor}"))
+    let (id, actor) = (id.to_string(), format!("key:{actor}"));
+    blocking(move || delete_by_id(&st, &id, &actor)).await
 }
 
 /// Shared by `POST /model/delete` and the admin UI.
@@ -207,6 +236,20 @@ async fn model_update(State(st): State<AppState>, headers: HeaderMap, Path(id): 
         (Ok(p), Ok(i)) => (p, i),
         (Err(r), _) | (_, Err(r)) => return r,
     };
+    if let Some(old) = st.api.get(&id) {
+        let mut eff = old.params.clone();
+        for (k, v) in &lp {
+            if v.is_null() {
+                eff.remove(k)
+            } else {
+                eff.insert(k.clone(), v.clone())
+            };
+        }
+        if let Err(e) = resolve_check(&eff).await {
+            return lerr(StatusCode::BAD_REQUEST, "invalid_request", e);
+        }
+    }
+    blocking(move || {
     let _g = st.api.mgmt.lock().unwrap();
     let Some(old) = st.api.get(&id) else {
         return lerr(StatusCode::NOT_FOUND, "not_found", format!("no deployment with id {id}"));
@@ -301,6 +344,8 @@ async fn model_update(State(st): State<AppState>, headers: HeaderMap, Path(id): 
         }
         Err(e) => put_err(e),
     }
+    })
+    .await
 }
 
 async fn model_info(
@@ -397,13 +442,21 @@ async fn key_update(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
     if k.public && models.iter().any(|m| m == "*") {
         return lerr(StatusCode::BAD_REQUEST, "invalid_request", "a public key needs explicit models (no \"*\")");
     }
-    {
-        let _g = st.api.mgmt.lock().unwrap();
-        if let Err(e) = st.api.put_overlay(&hash, &models) {
-            tracing::error!("API model store error: {e}");
-            return lerr(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "the API model store failed (see the router log)");
-        }
-        cfg.overlay.set(&hash, models.clone());
+    let stored = {
+        let (st, hash, models, cfg) = (st.clone(), hash.clone(), models.clone(), cfg.clone());
+        blocking(move || {
+            let _g = st.api.mgmt.lock().unwrap();
+            if let Err(e) = st.api.put_overlay(&hash, &models) {
+                tracing::error!("API model store error: {e}");
+                return lerr(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "the API model store failed (see the router log)");
+            }
+            cfg.overlay.set(&hash, models);
+            Json(Value::Null).into_response()
+        })
+        .await
+    };
+    if stored.status() != StatusCode::OK {
+        return stored;
     }
     audit::record_in(&st.cfg, &format!("key:{actor}"), "key_update", &format!("key {} models={}", k.name, models.join(",")), "ok");
     Json(json!({"key_alias": k.name, "models": models, "message": "key permissions updated"})).into_response()

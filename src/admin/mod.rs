@@ -83,7 +83,10 @@ async fn api_models_delete(State(a): State<Admin>, Path(id): Path<String>, heade
     if !a.st.api.enabled() {
         return jerr(StatusCode::SERVICE_UNAVAILABLE, "API models are not enabled");
     }
-    crate::apimodels::mgmt::delete_by_id(&a.st, &id, &audit::actor(&headers))
+    let (st, actor) = (a.st.clone(), audit::actor(&headers));
+    tokio::task::spawn_blocking(move || crate::apimodels::mgmt::delete_by_id(&st, &id, &actor))
+        .await
+        .unwrap_or_else(|_| jerr(StatusCode::INTERNAL_SERVER_ERROR, "the delete task failed (see the router log)"))
 }
 
 #[derive(Deserialize)]

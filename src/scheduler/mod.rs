@@ -21,6 +21,8 @@ mod warmup;
 #[cfg(test)]
 mod audit2_tests;
 #[cfg(test)]
+mod cancel_tests;
+#[cfg(test)]
 mod hard5_tests;
 #[cfg(test)]
 mod harden_tests;
@@ -331,6 +333,8 @@ struct TxnCleanup {
     name: String,
     interactive: bool,
     done: bool,
+    /// The `txns` entry was already removed by a cancel (a newer transaction of the same name may own the slot now).
+    entry_removed: bool,
 }
 
 impl TxnCleanup {
@@ -338,7 +342,9 @@ impl TxnCleanup {
         if std::mem::replace(&mut self.done, true) {
             return;
         }
-        self.s.txns.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.name);
+        if !self.entry_removed {
+            self.s.txns.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.name);
+        }
         if self.interactive {
             self.s.interactive_pending.fetch_sub(1, Ordering::SeqCst);
         }
@@ -360,6 +366,7 @@ pub struct Scheduler {
     hw: Arc<dyn HardwareMonitor>,
     pool: tokio::sync::Mutex<()>,
     txns: Mutex<HashMap<String, watch::Receiver<Option<TxnResult>>>>,
+    txns_cancelled: AtomicU64,
     interactive_active: AtomicUsize,
     interactive_pending: AtomicUsize,
     evicted: Mutex<Vec<String>>,
@@ -447,6 +454,7 @@ impl Scheduler {
             hw,
             pool: tokio::sync::Mutex::new(()),
             txns: Mutex::new(HashMap::new()),
+            txns_cancelled: AtomicU64::new(0),
             interactive_active: AtomicUsize::new(0),
             interactive_pending: AtomicUsize::new(0),
             evicted: Mutex::new(Vec::new()),
@@ -584,15 +592,45 @@ impl Scheduler {
                     let h = tokio::spawn(async move {
                         // Cleanup runs on every exit, a panic in the transaction included: otherwise the entry stays in
                         // `txns` (later callers join a dead receiver) and `interactive_pending` never comes back down.
-                        let mut cleanup =
-                            TxnCleanup { s: s.clone(), name: n.clone(), interactive: prio == Priority::Interactive, done: false };
-                        let pre = match prio {
-                            Priority::Background if !home => s.wait_no_interactive().await.err(),
-                            _ => None,
+                        let mut cleanup = TxnCleanup {
+                            s: s.clone(),
+                            name: n.clone(),
+                            interactive: prio == Priority::Interactive,
+                            done: false,
+                            entry_removed: false,
                         };
-                        // The pool stays locked until the waiters of this transaction have been admitted (grace-bounded):
-                        // otherwise a queued transaction for another model drains the backend before anyone used it.
-                        let pool = s.lock_pool().await;
+                        // Queueing phase (waiting for interactive traffic to clear, then for the pool): nothing has been touched
+                        // yet, so if every requester goes away meanwhile the transaction is cancelled instead of run for nobody.
+                        let queued = async {
+                            let pre = match prio {
+                                Priority::Background if !home => s.wait_no_interactive().await.err(),
+                                _ => None,
+                            };
+                            // The pool stays locked until the waiters of this transaction have been admitted (grace-bounded):
+                            // otherwise a queued transaction for another model drains the backend before anyone used it.
+                            (pre, s.lock_pool().await)
+                        };
+                        tokio::pin!(queued);
+                        let outcome = loop {
+                            tokio::select! {
+                                q = &mut queued => break Some(q),
+                                _ = s.no_requesters(&tx) => {
+                                    if s.cancel_unwanted(&tx, &mut cleanup) {
+                                        break None;
+                                    }
+                                }
+                            }
+                        };
+                        let Some((pre, pool)) = outcome else {
+                            cleanup.run();
+                            return;
+                        };
+                        // Last look before acting (the first victim is selected inside `run_txn`): nobody left means no action.
+                        if s.cancel_unwanted(&tx, &mut cleanup) {
+                            cleanup.run();
+                            drop(pool);
+                            return;
+                        }
                         // Everything the requester checked before queuing may have changed while it waited (a resident
                         // evicted, a model removed, test mode turned on, shutdown): revalidate before any lifecycle action.
                         // Interactive traffic that showed up while we queued wins over a background transaction.
@@ -652,6 +690,35 @@ impl Scheduler {
             }
         }
         Err(SchedError::Unstable(name.into()))
+    }
+
+    /// Resolves once no requester is waiting on the transaction's result any more (only the registry's own receiver is left).
+    /// Polled, because a `watch` sender is not told when receivers go away while another receiver is still alive.
+    async fn no_requesters(&self, tx: &watch::Sender<Option<TxnResult>>) {
+        while tx.receiver_count() > 1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Cancel a transaction that has not acted yet if no requester is left. The check and the removal from `txns` happen under
+    /// the registry lock, so a requester either joined before (it is counted, nothing is cancelled) or finds no entry and
+    /// starts a fresh transaction. Never called once a victim was selected or anything was stopped.
+    fn cancel_unwanted(&self, tx: &watch::Sender<Option<TxnResult>>, cleanup: &mut TxnCleanup) -> bool {
+        let mut t = self.txns.lock().unwrap_or_else(|e| e.into_inner());
+        if tx.receiver_count() > 1 {
+            return false;
+        }
+        t.remove(&cleanup.name);
+        cleanup.entry_removed = true;
+        drop(t);
+        self.txns_cancelled.fetch_add(1, Ordering::SeqCst);
+        tracing::info!(model = %cleanup.name, "queued transaction cancelled: every requester went away before it started");
+        true
+    }
+
+    /// Number of queued transactions cancelled because their last requester left before they acted.
+    pub fn txns_cancelled(&self) -> u64 {
+        self.txns_cancelled.load(Ordering::SeqCst)
     }
 
     /// How long anything may wait for the pool: twice the swap ready timeout.
