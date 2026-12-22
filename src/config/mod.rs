@@ -64,6 +64,9 @@ pub struct Server {
     /// How many finished-request summaries the in-memory traffic ring keeps (no prompt/response content).
     #[serde(default = "d_traffic")]
     pub traffic_buffer: usize,
+    /// Engine stdout/stderr lines kept in memory per backend for `GET /admin/api/models/{name}/logs` (1..=5000).
+    #[serde(default = "d_log_ring")]
+    pub log_ring_lines: usize,
     /// Also serve `/metrics` on the main listener (default: admin listener only).
     #[serde(default)]
     pub metrics_public: bool,
@@ -429,6 +432,12 @@ pub struct Model {
     /// As a fallback candidate this model is skipped for audio longer than this many seconds. 0 = no limit.
     #[serde(default)]
     pub fallback_max_audio_s: f64,
+    /// Cloud spend guard (tier `remote` only, opt-in): at most this many requests per rolling 24 h. Over the cap the model is
+    /// skipped as a fallback candidate and refused as primary (`429 daily_cap_exceeded`). Counted in memory (reset on restart).
+    pub daily_request_cap: Option<u64>,
+    /// Cloud spend guard: requests with `X-Priority: background` are never sent to this model (primary or fallback).
+    #[serde(default)]
+    pub block_background: bool,
     /// Wire protocol the gateway speaks to this model for `/v1/audio/speech`.
     #[serde(default)]
     pub api: ModelApi,
@@ -592,6 +601,9 @@ fn d_default_max_tokens() -> u64 {
 }
 fn d_traffic() -> usize {
     500
+}
+fn d_log_ring() -> usize {
+    crate::logring::DEFAULT_LINES
 }
 fn d_ws_idle() -> u64 {
     300
