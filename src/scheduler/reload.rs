@@ -488,6 +488,7 @@ pub(super) fn keep_launch_fields(eff: &mut crate::config::Model, from: &crate::c
     eff.health_timeout_s = from.health_timeout_s;
     eff.unloaded_json = from.unloaded_json.clone();
     eff.sleeping_json = from.sleeping_json.clone();
+    eff.sleep_endpoints = from.sleep_endpoints.clone();
     eff.sleep_idle_s = from.sleep_idle_s;
     eff.checkpoint_bin = from.checkpoint_bin.clone();
     eff.container = from.container.clone();

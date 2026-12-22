@@ -291,6 +291,28 @@ allow_evict_resident = true
 ready_timeout_s = 420
 ttl_idle_s = 300
 
+# Engine-COMMANDED sleep (basalt >= 0.9, measured: ~25 GB of VRAM freed in 2-4 s, wake in 4-5 s instead of a ~25 s cold start;
+# the engine answers inference with 503 until it is woken, and keeps its host RAM, hence host_ram_mib + the I6 guard).
+# The router POSTs `sleep` when it parks the model and `wake` before the next request; any failure falls back to stop.
+# Do NOT also pass --idle-sleep here: the router drives the sleep itself.
+#
+# [models.big-moe]
+# tier = "gpu_exclusive"
+# driver = "engine_sleep"                  # a process driver plus POST /sleep and POST /wake
+# command = "/opt/basalt/bin/basalt"
+# args = ["serve", "--model", "/models/big-moe.basalt", "--host", "127.0.0.1", "--port", "{port}", "--vram-reserve-mib", "{vram_reserve_mib}"]
+# port = 9204
+# health_path = "/health"
+# ready_json = { loaded = true }           # checked after the wake call (the engine's /health can say loaded while asleep, so the 200 of /wake is the real confirmation)
+# upstream_model = "big-moe"
+# host_ram_mib = 6000                      # RAM the sleeping engine keeps; parking is refused when it would not fit (I6)
+# park = "sleep"
+# park_verified = false                    # set true only after you measured sleep/wake on your hardware
+# park_timeout_s = 30                      # sleep call + retry window while the engine is busy (409)
+# ready_timeout_s = 120                    # wake call + wait for ready_json
+# sleep_endpoints = { sleep = "/sleep", wake = "/wake" }   # defaults; add sleep_body / wake_body (JSON objects, default {}) if needed,
+#                                                           # e.g. { model = "big-moe" } to sleep one model of a multi-model engine
+
 [models.qwen-image]
 tier = "gpu_exclusive"
 driver = "process"

@@ -114,6 +114,7 @@ fn keep_launch_fields_covers_every_launch_field() {
     new.ready_json = Some(Default::default());
     new.unloaded_json = Some(Default::default());
     new.sleeping_json = None;
+    new.sleep_endpoints = Some(Default::default());
     new.sleep_idle_s = 5;
     new.checkpoint_bin = Some("cp".into());
     new.container = Some("c".into());

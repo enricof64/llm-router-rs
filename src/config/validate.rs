@@ -98,8 +98,21 @@ impl Config {
                     ));
                 }
             }
-            if m.park == Some(Park::Sleep) && m.sleeping_json.is_none() {
-                e.push(format!("model {n}: park = \"sleep\" needs sleeping_json (how the engine health reports it is asleep)"));
+            if m.park == Some(Park::Sleep) && m.sleeping_json.is_none() && m.driver != DriverKind::EngineSleep {
+                e.push(format!(
+                    "model {n}: park = \"sleep\" needs sleeping_json (how the engine health reports it is asleep) or driver = \"engine_sleep\""
+                ));
+            }
+            if let Some(se) = &m.sleep_endpoints {
+                if m.driver != DriverKind::EngineSleep {
+                    e.push(format!("model {n}: sleep_endpoints needs driver = \"engine_sleep\""));
+                }
+                if !se.sleep.starts_with('/') || !se.wake.starts_with('/') {
+                    e.push(format!("model {n}: sleep_endpoints.sleep and .wake must start with /"));
+                }
+                if !se.sleep_body.is_object() || !se.wake_body.is_object() {
+                    e.push(format!("model {n}: sleep_endpoints bodies must be JSON objects"));
+                }
             }
             if let Some(f) = &m.cpu_fallback {
                 if !self.models.contains_key(f) {
@@ -178,6 +191,14 @@ impl Config {
                     "model {n}: park_verified with park = {park:?} but host_ram_mib = 0: the RAM guard (I6) cannot size the retained memory"
                 ));
             }
+            if m.driver == DriverKind::EngineSleep && park != Park::Sleep {
+                w.push(format!(
+                    "model {n}: driver engine_sleep but park is {park:?}: the sleep/wake endpoints are never used (set park = \"sleep\")"
+                ));
+            }
+            if m.driver == DriverKind::EngineSleep && m.ready_json.is_none() {
+                w.push(format!("model {n}: driver engine_sleep without ready_json: after the wake call the router waits for a Ready health probe, which then says nothing about the weights being loaded"));
+            }
             if m.park.is_some_and(|p| p != Park::Stop) && !m.park_verified {
                 w.push(format!("model {n}: park = {:?} is ignored (stop is used) until park_verified = true", m.park.unwrap()));
             }
@@ -247,6 +268,17 @@ upstream_model="m"
         assert!(c.warnings().iter().any(|x| x.contains("unload-endpoints")));
         c.models.get_mut("m").unwrap().args = vec!["--unload-endpoints".into()];
         assert!(!c.warnings().iter().any(|x| x.contains("unload-endpoints")));
+    }
+    #[test]
+    fn engine_sleep_park_and_endpoints_are_validated() {
+        let mut c = base("park=\"sleep\"\nsleep_endpoints={ sleep=\"/sleep\" }");
+        c.models.get_mut("m").unwrap().driver = DriverKind::EngineSleep;
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+        c.models.get_mut("m").unwrap().sleep_endpoints.as_mut().unwrap().wake = "wake".into();
+        assert!(c.validate().iter().any(|x| x.contains("must start with /")));
+        c.models.get_mut("m").unwrap().sleep_endpoints.as_mut().unwrap().wake = "/wake".into();
+        c.models.get_mut("m").unwrap().driver = DriverKind::Process;
+        assert!(c.validate().iter().any(|x| x.contains("needs driver = \"engine_sleep\"")));
     }
     #[test]
     fn detects_problems() {

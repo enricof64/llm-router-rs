@@ -23,6 +23,17 @@ enum Op {
     Load,
     Checkpoint,
     Restore,
+    /// Engine-commanded sleep / wake (`driver.sleep()` / `driver.wake()`).
+    Sleep,
+    Wake,
+}
+
+fn strategy_of(s: BackendState) -> &'static str {
+    match s {
+        BackendState::Unloaded => "unload",
+        BackendState::Checkpointed => "checkpoint",
+        _ => "sleep",
+    }
 }
 
 impl Backend {
@@ -32,6 +43,8 @@ impl Backend {
             Op::Load => self.driver().load().await,
             Op::Checkpoint => self.driver().checkpoint().await,
             Op::Restore => self.driver().restore().await,
+            Op::Sleep => self.driver().sleep().await,
+            Op::Wake => self.driver().wake().await,
         }
     }
 
@@ -110,6 +123,8 @@ impl Scheduler {
             Park::Stop => None,
             Park::Unload => self.try_park(v, Op::Unload, BackendState::Unloaded).await,
             Park::Checkpoint => self.try_park(v, Op::Checkpoint, BackendState::Checkpointed).await,
+            // The driver can command the sleep itself (`driver = "engine_sleep"`).
+            Park::Sleep if v.driver().capabilities().sleep_cmd => self.try_park(v, Op::Sleep, BackendState::Sleeping).await,
             Park::Sleep => {
                 // The engine sleeps by itself; the router can only observe it.
                 if v.driver().health().await == Health::Sleeping {
@@ -131,8 +146,13 @@ impl Scheduler {
     }
 
     async fn try_park(&self, v: &Backend, op: Op, to: BackendState) -> Option<BackendState> {
+        let t0 = Instant::now();
         match self.timed_op(v, op).await {
-            Ok(()) => Some(to),
+            Ok(()) => {
+                let strategy = strategy_of(to);
+                self.metrics.park_done(&v.name, strategy, t0.elapsed().as_secs_f64());
+                Some(to)
+            }
             Err(e) => {
                 tracing::warn!(model = %v.name, "park to {to:?} failed, stopping instead: {e}");
                 self.metrics.events().park_fallback(&v.name, &format!("park to {to:?} failed: {e}"));
@@ -152,6 +172,8 @@ impl Scheduler {
         }
         let (op, back) = match b.state() {
             // The engine wakes itself on the request that is about to be admitted.
+            // An engine that must be commanded awake (`sleep_cmd`) answers 503 until it is woken.
+            BackendState::Sleeping if b.driver().capabilities().sleep_cmd => (Op::Wake, BackendState::Sleeping),
             BackendState::Sleeping => {
                 b.set_state(BackendState::Hot);
                 return Ok(());
@@ -162,9 +184,11 @@ impl Scheduler {
         };
         b.set_state(BackendState::Starting);
         let to = Duration::from_secs(b.cfg().ready_timeout_s.max(1) + 5);
+        let t0 = Instant::now();
         let r = tokio::time::timeout(to, b.driver_op(op)).await;
         match r {
             Ok(Ok(())) => {
+                self.metrics.wake_done(&b.name, strategy_of(back), t0.elapsed().as_secs_f64());
                 *b.last_error.lock().unwrap() = None;
                 b.set_state(BackendState::Hot);
                 self.fire_warmup(b);
@@ -179,6 +203,7 @@ impl Scheduler {
             other => {
                 let e = other.map_or_else(|_| "timeout".to_string(), |r| r.map_or_else(|e| e.to_string(), |_| String::new()));
                 tracing::warn!(model = %b.name, "unpark failed ({e}), restarting the process");
+                self.metrics.events().park_fallback(&b.name, &format!("wake from {back:?} failed ({e}): restarting the process"));
                 b.bump_epoch();
                 if let Err(e) = b.driver().stop().await {
                     // The old process could not be confirmed gone: never start a second one over it.

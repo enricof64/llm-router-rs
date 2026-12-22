@@ -22,6 +22,8 @@ pub struct DriverCaps {
     pub checkpoint: bool,
     /// Engine-managed sleep is observable through `health()` (`sleeping_json`).
     pub sleep: bool,
+    /// The router can command the engine to sleep and wake (`sleep()` / `wake()`).
+    pub sleep_cmd: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +63,14 @@ pub trait RuntimeDriver: Send + Sync {
         Err(DriverError::Unsupported)
     }
     async fn restore(&self) -> DriverResult<()> {
+        Err(DriverError::Unsupported)
+    }
+    /// Command the engine to free its VRAM (process and host RAM stay). Health then reports `Sleeping`.
+    async fn sleep(&self) -> DriverResult<()> {
+        Err(DriverError::Unsupported)
+    }
+    /// Command a sleeping engine awake and return once it is Ready again.
+    async fn wake(&self) -> DriverResult<()> {
         Err(DriverError::Unsupported)
     }
     async fn health(&self) -> Health;
@@ -109,6 +119,7 @@ pub(crate) async fn classify_health(c: &crate::config::Model, r: reqwest::Result
 pub mod capy_flash;
 pub mod container;
 pub mod cuda_checkpoint;
+pub mod engine_sleep;
 pub mod mock;
 pub mod process;
 pub mod remote;
@@ -123,6 +134,7 @@ pub fn build_one(cfg: &Config, n: &str, m: &crate::config::Model, reserve: Arc<A
         (Tier::Remote, _) | (_, DriverKind::RemoteHttp) => Arc::new(remote::RemoteHttpDriver::new(n, m)),
         (_, DriverKind::Container) => Arc::new(container::ContainerDriver::from_config(cfg, n, m)),
         (_, DriverKind::CapyFlash) => Arc::new(capy_flash::CapyFlashDriver::new(n, m, reserve)),
+        (_, DriverKind::EngineSleep) => Arc::new(engine_sleep::EngineSleepDriver::new(n, m, reserve)),
         (_, DriverKind::CudaCheckpoint) => Arc::new(cuda_checkpoint::CudaCheckpointDriver::new(n, m, reserve)),
         _ => Arc::new(process::ProcessDriver::new(n, m, reserve)),
     }
