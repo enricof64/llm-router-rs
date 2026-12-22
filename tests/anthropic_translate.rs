@@ -308,6 +308,10 @@ fn thinking_modes() {
     let r = to_request_with(&body, "m", &o).unwrap();
     assert_eq!(r["thinking"], json!({"type":"adaptive"}));
     assert_eq!(r["output_config"], json!({"effort":"medium"}));
+    // Anthropic rejects temperature / top_k tuning while thinking is on, adaptive included
+    let tuned = json!({"messages":[{"role":"user","content":"x"}],"reasoning_effort":"medium","temperature":0.2,"top_p":0.9,"top_k":5});
+    let r = to_request_with(&tuned, "m", &o).unwrap();
+    assert!(r.get("temperature").is_none() && r.get("top_p").is_none() && r.get("top_k").is_none(), "{r}");
     let o = Options { thinking: ThinkingMode::Off, ..Options::default() };
     let r = to_request_with(&body, "m", &o).unwrap();
     assert!(r.get("thinking").is_none() && r.get("output_config").is_none());

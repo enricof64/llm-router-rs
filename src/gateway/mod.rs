@@ -389,7 +389,24 @@ async fn dispatch(
         let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
         let n = cands.len();
         for (i, cand) in cands.into_iter().enumerate() {
-            let mut att = match prepare(st, cfg, &cand, prio, resolved.ride, req_id(headers)).await {
+            // `spillover` queue_timeout_ms: an interactive request does not wait longer than that for the primary to become
+            // ready; the overflow target (next candidate) takes over. The primary's transaction keeps running without us.
+            let wait = resolved.primary_wait_ms.filter(|_| i == 0 && n > 1 && prio == Priority::Interactive);
+            let prepared = match wait {
+                Some(ms) => {
+                    match tokio::time::timeout(Duration::from_millis(ms), prepare(st, cfg, &cand, prio, resolved.ride, req_id(headers)))
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(_) => {
+                            last = err(StatusCode::SERVICE_UNAVAILABLE, "queue_timeout", format!("{cand} not ready within {ms} ms"));
+                            continue;
+                        }
+                    }
+                }
+                None => prepare(st, cfg, &cand, prio, resolved.ride, req_id(headers)).await,
+            };
+            let mut att = match prepared {
                 Ok(a) => a,
                 Err(Prep::Retry) => {
                     retry = true;

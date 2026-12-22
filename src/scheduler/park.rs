@@ -218,28 +218,48 @@ impl Scheduler {
 
     /// Housekeeping: reflect engine-managed sleep. An idle Hot backend whose health reports Sleeping becomes `Sleeping`
     /// (its host RAM stays accounted by I6); a Sleeping one that is awake again (hit directly) becomes Hot.
+    ///
+    /// Probes are bounded like every other probe (`probe_once`). The verdict is only a hint taken without locks: it is
+    /// committed under the pool (ARCHITECTURE §3: only the pool holder changes the state of an exclusive backend), waiting
+    /// at most a moment for it (a running transaction means the state is about to change anyway: the pass is skipped), and only if the backend is still in
+    /// the same generation. A Sleeping engine that woke up on its own really holds VRAM again, so it is recorded as Hot even
+    /// when another exclusive model is Hot (the next swap then drains it) and the discrepancy is logged.
     pub(super) async fn sync_sleeping(&self) {
         for b in self.all_backends().into_iter() {
             if b.cfg().sleeping_json.is_none() || b.cfg().tier == Tier::Remote {
                 continue;
             }
-            match b.state() {
-                BackendState::Hot if b.in_flight() == 0 => {
-                    if b.driver().health().await == Health::Sleeping {
-                        let mut st = b.state.lock().unwrap();
-                        if *st == BackendState::Hot && b.in_flight.load(Ordering::SeqCst) == 0 {
-                            *st = BackendState::Sleeping;
-                            *b.parked_at.lock().unwrap() = Some(Instant::now());
-                        }
-                    }
+            let from = b.state();
+            if !(from == BackendState::Sleeping || (from == BackendState::Hot && b.in_flight() == 0)) {
+                continue;
+            }
+            let epoch = b.epoch.load(Ordering::SeqCst);
+            let h = Self::probe_once(&b, Duration::from_secs(b.cfg().health_timeout_s.max(1) + 1)).await;
+            let to = match (from, h) {
+                (BackendState::Hot, Health::Sleeping) => BackendState::Sleeping,
+                (BackendState::Sleeping, Health::Ready) => BackendState::Hot,
+                _ => continue,
+            };
+            // A transaction that just finished keeps the pool for a short claim grace: give it a moment, never wait longer.
+            let Ok(_pool) = tokio::time::timeout(Duration::from_millis(250), self.pool.lock()).await else { continue };
+            if b.epoch.load(Ordering::SeqCst) != epoch || self.shutting_down.load(Ordering::SeqCst) {
+                continue;
+            }
+            if to == BackendState::Hot && b.cfg().tier == Tier::GpuExclusive {
+                let other = self
+                    .all_backends()
+                    .into_iter()
+                    .find(|o| o.name != b.name && o.cfg().tier == Tier::GpuExclusive && o.state() == BackendState::Hot);
+                if let Some(o) = other {
+                    tracing::warn!(model = %b.name, other = %o.name, "sleeping engine woke up on its own while another exclusive model is Hot");
                 }
-                BackendState::Sleeping if b.driver().health().await == Health::Ready => {
-                    let mut st = b.state.lock().unwrap();
-                    if *st == BackendState::Sleeping {
-                        *st = BackendState::Hot;
-                    }
+            }
+            let mut st = b.state.lock().unwrap();
+            if *st == from && (to == BackendState::Hot || b.in_flight.load(Ordering::SeqCst) == 0) {
+                *st = to;
+                if to == BackendState::Sleeping {
+                    *b.parked_at.lock().unwrap() = Some(Instant::now());
                 }
-                _ => {}
             }
         }
     }

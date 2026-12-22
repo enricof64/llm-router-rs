@@ -30,7 +30,7 @@ impl ProcessDriver {
             child: Mutex::new(None),
             pgid: Mutex::new(None),
             fwd: Mutex::new(Vec::new()),
-            http: reqwest::Client::builder().timeout(Duration::from_secs(3)).build().unwrap(),
+            http: reqwest::Client::builder().timeout(Duration::from_secs(cfg.health_timeout_s.max(1))).build().unwrap(),
         }
     }
 
@@ -80,6 +80,10 @@ const KILL_CONFIRM: Duration = Duration::from_secs(10);
 
 /// Whether any non-zombie process is still in process group `pgid` (zombies hold no VRAM and wait for their reaper).
 fn group_alive(pgid: i32) -> bool {
+    // Fast path: no process in the group at all (ESRCH) means dead, without walking /proc.
+    if nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None) == Err(nix::errno::Errno::ESRCH) {
+        return false;
+    }
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None).is_ok();
     };
@@ -92,9 +96,14 @@ fn group_alive(pgid: i32) -> bool {
     })
 }
 
-fn signal_group(pgid: i32, sig: nix::sys::signal::Signal) {
+/// `group_alive` on the blocking pool: the /proc walk must not stall a runtime worker.
+async fn group_alive_async(pgid: i32) -> bool {
+    tokio::task::spawn_blocking(move || group_alive(pgid)).await.unwrap_or(true)
+}
+
+async fn signal_group(pgid: i32, sig: nix::sys::signal::Signal) {
     // Only signal a group that still has members: a number nobody holds may be recycled for an unrelated group.
-    if group_alive(pgid) {
+    if group_alive_async(pgid).await {
         let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), sig);
     }
 }
@@ -154,23 +163,23 @@ impl RuntimeDriver for ProcessDriver {
             return Ok(());
         };
         // Always signal the group, also when the leader was already reaped by `try_wait` (descendants outlive it).
-        signal_group(pg, nix::sys::signal::Signal::SIGTERM);
+        signal_group(pg, nix::sys::signal::Signal::SIGTERM).await;
         let grace = Instant::now() + TERM_GRACE;
         if let Some(c) = child.as_mut() {
             let _ = tokio::time::timeout(TERM_GRACE, c.wait()).await;
-        } else {
-            while group_alive(pg) && Instant::now() < grace {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
         }
-        // leader gone (or grace over): make sure no straggler remains in the group
-        signal_group(pg, nix::sys::signal::Signal::SIGKILL);
+        // Leader gone: its children keep the rest of the grace period to exit on their own SIGTERM (clean GPU teardown).
+        while group_alive_async(pg).await && Instant::now() < grace {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // grace over (or group empty): make sure no straggler remains in the group
+        signal_group(pg, nix::sys::signal::Signal::SIGKILL).await;
         let confirm = Instant::now() + KILL_CONFIRM;
         loop {
             if let Some(c) = child.as_mut() {
                 let _ = c.try_wait();
             }
-            if !group_alive(pg) {
+            if !group_alive_async(pg).await {
                 break;
             }
             if Instant::now() >= confirm {
@@ -342,6 +351,59 @@ port=1
             })
             .collect();
         assert!(orphans.is_empty(), "orphan engine workers survived a failed start: {orphans:?}");
+    }
+
+    /// Audit-2 #10: the leader exits on SIGTERM at once, a worker needs a moment to wind down. The group must get the rest of
+    /// the grace period before SIGKILL (the straggler is still killed afterwards, see the tests above).
+    #[tokio::test]
+    async fn children_get_grace_after_leader_exits() {
+        let marker = std::env::temp_dir().join(format!("lr-grace-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let script =
+            format!("(trap 'sleep 0.4; touch {m}; exit 0' TERM; sleep 30 & wait) & trap 'exit 0' TERM; wait", m = marker.display());
+        let m = model(&format!("command=\"sh\"\nargs=[\"-c\",\"{}\"]", script.replace('"', "\\\"")));
+        let d = ProcessDriver::new("m", &m, Arc::new(AtomicU64::new(0)));
+        d.start().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await; // let the worker install its trap
+        let pid = d.child.lock().await.as_ref().unwrap().id().unwrap() as i32;
+        d.stop().await.unwrap();
+        assert!(marker.exists(), "worker was SIGKILLed before it could finish its SIGTERM handler");
+        assert!(live_in_group(pid).is_empty());
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    /// Audit-2 #10: `health_timeout_s` bounds the probe (it used to be a fixed 3 s).
+    #[tokio::test]
+    async fn health_probe_honours_health_timeout() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut b = [0u8; 1024];
+                    let _ = s.read(&mut b).await;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+                });
+            }
+        });
+        let mut m = model("health_path=\"/h\"\nhealth_timeout_s=1");
+        m.port = Some(port);
+        let d = ProcessDriver::new("m", &m, Arc::new(AtomicU64::new(0)));
+        assert!(matches!(d.probe().await, Health::Down(_)), "1 s health_timeout_s must cut a 1.5 s response");
+        let mut m = model("health_path=\"/h\"\nhealth_timeout_s=5");
+        m.port = Some(port);
+        let d = ProcessDriver::new("m", &m, Arc::new(AtomicU64::new(0)));
+        assert_eq!(d.probe().await, Health::Ready);
+    }
+
+    #[tokio::test]
+    async fn group_alive_false_for_empty_group() {
+        // a pgid nobody holds: fast path, no /proc walk
+        assert!(!group_alive(0x3fff_fff0));
+        assert!(!group_alive_async(0x3fff_fff0).await);
     }
 
     #[tokio::test]
