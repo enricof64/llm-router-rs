@@ -78,7 +78,7 @@ Served on the admin listener at `/ui` (default `http://127.0.0.1:8084/ui`): one 
 - **Config editor** with validation, diff, history and rollback
 - **Route dry run**: ask what a request would hit, without starting anything
 
-Protect it with `server.admin_token_env`. See [ARCHITECTURE.md](ARCHITECTURE.md) §12-§15 for the admin surface.
+Protect it with `server.admin_token_env`. The admin surface is described in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Test mode and `ctl` (for AI agents)
 
@@ -118,4 +118,4 @@ Be aware of the limits, all listed in [ARCHITECTURE.md](ARCHITECTURE.md) §20:
 
 ## License
 
-AGPL-3.0-only. Contributions need a `Signed-off-by` line (DCO).
+AGPL-3.0-only.
