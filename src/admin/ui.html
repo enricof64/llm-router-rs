@@ -1211,6 +1211,27 @@ function buildTraffic(root) {
     h("thead", null, h("tr", null, [["time", ""], ["alias > backend", ""], ["status", ""], ["ttfb", "n"], ["queue", "n hide-s"], ["swap", "n hide-s"], ["bytes", "n hide-s"], ["priority", "hide-s"], ["id", "hide-s"]].map(function (x) { return h("th", {class: x[1]}, x[0]); }))),
     h("tbody", {id: "tr-body"})))));
   if (!state.traffic.length) loadTraffic().then(updateTraffic).catch(function (e) { state.error = e.message; render(); });
+  root.appendChild(h("section", {class: "card", style: "margin-top:16px"}, h("h3", null, "Daily statistics", h("span", {class: "r mute"}, "UTC days, last 14")), h("div", {id: "tr-daily"}, empty("Loading..."))));
+  loadDaily();
+}
+function loadDaily() {
+  api("/admin/api/stats/daily?days=14").then(function (d) {
+    var box = $("tr-daily");
+    if (!box) return;
+    clear(box);
+    var days = d.days || [];
+    if (!days.length) { box.appendChild(empty("No requests recorded yet.")); return; }
+    var n = function (v) { return v == null ? "-" : String(Math.round(v * 10) / 10); };
+    var err = function (e) { return String(e.client_4xx + e.cancelled + e.unavailable_503 + e.timeout_504 + e.server_5xx); };
+    box.appendChild(h("div", {class: "tw", style: "border:0"}, h("table", null,
+      h("thead", null, h("tr", null, [["day", ""], ["requests", "n"], ["errors", "n"], ["fallbacks", "n hide-s"], ["tokens in", "n hide-s"], ["tokens out", "n hide-s"], ["mean ttft ms", "n hide-s"], ["swaps", "n hide-s"], ["mean swap s", "n hide-s"]].map(function (x) { return h("th", {class: x[1]}, x[0]); }))),
+      h("tbody", null, days.map(function (r) {
+        return h("tr", null, h("td", null, r.day), h("td", {class: "n"}, String(r.requests)), h("td", {class: "n"}, err(r.errors)),
+          h("td", {class: "n hide-s"}, String(r.fallbacks)), h("td", {class: "n hide-s"}, String(r.tokens_in)), h("td", {class: "n hide-s"}, String(r.tokens_out)),
+          h("td", {class: "n hide-s"}, n(r.mean_ttft_ms)), h("td", {class: "n hide-s"}, String(r.swaps)), h("td", {class: "n hide-s"}, n(r.mean_swap_s)));
+      })))));
+    box.appendChild(h("p", {class: "mute", style: "margin:8px 0 0"}, d.persisted ? "Kept across restarts." : "Not persisted: counted since the last restart only."));
+  }).catch(function (e) { var box = $("tr-daily"); if (box) { clear(box); box.appendChild(empty("Daily statistics unavailable: " + e.message)); } });
 }
 function updateTraffic() {
   var body = $("tr-body");

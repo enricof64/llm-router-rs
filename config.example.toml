@@ -51,6 +51,15 @@ name = "example-client"
 key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 allowed_aliases = ["local-nothink", "local-embed"]
 
+[metrics]
+# Optional. Everything here has a default; the section can be left out.
+per_key_labels = false      # true adds vram_router_key_* series labelled by API key NAME (never the secret or its hash); off by default
+                            # because it multiplies series by the number of keys (max 256 distinct names per process, then "other")
+# persist = true            # daily aggregates (requests, error classes, fallbacks, tokens, mean TTFT, swaps) in <state_dir>/metrics.sqlite;
+                            # unset = on when server.state_dir is set; false = in-memory only. Read at startup (restart_required)
+retention_days = 90         # days of daily statistics kept (served at GET /admin/api/stats/daily?days=N)
+flush_interval_s = 30       # how often pending aggregates are written to SQLite (a crash loses at most this much)
+
 [hardware]
 backend = "nvml"                         # "nvml" | "mock"
 safety_margin_mib = 512                  # VRAM left untouched on every GPU
@@ -209,7 +218,7 @@ depends_on = ["whisper-cpp", "chatterbox"]   # wait for residents to be Ready be
 port = 9201
 health_path = "/health"
 upstream_model = "qwen4-35b"
-max_concurrency = 3
+max_concurrency = 3                          # parallel slots: held for ordinary requests too (they wait up to the slot wait, then 503); unset or 0 = unlimited for ordinary requests, 1 slot for ride
 rideable = true
 profiles = { nothink = { cache_prompt = false, chat_template_kwargs = { enable_thinking = false } } }   # keys used by common OpenAI-compatible clients
 min_free_mib = { gpu0 = 9000, gpu1 = 9000 }   # router-side check against real NVML free

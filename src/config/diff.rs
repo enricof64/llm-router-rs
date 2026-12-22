@@ -286,6 +286,12 @@ pub fn restart_required(boot: &Config, new: &Config) -> Vec<String> {
     if d.hardware_changed.iter().any(|f| f == "backend") {
         v.push("hardware.backend".into());
     }
+    if boot.metrics.persist != new.metrics.persist
+        || boot.metrics.retention_days != new.metrics.retention_days
+        || boot.metrics.flush_interval_s != new.metrics.flush_interval_s
+    {
+        v.push("metrics.persist".into());
+    }
     v
 }
 

@@ -31,7 +31,7 @@ impl Scheduler {
     }
 }
 
-async fn run_warmup(b: &Arc<Backend>) -> Result<u16, String> {
+pub(super) async fn run_warmup(b: &Arc<Backend>) -> Result<u16, String> {
     let cfg = b.cfg();
     let w = cfg.warmup.clone().ok_or("model has no warmup")?;
     // Held for the whole request: drain and idle-stop wait for it.

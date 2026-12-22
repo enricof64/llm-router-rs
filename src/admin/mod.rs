@@ -18,6 +18,7 @@ pub(crate) mod audit;
 mod config_api;
 mod edit;
 mod ops;
+mod stats;
 
 const UI_HTML: &str = include_str!("ui.html");
 
@@ -47,6 +48,7 @@ pub fn router_with_token(st: AppState, token: Option<String>) -> Router {
         .route("/admin/api/models/{name}/logs", get(logs))
         .route("/admin/api/route-test", post(route_test))
         .route("/admin/api/traffic", get(traffic))
+        .route("/admin/api/stats/daily", get(stats::daily))
         .route("/metrics", get(metrics))
         .route("/admin/api/config", get(config_api::get_config))
         .route("/admin/api/config/reload", post(config_api::reload))
@@ -149,7 +151,7 @@ fn model_info(a: &Admin) -> Value {
             json!({
                 "tier": c.tier,
                 "capabilities": c.capabilities,
-                "max_concurrency": c.max_concurrency,
+                "max_concurrency": c.slots(),
                 "rideable": c.rideable,
                 "ttl_idle_s": c.ttl_idle_s,
                 "park": c.park.map(|p| format!("{p:?}").to_lowercase()),
@@ -338,7 +340,7 @@ async fn route_test(State(a): State<Admin>, Json(req): Json<RouteTest>) -> Respo
             if r.ride && !b.cfg().rideable {
                 reasons.push("backend is not rideable".into());
             }
-            if r.ride && b.in_flight() >= b.cfg().max_concurrency as usize {
+            if r.ride && b.in_flight() >= b.cfg().slots() {
                 reasons.push("ride request would wait for a free slot (no swap)".into());
             }
         } else if p.suppressed {

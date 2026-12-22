@@ -4,12 +4,23 @@
 //! series are `Arc<atomic>` values found through a read-locked map (the write lock is only taken to create a series, and
 //! label cardinality is bounded by the config). Gauges that mirror scheduler/hardware state are computed on scrape.
 //! No prompt or response content is ever recorded: only ids, names, sizes and timings.
+pub mod daily;
 use crate::scheduler::{BackendState, Scheduler};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+tokio::task_local! {
+    /// Name of the configured API key the current request authenticated with (`none` when it has none), set by the gateway
+    /// middleware only while `metrics.per_key_labels` is on. Read by [`Metrics::begin`].
+    pub static REQUEST_KEY: String;
+}
+/// Distinct key names that get their own series per process; later ones collapse to `other`.
+const MAX_KEY_SERIES: usize = 256;
+/// Bytes of a JSON body's tail kept to find the `usage` counters of a non-stream response.
+const TAIL: usize = 2048;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const SEP: char = '\u{1f}';
@@ -26,6 +37,9 @@ impl Counter {
         self.0.fetch_add(n, Ordering::Relaxed);
     }
 }
+
+#[derive(Default)]
+struct Gauge(AtomicI64);
 
 struct Histogram {
     bounds: &'static [f64],
@@ -143,6 +157,14 @@ struct Inner {
     crashes: Family<Counter>,
     restarts: Family<Counter>,
     admission: Family<Counter>,
+    tokens_per_s_nonstream: Family<Histogram>,
+    queue_waiting: Family<Gauge>,
+    queue_wait: Family<Histogram>,
+    key_requests: Family<Counter>,
+    key_duration: Family<Histogram>,
+    key_tokens: Family<Counter>,
+    key_names: Mutex<std::collections::HashSet<String>>,
+    daily: Arc<daily::Daily>,
     keepalives: Counter,
     queue_interactive: AtomicI64,
     queue_background: AtomicI64,
@@ -179,6 +201,14 @@ impl Metrics {
             crashes: Family::new(Counter::default),
             restarts: Family::new(Counter::default),
             admission: Family::new(Counter::default),
+            tokens_per_s_nonstream: Family::new(|| Histogram::new(RATES)),
+            queue_waiting: Family::new(Gauge::default),
+            queue_wait: Family::new(|| Histogram::new(SECONDS)),
+            key_requests: Family::new(Counter::default),
+            key_duration: Family::new(|| Histogram::new(SECONDS)),
+            key_tokens: Family::new(Counter::default),
+            key_names: Mutex::new(Default::default()),
+            daily: Arc::new(daily::Daily::default()),
             keepalives: Counter::default(),
             queue_interactive: AtomicI64::new(0),
             queue_background: AtomicI64::new(0),
@@ -224,16 +254,51 @@ impl Metrics {
         self.0.swaps.get(&[from, to]).inc(1);
         self.0.swap_duration.get(&[from, to]).observe(secs);
         self.0.events.swap_done(from, to, secs);
+        self.0.daily.record_swap(&daily::day_of(now_ms()), to, secs);
     }
     pub fn swap_failed(&self, model: &str, reason: &str) {
         self.0.swap_failures.get(&[reason]).inc(1);
         self.0.events.swap_failed(model, reason);
+        self.0.daily.record_swap_failure(&daily::day_of(now_ms()), model);
     }
 
-    /// Counts a request as waiting in its lane until the guard drops.
-    pub fn queue_guard(&self, interactive: bool) -> QueueGuard {
+    /// Counts a request as waiting for admission (slot, start or swap of `model`) until the guard drops; the time spent
+    /// waiting is observed then. `model` must be a configured backend name (bounded label).
+    pub fn queue_guard(&self, model: &str, interactive: bool) -> QueueGuard {
         self.lane(interactive).fetch_add(1, Ordering::Relaxed);
-        QueueGuard { m: self.clone(), interactive }
+        let lane = if interactive { "interactive" } else { "background" };
+        let waiting = self.0.queue_waiting.get(&[model, lane]);
+        waiting.0.fetch_add(1, Ordering::Relaxed);
+        QueueGuard { m: self.clone(), interactive, model: model.to_string(), waiting, since: Instant::now() }
+    }
+
+    /// Series label for an API key name: configured names only (the gateway guarantees it), capped per process.
+    fn key_label(&self, name: &str) -> String {
+        let mut set = self.0.key_names.lock().unwrap();
+        if set.contains(name) || (set.len() < MAX_KEY_SERIES && set.insert(name.to_string())) { name.to_string() } else { "other".into() }
+    }
+
+    /// Daily aggregates (persisted when a store is attached).
+    pub fn daily(&self) -> &Arc<daily::Daily> {
+        &self.0.daily
+    }
+
+    /// Open `<state_dir>/metrics.sqlite` and start the periodic flush, when `server.state_dir` is set and `metrics.persist`
+    /// is not false. `Ok(false)` = persistence is off (daily statistics stay in memory only). Call once at startup.
+    pub fn start_persistence(&self, cfg: &crate::config::Config) -> Result<bool, String> {
+        let Some(dir) = cfg.server.state_dir.as_deref().filter(|_| cfg.metrics.persist != Some(false)) else { return Ok(false) };
+        let store = Arc::new(daily::Store::open(Some(std::path::Path::new(dir)))?);
+        let retention = cfg.metrics.retention_days.clamp(1, 3650);
+        if !self.0.daily.attach(store, retention) {
+            return Ok(true);
+        }
+        daily::spawn_flusher(self.0.daily.clone(), cfg.metrics.flush_interval_s);
+        Ok(true)
+    }
+
+    /// Write pending daily aggregates now (shutdown, tests).
+    pub async fn flush_persistence(&self) {
+        self.0.daily.flush(now_ms()).await;
     }
     fn lane(&self, interactive: bool) -> &AtomicI64 {
         if interactive { &self.0.queue_interactive } else { &self.0.queue_background }
@@ -272,6 +337,11 @@ impl Metrics {
             completed: false,
             stream: false,
             tokens: None,
+            tokens_in: None,
+            attached: None,
+            json_body: None,
+            tail: Vec::new(),
+            key: REQUEST_KEY.try_with(|k| self.key_label(k)).ok(),
         }
     }
 
@@ -304,7 +374,37 @@ impl Metrics {
                     i.tokens_per_s.get(&[&t.backend]).observe(n as f64 / secs);
                 }
             }
+        } else if let (Some(n), Some(a), Some(l), true) = (t.tokens, t.attached, t.last_chunk, status < 400) {
+            // Non-stream: completion tokens over the time from the backend being attached (queue and swap are over) to the
+            // last body byte. It includes prefill, so it has its own histogram (not comparable to the stream rate).
+            let secs = l.saturating_duration_since(a).as_secs_f64();
+            if n > 0 && secs > 0.001 {
+                i.tokens_per_s_nonstream.get(&[&t.backend]).observe(n as f64 / secs);
+            }
         }
+        if let Some(k) = &t.key {
+            let class = format!("{}xx", status / 100);
+            i.key_requests.get(&[k, &t.alias, &class]).inc(1);
+            i.key_duration.get(&[k]).observe(dur.as_secs_f64());
+            if let Some(n) = t.tokens_in {
+                i.key_tokens.get(&[k, "in"]).inc(n);
+            }
+            if let Some(n) = t.tokens {
+                i.key_tokens.get(&[k, "out"]).inc(n);
+            }
+        }
+        i.daily.record_request(
+            &daily::day_of(t.time_ms),
+            &daily::ReqSample {
+                alias: &t.alias,
+                backend: &t.backend,
+                status,
+                fallback: t.fallback_used,
+                tokens_in: t.tokens_in.unwrap_or(0),
+                tokens_out: t.tokens.unwrap_or(0),
+                ttft_ms: if t.stream { ttfb.map(|d| d.as_millis() as u64) } else { None },
+            },
+        );
         let e = TrafficEntry {
             id: t.id.clone(),
             time_ms: t.time_ms,
@@ -389,6 +489,47 @@ impl Metrics {
         let _ = writeln!(o, "{pre}queue_depth{{lane=\"interactive\"}} {}", i.queue_interactive.load(Ordering::Relaxed).max(0));
         let _ = writeln!(o, "{pre}queue_depth{{lane=\"background\"}} {}", i.queue_background.load(Ordering::Relaxed).max(0));
 
+        header(
+            &mut o,
+            &format!("{pre}queue_waiting"),
+            "Requests waiting for admission (slot, start or swap), per model and lane.",
+            "gauge",
+        );
+        for (k, g) in i.queue_waiting.snapshot() {
+            let _ = writeln!(o, "{pre}queue_waiting{} {}", labels(&["model", "lane"], &k, None), g.0.load(Ordering::Relaxed).max(0));
+        }
+        render_hist(
+            &mut o,
+            &format!("{pre}queue_wait_seconds"),
+            "Time a request waited for admission (slot, start or swap), per model and lane.",
+            &["model", "lane"],
+            &i.queue_wait,
+        );
+        render_hist(
+            &mut o,
+            &format!("{pre}tokens_per_second_nonstream"),
+            "Completion tokens over backend-attached to last byte, non-stream responses that carried usage (includes prefill).",
+            &["backend"],
+            &i.tokens_per_s_nonstream,
+        );
+        if !i.key_requests.snapshot().is_empty() {
+            render_counters(
+                &mut o,
+                &format!("{pre}key_requests_total"),
+                "Finished requests per API key name (metrics.per_key_labels).",
+                &["key", "alias", "status_class"],
+                &i.key_requests,
+            );
+            render_hist(
+                &mut o,
+                &format!("{pre}key_request_duration_seconds"),
+                "Request duration per API key name.",
+                &["key"],
+                &i.key_duration,
+            );
+            render_counters(&mut o, &format!("{pre}key_tokens_total"), "Usage tokens per API key name.", &["key", "kind"], &i.key_tokens);
+        }
+
         header(&mut o, &format!("{pre}test_mode"), "1 while test mode (hold the pool) is on.", "gauge");
         let _ = writeln!(o, "{pre}test_mode {}", u8::from(sched.test_mode_on()));
 
@@ -461,11 +602,27 @@ impl Metrics {
 pub struct QueueGuard {
     m: Metrics,
     interactive: bool,
+    model: String,
+    waiting: Arc<Gauge>,
+    since: Instant,
 }
 impl Drop for QueueGuard {
     fn drop(&mut self) {
         self.m.lane(self.interactive).fetch_sub(1, Ordering::Relaxed);
+        self.waiting.0.fetch_sub(1, Ordering::Relaxed);
+        let lane = if self.interactive { "interactive" } else { "background" };
+        self.m.0.queue_wait.get(&[&self.model, lane]).observe(self.since.elapsed().as_secs_f64());
     }
+}
+
+/// Last unsigned integer value of `"<key>":<n>` in `hay`.
+fn last_num(hay: &[u8], key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let n = needle.as_bytes();
+    let at = hay.windows(n.len()).rposition(|w| w == n)?;
+    let rest = hay[at + n.len()..].trim_ascii_start().strip_prefix(b":")?.trim_ascii_start();
+    let end = rest.iter().position(|c| !c.is_ascii_digit()).unwrap_or(rest.len());
+    std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
 }
 
 /// Accumulates what one request did; recorded exactly once when it drops (so a client that disconnects mid-stream
@@ -488,7 +645,15 @@ pub struct Trace {
     fallback_used: bool,
     completed: bool,
     stream: bool,
+    /// Completion/output tokens from a `usage` object (stream chunk or the tail of a non-stream JSON body).
     tokens: Option<u64>,
+    tokens_in: Option<u64>,
+    /// When the backend was attached (queue and swap are over): start of the non-stream generation time.
+    attached: Option<Instant>,
+    /// Non-stream: does the body look like JSON (first non-blank byte `{`)? Audio and other bodies are never scanned.
+    json_body: Option<bool>,
+    tail: Vec<u8>,
+    key: Option<String>,
 }
 
 impl Trace {
@@ -503,6 +668,7 @@ impl Trace {
         self.queue_ms = queue_ms;
         self.swap_ms = swap_ms;
         self.fallback_used = fallback;
+        self.attached = Some(Instant::now());
     }
     pub fn set_status(&mut self, s: u16) {
         self.status = s;
@@ -520,22 +686,49 @@ impl Trace {
         }
         self.last_chunk = Some(now);
         self.bytes += b.len() as u64;
-        const NEEDLE: &[u8] = b"\"completion_tokens\"";
-        if self.stream && b.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
-            for line in b.split(|c| *c == b'\n') {
-                if let Some(rest) = line.strip_prefix(b"data:") {
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(rest.trim_ascii()) {
-                        if let Some(n) = v["usage"]["completion_tokens"].as_u64() {
-                            self.tokens = Some(n);
+        const NEEDLES: [&[u8]; 2] = [b"\"completion_tokens\"", b"\"output_tokens\""];
+        if self.stream {
+            if NEEDLES.iter().any(|n| b.windows(n.len()).any(|w| w == *n)) {
+                for line in b.split(|c| *c == b'\n') {
+                    if let Some(rest) = line.strip_prefix(b"data:") {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(rest.trim_ascii()) {
+                            for u in [&v["usage"], &v["response"]["usage"]] {
+                                if let Some(n) = u["completion_tokens"].as_u64().or_else(|| u["output_tokens"].as_u64()) {
+                                    self.tokens = Some(n);
+                                }
+                                if let Some(n) = u["prompt_tokens"].as_u64().or_else(|| u["input_tokens"].as_u64()) {
+                                    self.tokens_in = Some(n);
+                                }
+                            }
                         }
                     }
                 }
             }
+        } else {
+            if self.json_body.is_none() {
+                self.json_body = b.iter().find(|c| !c.is_ascii_whitespace()).map(|c| *c == b'{');
+            }
+            if self.json_body == Some(true) {
+                self.tail.extend_from_slice(&b[b.len().saturating_sub(TAIL)..]);
+                if self.tail.len() > TAIL {
+                    self.tail.drain(..self.tail.len() - TAIL);
+                }
+            }
         }
+    }
+
+    /// Non-stream bodies: read the `usage` counters from the kept tail.
+    fn resolve_tokens(&mut self) {
+        if self.stream || self.tail.is_empty() {
+            return;
+        }
+        self.tokens = last_num(&self.tail, "completion_tokens").or_else(|| last_num(&self.tail, "output_tokens"));
+        self.tokens_in = last_num(&self.tail, "prompt_tokens").or_else(|| last_num(&self.tail, "input_tokens"));
     }
 }
 impl Drop for Trace {
     fn drop(&mut self) {
+        self.resolve_tokens();
         self.m.clone().finish(self);
     }
 }
@@ -545,5 +738,55 @@ pub fn accept_or_generate(m: &Metrics, client: Option<&str>) -> String {
     match client {
         Some(c) if !c.is_empty() && c.len() <= 128 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)) => c.to_string(),
         _ => m.new_request_id(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn last_num_reads_the_final_usage_value() {
+        let t = br#"{"x":"completion_tokens 5","usage":{"prompt_tokens": 12,"completion_tokens":34,"total_tokens":46},"timings":{}}"#;
+        assert_eq!(last_num(t, "completion_tokens"), Some(34));
+        assert_eq!(last_num(t, "prompt_tokens"), Some(12));
+        assert_eq!(last_num(t, "output_tokens"), None);
+    }
+
+    #[test]
+    fn key_label_cardinality_is_capped() {
+        let m = Metrics::new(10);
+        for i in 0..(MAX_KEY_SERIES + 50) {
+            m.key_label(&format!("key{i}"));
+        }
+        assert_eq!(m.0.key_names.lock().unwrap().len(), MAX_KEY_SERIES);
+        assert_eq!(m.key_label("brand-new"), "other");
+        assert_eq!(m.key_label("key0"), "key0");
+    }
+
+    #[tokio::test]
+    async fn non_stream_usage_is_read_across_chunks_and_gives_a_rate() {
+        let m = Metrics::new(10);
+        let mut tr = m.begin("r1".into(), "a", "interactive");
+        tr.set_backend("b", 0, 0, false);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let body =
+            format!("{{\"choices\":[{}],\"usage\":{{\"prompt_tokens\":3,\"completion_tokens\":40}}}}", "\"x\",".repeat(3000) + "\"y\"");
+        let b = body.as_bytes();
+        let cut = b.len() - 30; // the needle is split by the chunk boundary
+        tr.chunk(&b[..cut]);
+        tr.chunk(&b[cut..]);
+        tr.set_status(200);
+        tr.complete();
+        drop(tr);
+        let h = m.0.tokens_per_s_nonstream.get(&["b"]);
+        assert_eq!(h.count.load(Ordering::Relaxed), 1);
+        let e = m.traffic(1);
+        assert_eq!(e[0].status, 200);
+        // audio-like bodies are never scanned
+        let mut tr = m.begin("r2".into(), "a", "interactive");
+        tr.chunk(b"RIFF....\"completion_tokens\":9");
+        assert!(tr.tail.is_empty());
     }
 }
