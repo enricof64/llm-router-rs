@@ -86,15 +86,47 @@ fn tokens_of(len: usize) -> u64 {
     (len as u64).div_ceil(3)
 }
 
-/// `(input tokens, output cap)` estimated from the client's request body.
+/// Most choices (`n` / `best_of`) one request may ask for; more is clamped in the request that is sent upstream.
+const MAX_CHOICES: u64 = 128;
+const OUT_KEYS: [&str; 3] = ["max_tokens", "max_completion_tokens", "max_output_tokens"];
+
+/// A positive number the way a provider would read it: integers and whole-ish floats (`4096.0`), rounded up.
+fn num_of(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.ceil() as u64))
+}
+
+/// Output the client allows per choice: the MAXIMUM of every limit key it sent (providers do not agree on which key wins),
+/// the default when it sent none.
+fn out_limit(body: &Value) -> u64 {
+    OUT_KEYS.iter().filter_map(|k| body.get(*k).and_then(num_of)).max().unwrap_or(DEFAULT_MAX_OUT_TOKENS).clamp(1, MAX_OUT_TOKENS_CAP)
+}
+
+/// Choices generated (and billed) per request: the largest of `n` and `best_of`, at least 1.
+fn choices_of(body: &Value) -> u64 {
+    ["n", "best_of"].iter().filter_map(|k| body.get(*k).and_then(num_of)).max().unwrap_or(1).clamp(1, MAX_CHOICES)
+}
+
+/// Make the body that is sent upstream carry exactly what was reserved: every output-limit key is clamped to the reserved
+/// per-choice cap and `n` / `best_of` to the reserved number of choices (a key the client did not send stays absent).
+fn bind_to_reservation(body: &mut Value, out: u64) {
+    let Some(o) = body.as_object_mut() else { return };
+    for k in OUT_KEYS {
+        if let Some(n) = o.get(k).and_then(num_of) {
+            o.insert(k.into(), json!(n.clamp(1, out)));
+        }
+    }
+    for k in ["n", "best_of"] {
+        if let Some(n) = o.get(k).and_then(num_of) {
+            o.insert(k.into(), json!(n.clamp(1, MAX_CHOICES)));
+        }
+    }
+}
+
+/// `(input tokens, total output cap)` estimated from the client's request body: the largest output limit times the number
+/// of choices.
 fn estimate_tokens(body: &Value) -> (u64, u64) {
     let input = tokens_of(body.to_string().len());
-    let out = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
-        .iter()
-        .find_map(|k| body.get(*k).and_then(Value::as_u64))
-        .unwrap_or(DEFAULT_MAX_OUT_TOKENS)
-        .clamp(1, MAX_OUT_TOKENS_CAP);
-    (input, out)
+    (input, out_limit(body).saturating_mul(choices_of(body)))
 }
 
 /// Characters of generated text in a chunk (`delta`) or a complete response (`message`): content, reasoning, tool calls.
@@ -295,7 +327,10 @@ pub async fn handle(
         );
     }
     let now = st.api.now_ms();
+    let mut v = v;
     let (in_tokens, max_out) = estimate_tokens(&v);
+    let per_choice = out_limit(&v);
+    bind_to_reservation(&mut v, per_choice);
     let mut budget_err = None;
     let mut chosen = None;
     for d in allowed {

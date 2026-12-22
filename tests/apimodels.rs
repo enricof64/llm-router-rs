@@ -351,7 +351,7 @@ async fn budget_window_cost_and_streamed_usage() {
     let extra = json!({"litellm_params": {"max_budget": 0.0099, "budget_duration": "1h"}});
     assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, extra)).await.0, 200);
     for i in 0..5 {
-        assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200, "request {i}");
+        assert_eq!(t.chat_as(KA, "paid-a", json!({"max_tokens": 50})).await.0, 200, "request {i}");
     }
     let hits = t.up.hits();
     let info = t.info().await;
@@ -373,7 +373,7 @@ async fn budget_window_cost_and_streamed_usage() {
 
     // window elapses -> spend resets and the model answers again
     t.api().advance_clock(3_601_000);
-    assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200);
+    assert_eq!(t.chat_as(KA, "paid-a", json!({"max_tokens": 50})).await.0, 200);
     let info = t.info().await;
     assert!((T::spend_of(&info, "dep-1") - 0.002).abs() < 1e-9, "window spend restarted");
     assert!((info["data"][0]["model_info"]["spend_total"].as_f64().unwrap() - 0.012).abs() < 1e-9);
@@ -384,7 +384,7 @@ async fn budget_window_cost_and_streamed_usage() {
         .http
         .post(format!("{}/v1/chat/completions", t.rig.url))
         .bearer_auth(KA)
-        .json(&json!({"model": "paid-a", "stream": true, "messages": []}))
+        .json(&json!({"model": "paid-a", "stream": true, "messages": [], "max_tokens": 50}))
         .send()
         .await
         .unwrap();
@@ -410,7 +410,7 @@ async fn budget_window_cost_and_streamed_usage() {
         .http
         .post(format!("{}/v1/chat/completions", t.rig.url))
         .bearer_auth(KA)
-        .json(&json!({"model": "paid-a", "stream": true, "stream_options": {"include_usage": true}, "messages": []}))
+        .json(&json!({"model": "paid-a", "stream": true, "stream_options": {"include_usage": true}, "messages": [], "max_tokens": 50}))
         .send()
         .await
         .unwrap();
@@ -626,13 +626,13 @@ async fn anthropic_errors_budget_and_thinking_selection() {
     assert_eq!(t.new_model(d).await.0, 200);
     // error mapping: 529 overloaded -> 503, shown as last_error
     an.status.store(529, Ordering::SeqCst);
-    let (s, v, raw) = t.chat_as(KA, "claude-x", json!({})).await;
+    let (s, v, raw) = t.chat_as(KA, "claude-x", json!({"max_tokens": 50})).await;
     assert_eq!(s, 503, "{raw}");
     assert_eq!(v["error"]["code"], "overloaded_error");
     assert_eq!(t.info().await["data"][0]["model_info"]["last_error"], "HTTP 529");
     an.status.store(200, Ordering::SeqCst);
     // adaptive thinking is what reaches the provider
-    assert_eq!(t.chat_as(KA, "claude-x", json!({"reasoning_effort": "high"})).await.0, 200);
+    assert_eq!(t.chat_as(KA, "claude-x", json!({"reasoning_effort": "high", "max_tokens": 50})).await.0, 200);
     assert_eq!(an.seen.lock().unwrap().last().unwrap().1["thinking"]["type"], "adaptive");
     // one request cost AN_COST (> 0.003): the next one is refused before the provider is called
     let hits = an.seen.lock().unwrap().len();
@@ -1063,4 +1063,29 @@ async fn api_base_must_not_silently_receive_the_stored_key() {
     // changing the provider keeps another provider's key: needs a new one
     assert_eq!(patch("dep-d", json!({"litellm_params": {"model": "mistral/m"}})).await.0, 400);
     assert_eq!(patch("dep-d", json!({"litellm_params": {"model": "mistral/m", "api_key": "sk-m", "api_base": null}})).await.0, 200);
+}
+
+#[tokio::test]
+async fn budget_reservation_cannot_be_dodged_with_competing_keys_or_choices() {
+    let t = setup().await;
+    // price: 1e-5 in, 2e-5 out -> 1000 output tokens reserve ~0.02
+    let extra = json!({"litellm_params": {"max_budget": 0.05}});
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, extra)).await.0, 200);
+    // a small max_tokens next to a huge max_completion_tokens: the maximum is reserved (refused), not the first key
+    let (s, v, _) = t.chat_as(KA, "paid-a", json!({"max_tokens": 1, "max_completion_tokens": 900_000})).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (400, Some("budget_exceeded")));
+    // n multiplies the reservation
+    let (s, _, _) = t.chat_as(KA, "paid-a", json!({"max_tokens": 1000, "n": 50})).await;
+    assert_eq!(s, 400);
+    let (s, _, _) = t.chat_as(KA, "paid-a", json!({"max_tokens": 1000, "best_of": 50})).await;
+    assert_eq!(s, 400);
+    assert_eq!(t.up.hits(), 0, "nothing was sent upstream");
+    // a lone request that cannot fit what is left is refused too (no idle exception)
+    let (s, _, _) = t.chat_as(KA, "paid-a", json!({"max_tokens": 5000})).await;
+    assert_eq!(s, 400);
+    // what fits goes through, and the body upstream carries the clamped values
+    let (s, _, _) = t.chat_as(KA, "paid-a", json!({"max_tokens": 100, "max_output_tokens": 50, "n": 2})).await;
+    assert_eq!(s, 200);
+    let sent = t.up.last().1;
+    assert_eq!((sent["max_tokens"].as_u64(), sent["max_output_tokens"].as_u64(), sent["n"].as_u64()), (Some(100), Some(50), Some(2)));
 }
