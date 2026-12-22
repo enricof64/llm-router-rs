@@ -133,12 +133,18 @@ pub async fn wav16k_mono(bin: &str, input: Bytes, timeout: Duration, max_out: u6
         let _ = (&mut stderr).take(4096).read_to_end(&mut e).await;
         e
     };
+    // Writer and stderr collector run as tasks so the output reader can decide first: once the cap is hit (or the read
+    // fails) ffmpeg is killed at once instead of waiting for the other two to finish on their own.
+    let mut write_h = tokio::spawn(write);
+    let mut err_h = tokio::spawn(err);
     let run = async {
-        let ((), (n, mut out), e) = tokio::join!(write, read, err);
+        let (n, mut out) = read.await;
         if n.is_err() || out.len() as u64 > max_out {
             let _ = child.kill().await;
             return Err(NormErr::Failed(format!("normalized audio exceeds the {max_out} byte cap")));
         }
+        let _ = (&mut write_h).await;
+        let e = (&mut err_h).await.unwrap_or_default();
         let status = child.wait().await.map_err(|e| NormErr::Failed(e.to_string()))?;
         if !status.success() || out.is_empty() {
             let msg = String::from_utf8_lossy(&e).trim().to_string();
@@ -147,10 +153,13 @@ pub async fn wav16k_mono(bin: &str, input: Bytes, timeout: Duration, max_out: u6
         fix_wav_sizes(&mut out);
         Ok(Bytes::from(out))
     };
-    match tokio::time::timeout(timeout, run).await {
+    let res = match tokio::time::timeout(timeout, run).await {
         Ok(r) => r,
         Err(_) => Err(NormErr::Failed(format!("{bin} did not finish within {}s", timeout.as_secs_f64()))),
-    }
+    };
+    write_h.abort();
+    err_h.abort();
+    res
 }
 
 #[cfg(test)]
@@ -183,6 +192,26 @@ mod tests {
         // not a WAV: heuristic / 44-byte header assumption
         assert!((estimate_secs(&vec![7u8; 160_000], false) - 10.0).abs() < 1e-9);
         assert!((estimate_secs(&vec![7u8; 320_044], true) - 10.0).abs() < 1e-9);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_over_the_cap_kills_ffmpeg_without_waiting_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vr-fake-ffmpeg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("ffmpeg");
+        // Emits more than the cap, then lingers with stderr open and without reading stdin.
+        std::fs::write(&bin, "#!/bin/sh\nhead -c 100000 /dev/zero\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t0 = std::time::Instant::now();
+        let r = wav16k_mono(bin.to_str().unwrap(), Bytes::from_static(b"x"), Duration::from_secs(10), 1000).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        match r {
+            Err(NormErr::Failed(m)) => assert!(m.contains("byte cap"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "waited for ffmpeg: {:?}", t0.elapsed());
     }
 
     #[test]

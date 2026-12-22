@@ -203,3 +203,49 @@ async fn transcription_response_model_is_the_requested_alias() {
     assert_eq!(v["model"], "whisper-1", "response `model` reports the alias the client asked for");
     assert_eq!(v["model_seen"], "whisper-up", "the engine still received the upstream id");
 }
+
+/// `whisper` cannot be made hot (needs more VRAM than the GPU has), so the alias falls to `stt-fallback`.
+fn dead_primary_cfg(fallback_extra: &str) -> String {
+    let c = rigx::CFG.replace(
+        "tier=\"gpu_resident\"\ndriver=\"process\"\ncommand=\"x\"\nport=2\nupstream_model=\"whisper-up\"\nreserved_vram_mib = { gpu0 = 2000 }\nautostart = true",
+        "tier=\"gpu_exclusive\"\ndriver=\"process\"\ncommand=\"x\"\nport=2\nupstream_model=\"whisper-up\"\nmin_free_mib = { gpu0 = 30000 }",
+    );
+    assert_ne!(c, rigx::CFG);
+    c.replace("upstream_model=\"stt-fallback-up\"", &format!("upstream_model=\"stt-fallback-up\"\n{fallback_extra}"))
+}
+
+#[tokio::test]
+async fn streamed_upload_applies_the_fallback_audio_gate() {
+    let _g = SERIAL.lock().await;
+    let w = world(&dead_primary_cfg("fallback_max_audio_s = 10.0")).await;
+    // 3 MiB known length = ~196 s by the content-length heuristic, far above the 10 s limit of the fallback.
+    let (f, _) = form("whisper-1", 3 * MIB, true, false);
+    let r = post_form(&w, f).await;
+    assert_eq!(r.status(), 503);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "audio_too_long_for_fallback", "{v}");
+    assert_eq!(w.hits["stt-fallback"].load(Ordering::SeqCst), 0, "fallback engine must not be contacted");
+}
+
+#[tokio::test]
+async fn streamed_upload_fallback_is_flagged_and_counted() {
+    let _g = SERIAL.lock().await;
+    let w = world(&dead_primary_cfg("")).await;
+    let (f, sum) = form("whisper-1", 3 * MIB, true, false);
+    let r = post_form(&w, f).await;
+    assert_eq!(r.status(), 200);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["backend"], "stt-fallback");
+    assert_eq!(v["sum"], sum);
+    let m = &w.rig.sched.metrics;
+    let t0 = std::time::Instant::now();
+    let e = loop {
+        if let Some(e) = m.traffic(5).into_iter().find(|e| e.alias == "whisper-1") {
+            break e;
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "trace never recorded");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert!(e.fallback_used, "traffic entry must say a fallback answered");
+    assert!(m.render(&w.rig.sched).contains("fallbacks_total{from=\"whisper\",to=\"stt-fallback\"} 1"));
+}

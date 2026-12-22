@@ -383,9 +383,26 @@ async fn stream_upload(
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
     let mut chosen: Option<Attempt> = None;
-    for cand in cands {
+    // Audio length as far as it is known (Content-Length only: the body is not held). Chunked uploads count as 0 here.
+    let secs = content_length.map(normalize::estimate_secs_from_len).unwrap_or(0.0);
+    let mut skipped: Option<(f64, f64, String)> = None;
+    for (i, cand) in cands.into_iter().enumerate() {
+        // Same fallback gate as the buffered path: a fallback candidate refuses audio above its `fallback_max_audio_s`.
+        if i > 0 {
+            if let Some(b) = st.sched.backend(&cand) {
+                let lim = b.cfg().fallback_max_audio_s;
+                if lim > 0.0 && secs > lim {
+                    skipped.get_or_insert((secs, lim, cand.clone()));
+                    continue;
+                }
+            }
+        }
         match prepare(&st, &cfg, &cand, prio, false, req_id(&headers)).await {
-            Ok(a) => {
+            Ok(mut a) => {
+                if i > 0 {
+                    a.fallback = true;
+                    st.metrics.fallback(&resolved.backend, &cand);
+                }
                 chosen = Some(a);
                 break;
             }
@@ -393,7 +410,15 @@ async fn stream_upload(
             Err(Prep::Retry) => {}
         }
     }
-    let Some(att) = chosen else { return rec(tr, last) };
+    let Some(att) = chosen else {
+        return rec(
+            tr,
+            match skipped {
+                Some((s, l, n)) => audio::gate_error(s, l, &n),
+                None => last,
+            },
+        );
+    };
     let new_head = match &walked {
         Some((parts, at)) => rebuild_head(&head, parts, *at, &boundary, &att.upstream_model, &resolved),
         None => {
@@ -440,7 +465,6 @@ async fn stream_upload(
     }
     // No fallback past this point: the upload cannot be replayed. The duration-aware timeout still applies.
     let mcfg = st.sched.backend(&att.backend).map(|b| b.cfg());
-    let secs = content_length.map(normalize::estimate_secs_from_len).unwrap_or(0.0);
     let budget = mcfg.as_ref().and_then(|m| first_byte::budget_for(m, false, secs));
     // No header timeout here: the clock would include the time the client takes to upload (see ARCHITECTURE §15).
     match first_byte::send(rb, budget, None).await {

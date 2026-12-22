@@ -108,3 +108,82 @@ async fn none_mode_needs_no_token_even_with_keys_configured() {
     let r = rig_with(&cfg).await;
     assert_eq!(r.http.get(format!("{}/running", r.compat_url)).send().await.unwrap().status(), 200);
 }
+
+/// Remote backend whose upstream echoes the Authorization header it received, for the credential-attach tests.
+async fn echo_auth_rig(compat_auth: &str) -> (String, reqwest::Client) {
+    use axum::extract::Request;
+    use axum::routing::get;
+    let up = axum::Router::new().route(
+        "/v1/models",
+        get(|req: Request| async move {
+            let a = req.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            axum::Json(serde_json::json!({"auth": a}))
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, up).await.unwrap() });
+    // SAFETY: test-only env var with a unique name.
+    unsafe { std::env::set_var("VR_TEST_UPSTREAM_KEY", "router-secret") };
+    use sha2::Digest;
+    let key_hash = hex::encode(sha2::Sha256::digest(b"secret"));
+    let toml = format!(
+        r#"
+[server]
+listen="x"
+admin_listen="y"
+compat_auth="{compat_auth}"
+api_keys=[{{name="k", key_sha256="{key_hash}", allowed_aliases=["*"]}}]
+[hardware]
+backend="mock"
+[models.cloud]
+tier="remote"
+driver="remote_http"
+base_url="{base}/v1"
+api_key_env="VR_TEST_UPSTREAM_KEY"
+upstream_model="cloud-up"
+"#
+    );
+    let cfg = std::sync::Arc::new(vram_router::config::Config::parse(&toml).unwrap());
+    let mut drivers: std::collections::HashMap<String, std::sync::Arc<dyn vram_router::drivers::RuntimeDriver>> = Default::default();
+    drivers.insert("cloud".into(), std::sync::Arc::new(vram_router::drivers::remote::RemoteHttpDriver::new("cloud", &cfg.models["cloud"])));
+    let hw = std::sync::Arc::new(vram_router::hardware::MockMonitor::new(vec![], 1_000_000));
+    let sched = vram_router::scheduler::Scheduler::new(cfg.clone(), hw, drivers, std::sync::Arc::new(Default::default()));
+    sched.boot().await;
+    let st = vram_router::gateway::AppState::new(cfg, sched);
+    let cl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", cl.local_addr().unwrap());
+    let app = vram_router::compat::compat_router(st);
+    tokio::spawn(async move { axum::serve(cl, app).await.unwrap() });
+    (url, reqwest::Client::new())
+}
+
+#[tokio::test]
+async fn upstream_never_attaches_router_credential_for_a_fake_token() {
+    let (url, http) = echo_auth_rig("none").await;
+    let u = format!("{url}/upstream/cloud/v1/models");
+    let fake: serde_json::Value = http.get(&u).bearer_auth("anything").send().await.unwrap().json().await.unwrap();
+    assert_eq!(fake["auth"], "", "router credential leaked to an unauthenticated caller");
+    let none: serde_json::Value = http.get(&u).send().await.unwrap().json().await.unwrap();
+    assert_eq!(none["auth"], "");
+    let real: serde_json::Value = http.get(&u).bearer_auth("secret").send().await.unwrap().json().await.unwrap();
+    assert_eq!(real["auth"], "Bearer router-secret");
+}
+
+#[tokio::test]
+async fn compat_health_is_open_even_in_bearer_mode() {
+    let (url, http) = echo_auth_rig("bearer").await;
+    assert_eq!(http.get(format!("{url}/health")).send().await.unwrap().status(), 200);
+    assert_eq!(http.get(format!("{url}/running")).send().await.unwrap().status(), 401);
+}
+
+#[tokio::test]
+async fn bearer_scheme_is_case_insensitive() {
+    let r = rig_with(&bearer_cfg()).await;
+    let url = format!("{}/running", r.compat_url);
+    for h in ["bearer secret", "BEARER secret", "Bearer secret"] {
+        assert_eq!(r.http.get(&url).header("authorization", h).send().await.unwrap().status(), 200, "{h}");
+    }
+    assert_eq!(r.http.get(&url).header("authorization", "Basic secret").send().await.unwrap().status(), 401);
+    assert_eq!(r.http.get(&url).header("authorization", "bearer").send().await.unwrap().status(), 401);
+}

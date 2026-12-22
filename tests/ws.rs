@@ -55,11 +55,15 @@ struct World {
 }
 
 async fn world(refuse_whisper: bool) -> World {
+    world_refusing(if refuse_whisper { &["whisper"] } else { &[] }).await
+}
+
+async fn world_refusing(refuse: &'static [&'static str]) -> World {
     let (tx, rx) = mpsc::unbounded_channel();
     let hits = Arc::new(AtomicUsize::new(0));
     let h2 = hits.clone();
     let rig = rigx::rig(rigx::CFG, move |n| {
-        let e = Eng { name: n.into(), refuse: refuse_whisper && n == "whisper", hits: h2.clone(), closed: tx.clone() };
+        let e = Eng { name: n.into(), refuse: refuse.contains(&n), hits: h2.clone(), closed: tx.clone() };
         Router::new().route("/realtime", get(echo)).route("/audio/stream", get(echo)).with_state(e)
     })
     .await;
@@ -202,4 +206,38 @@ async fn idle_timeout_closes_session() {
         }
     }
     assert!(saw_close, "expected idle close");
+}
+
+#[tokio::test]
+async fn all_candidates_failing_is_recorded_as_an_error_not_a_cancel() {
+    let w = world_refusing(&["whisper", "stt-fallback"]).await;
+    let err = connect(&w, "/v1/realtime", "whisper-1").await.unwrap_err();
+    assert!(err.to_string().contains("502"), "{err}");
+    let t = w.rig.sched.metrics.traffic(10);
+    let e = t.iter().find(|e| e.alias == "whisper-1").expect("trace recorded");
+    assert_eq!(e.status, 502);
+    assert!(!e.cancelled);
+}
+
+#[tokio::test]
+async fn ws_session_records_fallback_metric_and_bytes() {
+    let w = world(true).await;
+    let mut c = connect(&w, "/v1/realtime", "whisper-1").await.unwrap();
+    c.send(C::text("x")).await.unwrap();
+    assert_eq!(next_msg(&mut c).await, C::text("stt-fallback:x"));
+    c.close(None).await.unwrap();
+    drop(c);
+    let m = &w.rig.sched.metrics;
+    let t0 = std::time::Instant::now();
+    let e = loop {
+        if let Some(e) = m.traffic(10).into_iter().find(|e| e.alias == "whisper-1") {
+            break e;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(8), "trace never recorded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(e.fallback_used);
+    assert!(e.bytes > 0, "relayed bytes not accounted");
+    assert!(e.ttfb_ms.is_some());
+    assert!(m.render(&w.rig.sched).contains("fallbacks_total{from=\"whisper\",to=\"stt-fallback\"} 1"));
 }

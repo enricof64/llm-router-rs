@@ -144,19 +144,29 @@ pub(crate) fn priority(h: &HeaderMap) -> Priority {
     }
 }
 
+/// The bearer token of the `Authorization` header (scheme matched case-insensitively, RFC 7235), if any.
 fn bearer(h: &HeaderMap) -> Option<String> {
-    h.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(|s| s.trim().to_string())
+    let v = h.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, tok) = v.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| tok.trim().to_string())
+}
+
+/// Constant-time equality of two secrets (compares their SHA-256 digests, so length does not leak either).
+fn secret_eq(a: &str, b: &str) -> bool {
+    let (x, y) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
+    x.iter().zip(y.iter()).fold(0u8, |acc, (p, q)| acc | (p ^ q)) == 0
 }
 
 /// The configured key a request authenticates with, and the sha256 (hex) of the presented token.
 pub(crate) fn find_key<'a>(cfg: &'a Config, h: &HeaderMap) -> Option<(&'a crate::config::ApiKey, String)> {
-    find_token(cfg, &bearer(h).unwrap_or_default())
+    // No bearer token at all: nothing to hash or compare.
+    find_token(cfg, &bearer(h)?)
 }
 
 pub(crate) fn find_token<'a>(cfg: &'a Config, tok: &str) -> Option<(&'a crate::config::ApiKey, String)> {
     let hash = hex::encode(Sha256::digest(tok.as_bytes()));
     cfg.server.api_keys.iter().find_map(|k| {
-        let ok = k.key_env.as_ref().and_then(|e| std::env::var(e).ok()).map(|v| !v.is_empty() && v == tok).unwrap_or(false)
+        let ok = k.key_env.as_ref().and_then(|e| std::env::var(e).ok()).map(|v| !v.is_empty() && secret_eq(&v, tok)).unwrap_or(false)
             || k.key_sha256.as_ref().map(|s| s.eq_ignore_ascii_case(&hash)).unwrap_or(false);
         ok.then(|| (k, hash.clone()))
     })
@@ -304,7 +314,7 @@ fn finish(up: reqwest::Response, a: Attempt, alias: &str, act: ActivityGuard, mu
         rb = rb.header(k, v);
     }
     rb = rb
-        .header("x-resolved-model", HeaderValue::from_str(&a.backend).unwrap())
+        .header("x-resolved-model", HeaderValue::from_str(&a.backend).unwrap_or(HeaderValue::from_static("")))
         .header("x-swap-duration-ms", a.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
     let ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);

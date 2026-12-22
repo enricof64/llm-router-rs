@@ -44,7 +44,8 @@ fn jerr(status: StatusCode, kind: &str, msg: impl ToString) -> Response {
 /// `compat_auth = "bearer"`: a configured key with the `*` alias is required. `"none"` lets everything through.
 async fn auth(State(st): State<AppState>, req: Request, next: Next) -> Response {
     let cfg = st.cfg.current();
-    if cfg.server.compat_auth == CompatAuth::Bearer {
+    // `/health` is a constant liveness answer and stays open so unauthenticated container healthchecks keep working.
+    if cfg.server.compat_auth == CompatAuth::Bearer && req.uri().path() != "/health" {
         if let Some(r) = crate::gateway::authorize(&cfg, req.headers(), "*") {
             return r;
         }
@@ -158,14 +159,14 @@ async fn upstream(State(st): State<AppState>, Path((model, path)): Path<(String,
         }
         rb = rb.header(k, v);
     }
-    // The router's own engine credential is only attached for callers that presented a key: a keyless compat caller
-    // must not borrow it.
-    let keyed = parts.headers.contains_key(axum::http::header::AUTHORIZATION);
+    // The router's own engine credential is only attached for callers that presented a VALID configured key: a keyless
+    // caller (or one sending a made-up token) must not borrow it.
+    let cfg = st.cfg.current();
+    let keyed = crate::gateway::find_key(&cfg, &parts.headers).is_some();
     if let (Some((k, v)), true) = (&ep.auth_header, keyed) {
         rb = rb.header(k, v);
     }
     rb = rb.body(reqwest::Body::wrap_stream(body.into_data_stream()));
-    let cfg = st.cfg.current();
     let sent = if cfg.server.upstream_header_timeout_s == 0 {
         rb.send().await
     } else {
