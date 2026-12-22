@@ -168,6 +168,8 @@ struct Inner {
     cancellations: Family<Counter>,
     fallbacks: Family<Counter>,
     swap_duration: Family<Histogram>,
+    park_duration: Family<Histogram>,
+    wake_duration: Family<Histogram>,
     swaps: Family<Counter>,
     swap_failures: Family<Counter>,
     crashes: Family<Counter>,
@@ -215,6 +217,8 @@ impl Metrics {
             cancellations: Family::new(Counter::default),
             fallbacks: Family::new(Counter::default),
             swap_duration: Family::new(|| Histogram::new(SWAPS)),
+            park_duration: Family::new(|| Histogram::new(SECONDS)),
+            wake_duration: Family::new(|| Histogram::new(SECONDS)),
             swaps: Family::new(Counter::default),
             swap_failures: Family::new(Counter::default),
             crashes: Family::new(Counter::default),
@@ -277,6 +281,16 @@ impl Metrics {
         self.0.swap_duration.get(&[from, to]).observe(secs);
         self.0.events.swap_done(from, to, secs);
         self.0.daily.record_swap(&daily::day_of(now_ms()), to, secs);
+    }
+    /// A model was parked (`strategy` = unload | checkpoint | sleep) in `secs`.
+    pub fn park_done(&self, model: &str, strategy: &str, secs: f64) {
+        self.0.park_duration.get(&[model, strategy]).observe(secs);
+        self.0.events.park_done(model, strategy, secs);
+    }
+    /// A parked model was brought back (woken, loaded or restored) in `secs`.
+    pub fn wake_done(&self, model: &str, strategy: &str, secs: f64) {
+        self.0.wake_duration.get(&[model, strategy]).observe(secs);
+        self.0.events.wake_done(model, strategy, secs);
     }
     pub fn swap_failed(&self, model: &str, reason: &str) {
         self.0.swap_failures.get(&[reason]).inc(1);
@@ -520,6 +534,20 @@ impl Metrics {
             &i.fallbacks,
         );
         render_hist(&mut o, &format!("{pre}swap_duration_seconds"), "Scheduler transaction duration.", &["from", "to"], &i.swap_duration);
+        render_hist(
+            &mut o,
+            &format!("{pre}park_duration_seconds"),
+            "Time to park a model (unload, checkpoint, sleep).",
+            &["model", "strategy"],
+            &i.park_duration,
+        );
+        render_hist(
+            &mut o,
+            &format!("{pre}wake_duration_seconds"),
+            "Time to bring a parked model back to Ready.",
+            &["model", "strategy"],
+            &i.wake_duration,
+        );
         render_counters(&mut o, &format!("{pre}swaps_total"), "Completed scheduler transactions.", &["from", "to"], &i.swaps);
         render_counters(&mut o, &format!("{pre}swap_failures_total"), "Failed scheduler transactions.", &["reason"], &i.swap_failures);
         render_counters(&mut o, &format!("{pre}backend_crashes_total"), "Backends that died on their own.", &["backend"], &i.crashes);

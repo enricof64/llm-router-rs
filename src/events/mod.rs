@@ -19,7 +19,7 @@ const MAX_DETAIL: usize = 300;
 pub struct Event {
     pub seq: u64,
     pub time_ms: u64,
-    /// `swap`, `swap_failed`, `crash`, `restart`, `park_fallback`, `backend_failed`, `config_apply`, `config_reload`,
+    /// `swap`, `swap_failed`, `crash`, `restart`, `park_fallback`, `park`, `wake`, `backend_failed`, `config_apply`, `config_reload`,
     /// `config_rollback`, `config_edit`, `dependency_wait`, `maintenance`, `test_mode` (on/off/expired), `unhealthy` (hang detection).
     pub kind: &'static str,
     pub model: Option<String>,
@@ -163,6 +163,24 @@ impl Hub {
         let mut e = Self::base("park_fallback", Some(model));
         e.ok = Some(false);
         e.detail = Some(clip(why));
+        self.push(e);
+    }
+
+    /// `model` was parked by `strategy` (`unload`, `checkpoint`, `sleep`) in `secs`.
+    pub fn park_done(&self, model: &str, strategy: &str, secs: f64) {
+        let mut e = Self::base("park", Some(model));
+        e.ok = Some(true);
+        e.total_ms = Some(Duration::from_secs_f64(secs.max(0.0)).as_millis() as u64);
+        e.detail = Some(strategy.to_string());
+        self.push(e);
+    }
+
+    /// `model` came back from `strategy` in `secs`.
+    pub fn wake_done(&self, model: &str, strategy: &str, secs: f64) {
+        let mut e = Self::base("wake", Some(model));
+        e.ok = Some(true);
+        e.total_ms = Some(Duration::from_secs_f64(secs.max(0.0)).as_millis() as u64);
+        e.detail = Some(strategy.to_string());
         self.push(e);
     }
 

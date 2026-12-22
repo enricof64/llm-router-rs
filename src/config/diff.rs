@@ -84,6 +84,7 @@ pub const LAUNCH_FIELDS: &[&str] = &[
     // park/container driver inputs: read by the driver, so a running backend keeps its own copy
     "unloaded_json",
     "sleeping_json",
+    "sleep_endpoints",
     "sleep_idle_s",
     "checkpoint_bin",
     "container",
@@ -138,6 +139,7 @@ pub fn model_fields_changed(a: &Model, b: &Model) -> Vec<String> {
             api_key_env,
             unloaded_json,
             sleeping_json,
+            sleep_endpoints,
             sleep_idle_s,
             park_verified,
             checkpoint_bin,

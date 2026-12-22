@@ -7,7 +7,7 @@ use std::time::Duration;
 
 pub type EventLog = Arc<Mutex<Vec<String>>>;
 
-/// Failure to inject into the next call of a park operation (`"unload"`, `"load"`, `"checkpoint"`, `"restore"`).
+/// Failure to inject into the next call of a park operation (`"unload"`, `"load"`, `"checkpoint"`, `"restore"`, `"sleep"`, `"wake"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Inject {
     Busy,
@@ -18,6 +18,7 @@ pub enum Inject {
 const NOT_PARKED: u8 = 0;
 const UNLOADED: u8 = 1;
 const CHECKPOINTED: u8 = 2;
+const ASLEEP: u8 = 3;
 
 pub struct MockDriver {
     pub name: String,
@@ -94,7 +95,13 @@ impl MockDriver {
     }
     /// Which park operations this mock claims to support (default: none, like a plain process).
     pub fn set_caps(&self, unload: bool, checkpoint: bool, sleep: bool) {
-        *self.caps.lock().unwrap() = DriverCaps { unload, checkpoint, sleep };
+        *self.caps.lock().unwrap() = DriverCaps { unload, checkpoint, sleep, sleep_cmd: false };
+    }
+    /// The mock can be commanded to sleep and wake (`sleep()` / `wake()`), like an `engine_sleep` driver.
+    pub fn set_sleep_cmd(&self, v: bool) {
+        let mut c = self.caps.lock().unwrap();
+        c.sleep_cmd = v;
+        c.sleep |= v;
     }
     /// Make the next calls of `op` fail in this order; afterwards calls succeed again.
     pub fn inject(&self, op: &'static str, errs: impl IntoIterator<Item = Inject>) {
@@ -170,6 +177,12 @@ impl RuntimeDriver for MockDriver {
     async fn restore(&self) -> DriverResult<()> {
         self.op("restore", NOT_PARKED, CHECKPOINTED)
     }
+    async fn sleep(&self) -> DriverResult<()> {
+        self.op("sleep", ASLEEP, NOT_PARKED)
+    }
+    async fn wake(&self) -> DriverResult<()> {
+        self.op("wake", NOT_PARKED, ASLEEP)
+    }
     async fn health(&self) -> Health {
         let delay = self.health_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
@@ -180,6 +193,8 @@ impl RuntimeDriver for MockDriver {
         }
         if !self.up.load(Ordering::SeqCst) {
             Health::Down("stopped".into())
+        } else if self.parked.load(Ordering::SeqCst) == ASLEEP {
+            Health::Sleeping
         } else if self.parked.load(Ordering::SeqCst) != NOT_PARKED {
             Health::Unloaded
         } else if self.sleeping.load(Ordering::SeqCst) {

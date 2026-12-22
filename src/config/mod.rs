@@ -356,12 +356,46 @@ pub enum Tier {
     Remote,
 }
 
+/// Engine endpoints for a commanded sleep (`driver = "engine_sleep"`, `park = "sleep"`): the router POSTs `sleep` to free the
+/// VRAM (the process and its host RAM stay) and `wake` to bring the weights back before the next request.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SleepEndpoints {
+    #[serde(default = "d_sleep_path")]
+    pub sleep: String,
+    #[serde(default = "d_wake_path")]
+    pub wake: String,
+    /// JSON body of the sleep call (default `{}`; a `{"model": NAME}` body sleeps one model only).
+    #[serde(default = "d_empty_obj")]
+    pub sleep_body: serde_json::Value,
+    #[serde(default = "d_empty_obj")]
+    pub wake_body: serde_json::Value,
+}
+
+impl Default for SleepEndpoints {
+    fn default() -> Self {
+        Self { sleep: d_sleep_path(), wake: d_wake_path(), sleep_body: d_empty_obj(), wake_body: d_empty_obj() }
+    }
+}
+
+fn d_sleep_path() -> String {
+    "/sleep".into()
+}
+fn d_wake_path() -> String {
+    "/wake".into()
+}
+fn d_empty_obj() -> serde_json::Value {
+    serde_json::json!({})
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DriverKind {
     Process,
     CapyFlash,
     CudaCheckpoint,
+    /// A process whose engine sleeps and wakes on command (`POST /sleep`, `POST /wake`), see [`SleepEndpoints`].
+    EngineSleep,
     RemoteHttp,
     /// Backend living in another container, started/stopped through the host helper.
     Container,
@@ -417,6 +451,8 @@ pub struct Model {
     pub unloaded_json: Option<BTreeMap<String, serde_json::Value>>,
     /// Health body fields meaning "engine put itself to sleep" (VRAM freed, host RAM kept; it wakes on the next request).
     pub sleeping_json: Option<BTreeMap<String, serde_json::Value>>,
+    /// Commanded sleep/wake endpoints for `driver = "engine_sleep"` (defaults `/sleep` and `/wake`, empty JSON bodies).
+    pub sleep_endpoints: Option<SleepEndpoints>,
     /// Idle seconds after which an engine-managed sleep starts; substituted for `{sleep_idle_s}` in `args`/`env`.
     #[serde(default)]
     pub sleep_idle_s: u64,

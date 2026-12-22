@@ -40,7 +40,7 @@ impl Scheduler {
         tokio::time::timeout(cap, dep.driver().health()).await.unwrap_or_else(|_| Health::Down("probe timeout".into()))
     }
 
-    /// Verdict of one probe. A Sleeping GPU dependency cannot be commanded awake: it is woken once with its `warmup` request
+    /// Verdict of one probe. A Sleeping GPU dependency of an observe-only engine (`sleeping_json`, no `sleep_cmd`) cannot be commanded awake: it is woken once with its `warmup` request
     /// when it has one, otherwise the wait fails right away with that reason instead of timing out silently.
     async fn dep_settled(
         &self,
