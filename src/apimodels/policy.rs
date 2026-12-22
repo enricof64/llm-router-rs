@@ -183,7 +183,8 @@ mod tests {
             assert!(check_addrs(&ips(&["93.184.216.34", bad]), true).is_err(), "{bad}");
         }
         // private: only with the confirmation
-        for p in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "100.64.0.1", "::1", "fd12::1", "::ffff:10.0.0.1"] { // privacy-guard: allow (RFC 1918 test constants)
+        let private = ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "100.64.0.1", "::1", "fd12::1", "::ffff:10.0.0.1"]; // privacy-guard: allow
+        for p in private {
             assert!(check_addrs(&ips(&[p]), false).is_err(), "{p}");
             assert!(check_addrs(&ips(&[p]), true).is_ok(), "{p}");
         }
