@@ -164,6 +164,7 @@ fn model_info(a: &Admin) -> Value {
                 "reserved_vram_mib": c.reserved_vram_mib,
                 "min_free_mib": c.min_free_mib,
                 "host_ram_mib": c.host_ram_mib,
+                "park_extra_ram_mib": c.park_extra_ram_mib,
                 "profiles": c.profiles.keys().collect::<Vec<_>>(),
                 "profiles_full": c.profiles,
                 "upstream_model": c.upstream_model,

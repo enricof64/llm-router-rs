@@ -33,6 +33,16 @@ park="sleep"
 park_verified=true
 host_ram_mib=100
 sleep_endpoints={ sleep="/sleep", wake="/wake" }
+[models.scx]
+tier="gpu_exclusive"
+driver="engine_sleep"
+command="x"
+port=9
+upstream_model="scx-up"
+park="sleep"
+park_verified=true
+host_ram_mib=1000
+park_extra_ram_mib=30
 [models.sc2]
 tier="gpu_exclusive"
 driver="engine_sleep"
@@ -257,4 +267,60 @@ async fn test_mode_never_wakes_a_sleeping_model() {
     assert_eq!(resp.status(), 503);
     assert_eq!((st(&r, "sc1"), r.count("wake:sc1")), (BackendState::Sleeping, 0));
     assert!(r.sched.test_mode_disable("tester"));
+}
+
+#[tokio::test]
+async fn park_extra_ram_sizes_the_guard_instead_of_the_whole_footprint() {
+    let r = r().await;
+    ok(&r, "scx").await;
+    r.hw.set_mem(40); // far below host_ram_mib = 1000, above park_extra_ram_mib = 30
+    ok(&r, "p3").await;
+    assert_eq!((r.count("sleep:scx"), r.count("stop:scx")), (1, 0), "{:?}", r.events());
+    assert_eq!(st(&r, "scx"), BackendState::Sleeping);
+}
+
+#[tokio::test]
+async fn park_extra_ram_too_small_budget_falls_back_to_stop() {
+    let r = r().await;
+    ok(&r, "scx").await;
+    r.hw.set_mem(20); // below park_extra_ram_mib = 30
+    ok(&r, "p3").await;
+    assert_eq!((r.count("sleep:scx"), r.count("stop:scx")), (0, 1), "{:?}", r.events());
+    assert_eq!(st(&r, "scx"), BackendState::Stopped);
+}
+
+#[tokio::test]
+async fn sleeping_model_with_park_extra_is_reclaimed_by_a_ram_hungry_start() {
+    let r = std::sync::Arc::new(r().await);
+    ok(&r, "scx").await;
+    ok(&r, "p3").await;
+    assert_eq!(st(&r, "scx"), BackendState::Sleeping);
+    r.hw.set_mem(100); // `big` needs 500 MiB: the sleeping model still holds host_ram_mib, so it is reclaimed
+    let (r2, log) = (r.clone(), r.log.clone());
+    tokio::spawn(async move {
+        loop {
+            if log.lock().unwrap().iter().any(|e| e == "stop:scx") {
+                r2.hw.set_mem(10_000);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    ok(&r, "big").await;
+    assert_eq!(st(&r, "scx"), BackendState::Stopped);
+    assert_eq!(st(&r, "big"), BackendState::Hot);
+}
+
+#[test]
+fn park_extra_ram_validation() {
+    let head = &TOML[..TOML.find("[models.sc1]").unwrap()];
+    let base = |extra: &str, park: &str| {
+        format!(
+            "{head}[models.m]\ntier=\"gpu_exclusive\"\ndriver=\"process\"\ncommand=\"x\"\nport=1\nupstream_model=\"u\"\nhost_ram_mib=100\n{park}\n{extra}\n"
+        )
+    };
+    let errs = |t: String| vram_router::config::Config::parse(&t).unwrap_or_else(|e| panic!("{e}")).validate();
+    assert!(errs(base("park_extra_ram_mib=50", "park=\"sleep\"")).iter().all(|e| !e.contains("park_extra")));
+    assert!(errs(base("park_extra_ram_mib=201", "park=\"sleep\"")).iter().any(|e| e.contains("twice")));
+    assert!(errs(base("park_extra_ram_mib=50", "park=\"stop\"")).iter().any(|e| e.contains("park != ")));
 }
