@@ -448,6 +448,8 @@ function flagChips(b, info) {
   if (info && info.rideable) out.push(chip("rideable", "", "ride aliases may use it without ever swapping"));
   if (info && info.listed === false) out.push(chip("unlisted", "", "hidden from /v1/models"));
   if (b.suppressed) out.push(chip("suppressed", "", "evicted by an exclusive model; comes back when it leaves"));
+  if (b.unhealthy) out.push(chip("unhealthy", "stale", "consecutive health probes failed; the scheduler is about to restart or fail it"));
+  if (b.stop_unconfirmed) out.push(chip("stop unconfirmed", "stale", "the last stop could not be confirmed (processes may still hold VRAM)"));
   return out;
 }
 function backendMap() { var m = {}; ((state.status || {}).backends || []).forEach(function (b) { m[b.name] = b; }); return m; }
@@ -622,7 +624,9 @@ function laneNode(g, s) {
   hotModels().forEach(function (b) { hotName = hotName ? hotName + " + " + b.name : b.name; });
   resident = Math.min(resident, used);
   var rest = used - resident;
-  var margin = Math.min(s.vram_reserve_mib || 0, free), freeSeg = free - margin;
+  /* vram_reserve_mib = residents + safety margin; the residents are already inside used_mib, so only the safety margin is left over */
+  var safety = s.safety_margin_mib || 0;
+  var margin = Math.min(safety, free), freeSeg = free - margin;
   function pct(v) { return (100 * v / total).toFixed(2) + "%"; }
   function seg(cls, v, label, title) {
     if (v <= 0) return null;
@@ -634,7 +638,7 @@ function laneNode(g, s) {
     if (t > 0) tick.push(h("i", {style: "left:" + pct(t)}));
     axis.push(h("span", {style: "left:" + pct(t)}, String(t / 1024)));
   }
-  var tightNote = free < (s.vram_reserve_mib || 0);
+  var tightNote = free < safety;
   return h("div", {class: "lane"},
     h("div", {class: "lane-h"}, h("b", null, "GPU " + g.index), h("span", {class: "mute mono"}, g.uuid || ""),
       h("span", {class: "r"}, h("span", {class: "num"}, mib(used)), " / ", h("span", {class: "num"}, mib(total)), " used", tightNote ? h("span", {class: "tight"}, " - tight") : null)),
@@ -642,14 +646,14 @@ function laneNode(g, s) {
       seg("res", resident, "resident", "resident reserve (" + resNames.join(", ") + ")"),
       seg(hotName ? "use" : "oth", rest, hotName || "other used", hotName ? "hot " + hotName + " and other used" : "used by other processes"),
       seg("free", freeSeg, "free", "free"),
-      seg("mar", margin, "margin", "safety margin (vram_reserve_mib)"),
+      seg("mar", margin, "margin", "safety margin (hardware.safety_margin_mib)"),
       h("div", {class: "ticks"}, tick)),
     h("div", {class: "axis"}, axis, h("span", {style: "right:0;left:auto;transform:none"}, "GiB")),
     h("div", {class: "legend"},
       h("span", null, h("i", {class: "res"}), "resident ", h("b", {class: "num"}, mib(resident))),
       h("span", {title: "used minus resident reserves: the hot model plus any other process on the card"}, h("i", {class: hotName ? "use" : "oth"}), (hotName ? hotName + " + other" : "other used") + " ", h("b", {class: "num"}, mib(rest))),
       h("span", null, h("i", {class: "free"}), "free ", h("b", {class: "num"}, mib(freeSeg))),
-      h("span", null, h("i", {class: "mar"}), "margin ", h("b", {class: "num"}, mib(margin) + (tightNote ? " of " + mib(s.vram_reserve_mib) : "")))));
+      h("span", null, h("i", {class: "mar"}), "margin ", h("b", {class: "num"}, mib(margin) + (tightNote ? " of " + mib(safety) : "")))));
 }
 /* RAM that parked backends (unloaded / checkpointed / sleeping) still hold in the host, estimated from each model's host_ram_mib */
 function parkedRam(s) {
@@ -901,6 +905,7 @@ function drawerModel(body, bd, name, b, info) {
   body.appendChild(kvDl([
     ["tier", b.tier], ["state", badge(b.state)],
     ["slots", h("span", null, pips(b.in_flight, info.max_concurrency), " ", h("span", {class: "num"}, b.in_flight + "/" + (info.max_concurrency || 1)))],
+    b.waiting_for ? ["waiting", b.waiting_for] : null,
     fl.length ? ["flags", fl] : null]));
   body.appendChild(h("h4", null, "Configuration"));
   body.appendChild(kvDl([
@@ -1400,7 +1405,7 @@ function updateKeys() {
     h("div", {class: "actions"}, h("button", {class: "btn primary", onclick: function () { keyCreateForm(); }}, "Create key"))));
   var rows = (k.keys || []).map(function (x) {
     return h("tr", null, h("td", null, h("strong", null, x.name)), h("td", null, h("span", {class: "badge plain"}, x.kind)),
-      h("td", {class: "wrap"}, chips(x.allowed_aliases)),
+      h("td", {class: "wrap"}, chips(x.allowed_aliases), x.overlay_active ? chip("runtime overlay", "stale", "set through POST /key/update; it overrides the config file list: " + (x.file_allowed_aliases || []).join(", ")) : null),
       h("td", {class: "mute", title: x.last_seen_ms ? fmtDate(x.last_seen_ms) : ""}, x.last_seen_ms ? rel(x.last_seen_ms) : "not seen since restart"),
       h("td", {style: "white-space:nowrap;text-align:right"},
         h("button", {class: "btn sm", onclick: function () { keyForm(x); }}, "Edit aliases"), " ",
@@ -1442,6 +1447,10 @@ function updateApiModels() {
 }
 function aliasChoices(selected) {
   var names = ["*"].concat((state.aliases || []).map(function (a) { return a.name; })).concat(Object.keys((state.status || {}).models || {}));
+  /* API model names and their access groups are valid entries too (authorize_groups); keep what the key already holds */
+  ((state.apim || {}).data || []).forEach(function (d) { names.push(d.model_name); ((d.model_info || {}).access_groups || []).forEach(function (g) { names.push(g); }); });
+  selected.forEach(function (n) { names.push(n); });
+  names = names.filter(function (n, i) { return names.indexOf(n) === i; });
   var boxes = names.map(function (n) { var c = chk(n === "*" ? "* (all aliases)" : n, selected.indexOf(n) >= 0); c.input.value = n; return c; });
   return {node: h("div", {class: "fgrid"}, boxes.map(function (b) { return b.box; })), values: function () { return boxes.filter(function (b) { return b.input.checked; }).map(function (b) { return b.input.value; }); }};
 }

@@ -116,6 +116,11 @@ impl Config {
                     e.push(format!("alias {a}: unknown target {r}"));
                 }
             }
+            if let Alias::Active { fallback, .. } = al {
+                if self.aliases.contains_key(fallback) {
+                    e.push(format!("alias {a}: active fallback {fallback} must be a model, not an alias (it is booted directly)"));
+                }
+            }
             if let Alias::Active { fallback, defaults_profile: Some(pr), .. } = al {
                 match self.models.get(fallback) {
                     Some(m) if !m.profiles.contains_key(pr) => e.push(format!("alias {a}: fallback {fallback} lacks profile {pr}")),
@@ -166,8 +171,9 @@ impl Config {
         }
         let Some(al) = self.aliases.get(name) else { return d };
         let next: Vec<&String> = match al {
-            Alias::Active { .. } | Alias::Affinity { .. } => vec![],
-            Alias::Pinned { target, .. } => vec![target],
+            Alias::Active { .. } => vec![],
+            Alias::Affinity { candidates, preferred, .. } => candidates.iter().chain([preferred]).collect(),
+            Alias::Pinned { target, fallbacks, .. } => [target].into_iter().chain(fallbacks.iter()).collect(),
             Alias::Spillover { primary, overflow_target, .. } => vec![primary, overflow_target],
         };
         next.into_iter().map(|t| self.alias_depth(t, d + 1)).max().unwrap_or(d + 1).max(d + 1)

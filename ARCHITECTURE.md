@@ -234,7 +234,7 @@ Strategies (config `[aliases.*]`, `strategy = ...`):
 | `active` | the currently Hot `gpu_exclusive` LLM; none hot → `fallback` (boots it) |
 | `affinity` | any `candidates` member that is Hot (or Unloaded/Checkpointed before a cold one); else `preferred` |
 | `pinned` | exactly `target` |
-| `spillover` | `primary`, unless `estimated_input_tokens > overflow_context_tokens` or interactive queue wait `> queue_timeout_ms` or `primary` is `Failed` → `overflow_target` |
+| `spillover` | `primary`, unless `estimated_input_tokens > overflow_context_tokens` or `primary` is `Failed` → `overflow_target`; staying on `primary`, `overflow_target` is its fallback and an interactive request not served by the primary within `queue_timeout_ms` (ready wait) moves there |
 
 - A target may be a model **or another alias** (depth ≤ 2, cycle check at load).
 - Token estimate for spillover: `ceil(bytes_of_message_text / 3.5)`; cheap and
@@ -686,6 +686,8 @@ restore failures and the exclusive target starts anyway; #10 `check_resources` t
 the dependent expects their VRAM to be held. Not verified: a live engine (all tests are mock engines or `sh`/`sleep` processes); the pid-recycling guard in
 `ProcessDriver::stop` and the 10 s unconfirmed-kill path (needs an uninterruptible process) have no test.
 **Anthropic adapter (library only, §22):** `src/providers/anthropic.rs` translates OpenAI chat/completions to and from Anthropic's native Messages API (request, response, SSE stream, errors, headers); pure functions, unit and fixture tests, **not wired into the gateway** and never run against the live API.
+
+**Second audit, routing/admin pass (fix/audit2-routing-admin; `tests/audit2_routing_admin.rs`):** done and tested with mock engines. `spillover` keeps its overflow target as a *fallback* of the primary (primary cannot start, 5xx before the first byte) and `queue_timeout_ms` is now per alias: an interactive request that waits longer than that for the primary to become ready moves on to the overflow target (the primary's transaction keeps running); without it the request waits as before. `active.fallback` must be a model (validation; an alias never worked there); alias depth/cycle validation now covers `affinity` candidates/preferred and `pinned.fallbacks`. Admin: key `allowed_aliases` accept API model names and access groups; `route-test` reports maintenance mode (background) and test mode (cold model) as rejects; the GPU bar subtracts only `safety_margin_mib` (new in `/admin/api/status`) instead of `vram_reserve_mib`, which already includes the residents; the drawer shows `waiting_for`, `unhealthy`, `stop_unconfirmed` and the key overlay; the config diff now sees `listed` (not a launch field) and `server.ffmpeg_*`, `assets_dir`, `public_base_url`. Checked and found NOT a bug: `[models.x.env]` as a real TOML table is handled (`toml_edit::Item::into_value` turns tables into inline tables; regression test added).
 
 **Test mode and `ctl`** (§12, `scheduler/test_mode.rs`, `src/ctl.rs`): done and tested against mock engines (cold request -> 503 `test_mode` with no start, Hot/fallback still served, watchdog and crash restart held and resumed, expiry, operator start, admin API + auth + audit + metrics, UI markers, `ctl` end to end in process and as the built binary). Not yet: persistence across restarts (by design), a live-engine run, per-model holds.
 
