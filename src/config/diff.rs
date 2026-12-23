@@ -262,7 +262,13 @@ pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
             body_idle_timeout_s,
             upload_idle_timeout_s,
             upload_total_timeout_s,
-            responses_max_output_bytes
+            responses_max_output_bytes,
+            max_json_body_bytes,
+            edge_max_body_bytes,
+            edge_max_inflight_per_key,
+            edge_ride_only,
+            ws_max_session_s,
+            edge_listen
         ]
     );
     d.hardware_changed =
@@ -289,6 +295,8 @@ pub fn restart_required(boot: &Config, new: &Config) -> Vec<String> {
         "secret_key_env",
         "allow_open_admin",
         "header_read_timeout_s",
+        "max_json_body_bytes",
+        "edge_listen",
     ];
     for f in &d.server_changed {
         if server_restart.contains(&f.as_str()) {

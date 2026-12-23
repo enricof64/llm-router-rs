@@ -445,7 +445,7 @@ async fn stream_upload(
                     }
                 }
             }
-            match prepare(&st, &cfg, &cand, prio, resolved.ride, req_id(&headers)).await {
+            match prepare(&st, &cfg, &cand, prio, super::ride_for(&cfg, &headers, resolved.ride), req_id(&headers)).await {
                 Ok(mut a) => {
                     if i > 0 {
                         a.fallback = true;
@@ -577,7 +577,7 @@ async fn stream_upload(
             rec(tr, err(StatusCode::BAD_REQUEST, "duplicate_field", why))
         }
         Err(first_byte::FirstByteError::Net(e)) => {
-            rec(tr, err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}: {e}", att.backend)))
+            rec(tr, err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}: {}", att.backend, e.without_url())))
         }
     }
 }

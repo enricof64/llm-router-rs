@@ -31,7 +31,9 @@ async fn edge_rig() -> Rig {
     unsafe { std::env::set_var("VR_EDGE_SECRET", "edge-test-master-secret-0123456789") };
     let dir = std::env::temp_dir().join(format!("vr-edge-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     std::fs::create_dir_all(&dir).unwrap();
-    let text = cfg(&format!("state_dir = {:?}\nsecret_key_env = \"VR_EDGE_SECRET\"", dir.join("state").to_str().unwrap()));
+    // `edge_ride_only = false`: most tests are about authentication, they must be able to start a cold model.
+    let text =
+        cfg(&format!("state_dir = {:?}\nsecret_key_env = \"VR_EDGE_SECRET\"\nedge_ride_only = false", dir.join("state").to_str().unwrap()));
     rig_with(&text).await
 }
 
@@ -235,19 +237,21 @@ async fn overlay_keeps_public_and_refuses_wildcard() {
     let r = edge_rig().await;
     let u = r.url.clone();
     let upd = |models: Value| json!({"key": PUB, "models": models});
-    // runtime overlay can narrow/replace the list, never add "*" to a public key
+    // a runtime overlay can only NARROW a public key's file list (qwen, whisper-1): never "*", never a name outside the file
     assert_eq!(post(&r, &u, "/key/update", Some(ADMIN), false, upd(json!(["*"]))).await.0, 400);
     assert_eq!(post(&r, &u, "/key/update", Some(ADMIN), false, upd(json!(["coder"]))).await.0, 200);
-    // the key stays public and the overlay governs what it may call on the edge
-    assert_eq!(post(&r, &u, "/v1/chat/completions", Some(PUB), true, body("coder")).await.0, 200);
-    assert_eq!(post(&r, &u, "/v1/chat/completions", Some(PUB), true, body("qwen")).await.0, 403);
+    assert_eq!(post(&r, &u, "/v1/chat/completions", Some(PUB), true, body("coder")).await.0, 403, "outside the file list");
+    assert_eq!(post(&r, &u, "/key/update", Some(ADMIN), false, upd(json!(["qwen"]))).await.0, 200);
+    // the key stays public and the narrowed overlay governs what it may call on the edge
+    assert_eq!(post(&r, &u, "/v1/chat/completions", Some(PUB), true, body("qwen")).await.0, 200);
+    assert_eq!(post(&r, &u, "/v1/chat/completions", Some(PUB), true, body("coder")).await.0, 403);
     let ids: Vec<String> = serde_json::from_str::<Value>(&get(&r, &u, "/v1/models", Some(PUB), true).await.1).unwrap()["data"]
         .as_array()
         .unwrap()
         .iter()
         .map(|m| m["id"].as_str().unwrap().into())
         .collect();
-    assert_eq!(ids, vec!["coder".to_string()]);
+    assert_eq!(ids, vec!["qwen".to_string()]);
     // a non-public key's overlay is not affected by the rule, and does not make it public
     assert_eq!(post(&r, &u, "/key/update", Some(ADMIN), false, json!({"key": INTERNAL, "models": ["*"]})).await.0, 200);
     assert_eq!(post(&r, &u, "/v1/chat/completions", Some(INTERNAL), true, body("qwen")).await.0, 403);
@@ -258,8 +262,9 @@ async fn edge_wildcard_in_a_stale_overlay_is_ignored() {
     // A key made public after it received a "*" overlay must not get a wildcard on the edge.
     let r = edge_rig().await;
     r.sched.cfg.current().overlay.set(&sha(PUB), vec!["*".into()]);
+    // the wildcard is dropped from the effective list of a public key (fail closed: nothing widens, on or off the edge)
     assert_eq!(post(&r, &r.url, "/v1/chat/completions", Some(PUB), true, body("coder")).await.0, 403);
-    assert_eq!(post(&r, &r.url, "/v1/chat/completions", Some(PUB), false, body("coder")).await.0, 200);
+    assert_eq!(post(&r, &r.url, "/v1/chat/completions", Some(PUB), false, body("coder")).await.0, 403);
 }
 
 struct AdminEnv {
@@ -269,7 +274,7 @@ struct AdminEnv {
 }
 
 async fn admin_env() -> AdminEnv {
-    let text = cfg("secret_key_env = \"VR_EDGE_SECRET_UNSET\"");
+    let text = cfg("secret_key_env = \"VR_EDGE_SECRET_UNSET\"\nedge_ride_only = false");
     let rig = rig_with(&text).await;
     let dir = std::env::temp_dir().join(format!("vr-edge-adm-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     std::fs::create_dir_all(&dir).unwrap();
@@ -326,4 +331,25 @@ async fn public_metrics_route_is_closed_to_the_edge() {
             assert_eq!(get(&r, base, "/metrics", key, true).await.0, 404, "{key:?} on {base}");
         }
     }
+}
+
+/// Default `edge_ride_only = true`: an edge request never starts a cold model (503 `model_not_loaded` with `Retry-After`),
+/// while the same request from the LAN does start it. `coder` is never started by the router on its own.
+#[tokio::test]
+async fn edge_request_never_starts_a_cold_model() {
+    unsafe { std::env::set_var("VR_EDGE_SECRET", "edge-test-master-secret-0123456789") };
+    let dir = std::env::temp_dir().join(format!("vr-edge-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut text = cfg(&format!("state_dir = {:?}\nsecret_key_env = \"VR_EDGE_SECRET\"", dir.join("state").to_str().unwrap()));
+    text += &format!(
+        "\n[[server.api_keys]]\nname=\"edge-coder\"\nkey_sha256=\"{}\"\npublic=true\nallowed_aliases=[\"coder\"]\n",
+        sha("coder-pub-secret")
+    );
+    let r = rig_with(&text).await;
+    let u = r.url.clone();
+    let (s, t) = post(&r, &u, "/v1/chat/completions", Some("coder-pub-secret"), true, body("coder")).await;
+    assert_eq!(s, 503, "{t}");
+    assert!(t.contains("model_not_loaded"), "{t}");
+    assert_eq!(post(&r, &u, "/v1/chat/completions", Some(INTERNAL), false, body("coder")).await.0, 200, "a LAN request starts it");
+    assert_eq!(post(&r, &u, "/v1/chat/completions", Some("coder-pub-secret"), true, body("coder")).await.0, 200, "now it is Hot");
 }

@@ -24,6 +24,12 @@ upload_idle_timeout_s = 60               # streamed multipart uploads: max silen
 upload_total_timeout_s = 1800            # streamed multipart uploads: total time to receive the whole upload; 0 = off
 responses_max_output_bytes = 16777216    # /v1/responses on a chat-only engine: cap on cumulative translated output (text + tool arguments); beyond it the response is `failed`
 header_read_timeout_s = 30               # time to receive a complete request head (slowloris; also bounds an idle keep-alive wait); 0 = off; restart to change
+max_json_body_bytes = 8388608            # body cap of every JSON route (chat, completions, responses, embeddings, rerank, speech, management); multipart/audio keep their own limits; restart to change
+edge_max_body_bytes = 2097152            # body cap of a public-edge request (X-Edge set, or the edge_listen listener); the multipart transcription upload keeps its own limits
+edge_max_inflight_per_key = 8            # requests (and WebSocket sessions) in flight at once per key flagged `public`, unless the key sets `max_inflight`; 0 = unlimited
+edge_ride_only = true                    # an edge request never starts or swaps a model: it uses what is Hot, else 503 model_not_loaded + Retry-After
+ws_max_session_s = 3600                  # hard cap on one WebSocket session; 0 = unlimited
+# edge_listen = "127.0.0.1:8085"         # optional dedicated listener for the public edge: gateway routes only, EVERY request is treated as an edge request (headers cannot downgrade it). Own address (not listen/admin_listen/compat_listen); restart to change
 # admin_allowed_origins = ["http://admin.internal:8084"]   # extra origins/hosts for mutating admin requests; default: same host only. With no admin token, Host must also be an IP, localhost or listed here
 # allow_open_admin = false               # UNSAFE: allow a non-loopback admin_listen without admin_token_env (startup is refused otherwise)
 log_ring_lines = 300                    # engine stdout/stderr lines kept in memory per backend (1..=5000) for GET /admin/api/models/{name}/logs; scrubbed of bearer tokens/keys; restart to change
@@ -59,6 +65,8 @@ allowed_aliases = ["*"]
 name = "example-client"
 key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 allowed_aliases = ["local-nothink", "local-embed"]
+# public = true                          # usable through the public edge (explicit aliases, no "*", never admin)
+# max_inflight = 4                       # most requests in flight for this key at once (429 + Retry-After above it); 0 = no cap; a public key defaults to server.edge_max_inflight_per_key
 
 [metrics]
 # Optional. Everything here has a default; the section can be left out.

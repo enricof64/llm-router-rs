@@ -91,7 +91,7 @@ pub(super) async fn run_candidates(
             continue;
         }
         let later = viable[i + 1..].iter().any(|v| *v);
-        let mut att = match prepare(st, cfg, cand, prio, false, req_id(req_headers)).await {
+        let mut att = match prepare(st, cfg, cand, prio, super::ride_for(cfg, req_headers, false), req_id(req_headers)).await {
             Ok(a) => a,
             Err(Prep::Retry) => continue,
             Err(Prep::Fail(r)) => {
@@ -149,7 +149,7 @@ pub(super) async fn run_candidates(
                     break;
                 }
                 Err(FirstByteError::Net(e)) => {
-                    last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {e}"));
+                    last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {}", e.without_url()));
                     break;
                 }
             }

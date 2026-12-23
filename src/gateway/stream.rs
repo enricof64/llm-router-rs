@@ -45,6 +45,7 @@ fn body_of(rx: tokio::sync::mpsc::Receiver<Chunk>) -> Body {
 }
 
 /// Forward upstream chunks unchanged until the upstream ends, goes silent for `idle`, fails, or the client leaves.
+#[allow(clippy::too_many_arguments)]
 async fn pipe(
     up: reqwest::Response,
     tx: &Sender<Chunk>,
@@ -53,6 +54,7 @@ async fn pipe(
     tr: &mut Trace,
     rw: (&str, &str),
     translate: Option<usize>,
+    edge: bool,
 ) {
     let ct = up.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
     let translate = translate.filter(|_| up.status().is_success());
@@ -85,7 +87,11 @@ async fn pipe(
             }
             // After the first byte: no fallback, no splicing of another backend (§19 rule 6).
             Ok(Some(Err(e))) => {
-                let _ = send(tx, Ok(event("upstream_error", &format!("upstream stream failed: {e}"))), wt).await;
+                // The error text of the client library can carry the engine URL; an edge client gets no detail at all.
+                let e = e.without_url();
+                tracing::warn!("upstream stream failed: {e}");
+                let msg = if edge { "upstream stream failed".to_string() } else { format!("upstream stream failed: {e}") };
+                let _ = send(tx, Ok(event("upstream_error", &msg)), wt).await;
                 tr.set_status(502);
                 tr.complete();
                 return;
@@ -143,16 +149,17 @@ pub async fn route(
     // Fast path: the primary is Hot and (for ride aliases, which never swap) has a free slot. Nothing to wait for. The slot is
     // claimed atomically here (claim, then dispatch with the claim) so two requests cannot both pass a free-slot check for one
     // slot; the loser sees `SlotsFull` and takes the queued path below, which sends keep-alives while it waits.
-    let slots = if resolved.ride { Slots::Ride } else { Slots::Ordinary };
+    let slots = if super::ride_for(&cfg, &headers, resolved.ride).on() { Slots::Ride } else { Slots::Ordinary };
     let claim = st.sched.backend(&resolved.backend).and_then(|b| match b.try_admit_slots(slots) {
         Admit::Admitted(g) => Some(g),
         _ => None,
     });
     let fast = claim.is_some();
+    let edge = super::edge::is_edge(&headers);
     // Test mode never starts a model: skip the keep-alive path (it exists to wait for a start) so a cold model gets the plain 503.
     if fast || st.sched.test_mode_on() {
         return match dispatch(&st, &cfg, &headers, &v, path, &model, prio, est, claim).await {
-            Ok((up, att, alias)) => fast_response(up, att, &alias, act, tx, rx, idle, wt, cap, tr),
+            Ok((up, att, alias)) => fast_response(up, att, &alias, act, tx, rx, idle, wt, cap, tr, edge),
             Err(r) => fail_trace(tr, r),
         };
     }
@@ -186,7 +193,7 @@ pub async fn route(
                     tr.set_backend(&att.backend, att.queue_ms, att.swap_ms, att.fallback);
                     tr.set_status(up.status().as_u16());
                     let _guard = att.guard;
-                    pipe(up, &tx, idle, wt, &mut tr, (&att.upstream_model, &alias), att.translate_responses.then_some(cap)).await;
+                    pipe(up, &tx, idle, wt, &mut tr, (&att.upstream_model, &alias), att.translate_responses.then_some(cap), edge).await;
                 }
                 Ok((up, att, alias)) => {
                     tr.set_alias(&alias);
@@ -199,12 +206,19 @@ pub async fn route(
                         t = read_prefix(up, 4096, Duration::from_secs(5)) => t,
                     };
                     let text: String = text.chars().take(512).collect();
-                    let _ = send(&tx, Ok(event("upstream_error", &format!("{} returned {status}: {text}", att.backend))), wt).await;
+                    // An edge client never sees the engine's error text or the backend name.
+                    let msg = if edge {
+                        format!("the model backend returned {status}")
+                    } else {
+                        format!("{} returned {status}: {text}", att.backend)
+                    };
+                    let _ = send(&tx, Ok(event("upstream_error", &msg)), wt).await;
                     let _ = send(&tx, Ok(Bytes::from_static(b"data: [DONE]\n\n")), wt).await;
                 }
                 Err(r) => {
                     tr.set_status(r.status().as_u16());
                     tr.complete();
+                    let r = if edge { super::limits::sanitize_edge(r) } else { r };
                     let msg = error_message(r).await;
                     let _ = send(&tx, Ok(event("backend_unavailable", &msg)), wt).await;
                     let _ = send(&tx, Ok(Bytes::from_static(b"data: [DONE]\n\n")), wt).await;
@@ -242,6 +256,7 @@ fn fast_response(
     wt: Option<Duration>,
     cap: usize,
     mut tr: Trace,
+    edge: bool,
 ) -> Response {
     tr.set_alias(alias);
     tr.set_backend(&a.backend, a.queue_ms, a.swap_ms, a.fallback);
@@ -257,7 +272,7 @@ fn fast_response(
     tokio::spawn(tracing::Instrument::instrument(
         async move {
             let _g = (a.guard, act);
-            pipe(up, &tx, idle, wt, &mut tr, (&up_model, &alias_owned), translate).await;
+            pipe(up, &tx, idle, wt, &mut tr, (&up_model, &alias_owned), translate, edge).await;
         },
         span,
     ));
@@ -288,7 +303,7 @@ mod tests {
         let mut tr = crate::metrics::Metrics::new(10).begin("t".into(), "m", "interactive");
         let done = tokio::time::timeout(
             Duration::from_secs(10),
-            pipe(up, &tx, Duration::from_secs(30), Some(Duration::from_millis(300)), &mut tr, ("m", "a"), None),
+            pipe(up, &tx, Duration::from_secs(30), Some(Duration::from_millis(300)), &mut tr, ("m", "a"), None, false),
         )
         .await;
         assert!(done.is_ok(), "pipe kept waiting on a client that does not read");

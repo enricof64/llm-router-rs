@@ -59,6 +59,7 @@ pub fn copy_response_headers(
     skip: &[&HeaderName],
 ) -> axum::http::response::Builder {
     let listed = connection_listed(up);
+    rb = rb.extension(super::limits::Proxied);
     for (k, v) in up {
         if keep_response_header(k, &listed, transformed) && !skip.contains(&k) {
             rb = rb.header(k, v);

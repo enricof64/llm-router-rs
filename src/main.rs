@@ -63,12 +63,19 @@ async fn main() -> anyhow::Result<()> {
     }
     // SIGHUP = reload the config file. A rejected config is logged and the previous one stays active.
     let hup_sched = sched.clone();
+    let hup_api = api.clone();
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     tokio::spawn(async move {
         while hup.recv().await.is_some() {
+            let before = hup_sched.cfg.current();
             match hup_sched.reload_from_file().await {
                 Ok(r) => tracing::info!(stale = ?r.config_stale, restart_required = ?r.restart_required, "SIGHUP: config reloaded"),
                 Err(e) => tracing::error!("SIGHUP: reload rejected, keeping the previous config: {e}"),
+            }
+            // Same reconciliation as the admin reload: a key whose list, `public` or `admin` changed loses its runtime overlay.
+            let dropped = hup_api.drop_stale_overlays(&before, &hup_sched.cfg.current());
+            if !dropped.is_empty() {
+                tracing::warn!(keys = ?dropped, "SIGHUP: key overlays dropped (allowed_aliases/public/admin changed)");
             }
         }
     });
@@ -76,6 +83,10 @@ async fn main() -> anyhow::Result<()> {
     let main_l = tokio::net::TcpListener::bind(&cfg.server.listen).await?;
     let admin_l = tokio::net::TcpListener::bind(&cfg.server.admin_listen).await?;
     let compat_l = match &cfg.server.compat_listen {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let edge_l = match &cfg.server.edge_listen {
         Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
         None => None,
     };
@@ -94,15 +105,22 @@ async fn main() -> anyhow::Result<()> {
     };
     let (force_tx, force_rx) = tokio::sync::watch::channel(false);
     let hr = (cfg.server.header_read_timeout_s > 0).then(|| std::time::Duration::from_secs(cfg.server.header_read_timeout_s));
+    let (st_compat, stop_rx_compat, force_rx_compat) = (st.clone(), stop_rx.clone(), force_rx.clone());
     let a = serve_with_force(main_l, gateway::public_router(st.clone()), hr, shutdown(stop_rx.clone()), shutdown(force_rx.clone()));
     let b = serve_with_force(admin_l, gateway::admin_router(st.clone()), hr, shutdown(stop_rx.clone()), shutdown(force_rx.clone()));
     let c = async {
         if let Some(l) = compat_l {
-            serve_with_force(l, compat::compat_router(st), hr, shutdown(stop_rx), shutdown(force_rx)).await
+            serve_with_force(l, compat::compat_router(st_compat), hr, shutdown(stop_rx_compat), shutdown(force_rx_compat)).await
+        }
+    };
+    // Dedicated public-edge listener: gateway routes only, every request is an edge request.
+    let e = async {
+        if let Some(l) = edge_l {
+            serve_with_force(l, gateway::edge_router(st), hr, shutdown(stop_rx), shutdown(force_rx)).await
         }
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut serving = Box::pin(async { tokio::join!(a, b, c) });
+    let mut serving = Box::pin(async { tokio::join!(a, b, c, e) });
     // On a signal the listeners are NOT dropped: they stop accepting (graceful shutdown) and finish the requests in flight
     // while the scheduler drains and stops the backends, so no client is cut off mid-stream.
     let mut served = false;

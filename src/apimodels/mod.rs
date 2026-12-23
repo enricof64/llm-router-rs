@@ -601,7 +601,7 @@ impl ApiModels {
             }
         }
         if had {
-            tracing::warn!(key = %k.name, "key overlay dropped: allowed_aliases changed in the config file");
+            tracing::warn!(key = %k.name, "key overlay dropped: allowed_aliases, public or admin changed in the config file");
         }
         had
     }
@@ -612,7 +612,12 @@ impl ApiModels {
         let _g = self.mgmt.lock().unwrap(); // serialise with `/key/update`
         let mut dropped = Vec::new();
         for k in &new.server.api_keys {
-            let same = old.server.api_keys.iter().any(|o| o.name == k.name && o.allowed_aliases == k.allowed_aliases);
+            // A change of `public` or `admin` also voids the overlay: it was granted under the old trust level.
+            let same = old
+                .server
+                .api_keys
+                .iter()
+                .any(|o| o.name == k.name && o.allowed_aliases == k.allowed_aliases && o.public == k.public && o.admin == k.admin);
             if !same && self.drop_overlay(new, k) {
                 dropped.push(k.name.clone());
             }
@@ -715,8 +720,17 @@ pub fn key_hash(k: &crate::config::ApiKey) -> Option<String> {
 }
 
 /// Effective allowed list of a config key: the runtime overlay wins over the file.
+///
+/// A `public` key never has a wildcard, and a runtime overlay can only narrow its file list (the intersection is used), so a
+/// stale or hostile overlay cannot widen what the Internet edge may call.
 pub fn effective_models(cfg: &Config, key: &crate::config::ApiKey, hash: &str) -> Vec<String> {
-    cfg.overlay.get(hash).unwrap_or_else(|| key.allowed_aliases.clone())
+    let file = &key.allowed_aliases;
+    match (cfg.overlay.get(hash), key.public) {
+        (Some(o), true) => o.into_iter().filter(|m| m != "*" && file.contains(m)).collect(),
+        (Some(o), false) => o,
+        (None, true) => file.iter().filter(|m| *m != "*").cloned().collect(),
+        (None, false) => file.clone(),
+    }
 }
 
 #[cfg(test)]

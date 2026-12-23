@@ -443,14 +443,20 @@ async fn key_update(State(st): State<AppState>, headers: HeaderMap, body: Bytes)
         return lerr(StatusCode::BAD_REQUEST, "invalid_request", "a public key needs explicit models (no \"*\")");
     }
     let stored = {
-        let (st, hash, models, cfg) = (st.clone(), hash.clone(), models.clone(), cfg.clone());
+        let (st, hash, models) = (st.clone(), hash.clone(), models.clone());
+        let plain_owned = plain.to_string();
         blocking(move || {
             let _g = st.api.mgmt.lock().unwrap();
+            // Re-check under the write lock against the CURRENT config: a reload may have made the key public meanwhile.
+            let now = st.cfg.current();
+            if find_token(&now, &plain_owned).is_some_and(|(k, _)| k.public && models.iter().any(|m| m == "*")) {
+                return lerr(StatusCode::BAD_REQUEST, "invalid_request", "a public key needs explicit models (no \"*\")");
+            }
             if let Err(e) = st.api.put_overlay(&hash, &models) {
                 tracing::error!("API model store error: {e}");
                 return lerr(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "the API model store failed (see the router log)");
             }
-            cfg.overlay.set(&hash, models);
+            now.overlay.set(&hash, models);
             Json(Value::Null).into_response()
         })
         .await

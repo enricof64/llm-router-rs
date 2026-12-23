@@ -23,7 +23,8 @@ pub(crate) fn local_only(cfg: &Config, name: &str) -> bool {
         if let Some(al) = cfg.aliases.get(name) {
             let targets: Vec<&str> = match al {
                 Alias::Active { fallback, .. } => vec![fallback.as_str()],
-                Alias::Affinity { candidates, .. } => candidates.iter().map(String::as_str).collect(),
+                // `preferred` is what the resolver starts when no candidate is hot: it may be outside `candidates`.
+                Alias::Affinity { candidates, preferred, .. } => candidates.iter().chain([preferred]).map(String::as_str).collect(),
                 Alias::Pinned { target, fallbacks, .. } => {
                     std::iter::once(target.as_str()).chain(fallbacks.iter().map(String::as_str)).collect()
                 }
@@ -61,6 +62,17 @@ pub(crate) async fn pre_auth(State(st): State<AppState>, req: Request, next: Nex
                     st.metrics.events().note("edge_refused", None, false, &format!("key {name} is not public"));
                 }
                 return r;
+            }
+            // Edge bodies are small: JSON requests are capped at `server.edge_max_body_bytes` (the multipart transcription upload
+            // keeps its own limits).
+            if req.uri().path() != "/v1/audio/transcriptions" {
+                let max = cfg.server.edge_max_body_bytes;
+                let declared = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+                if declared.is_some_and(|n| n > max) {
+                    return err(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", "request body exceeds server.edge_max_body_bytes");
+                }
+                let (parts, body) = req.into_parts();
+                return next.run(Request::from_parts(parts, limit_body(body, max))).await;
             }
         }
         return next.run(req).await;
