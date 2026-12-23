@@ -24,6 +24,12 @@ impl Config {
                 e.push(format!("api key {}: public = true needs explicit allowed_aliases (no \"*\")", k.name));
             }
         }
+        if let Some(el) = &self.server.edge_listen {
+            let same = |o: &str| el == o;
+            if same(&self.server.listen) || same(&self.server.admin_listen) || self.server.compat_listen.as_deref().is_some_and(same) {
+                e.push("server.edge_listen must be its own address (not listen, admin_listen or compat_listen)".to_string());
+            }
+        }
         if !(1..=crate::logring::MAX_LINES).contains(&self.server.log_ring_lines) {
             e.push(format!("server.log_ring_lines must be 1..={}", crate::logring::MAX_LINES));
         }

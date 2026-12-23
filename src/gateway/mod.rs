@@ -6,6 +6,7 @@ pub mod body;
 pub mod edge;
 pub mod guards;
 pub mod headers;
+pub mod limits;
 pub mod preauth;
 pub mod responses;
 pub mod rewrite;
@@ -47,6 +48,8 @@ pub struct AppState {
     pub audio: Arc<audio::AudioState>,
     /// API models (remote deployments managed at runtime); shared with every other `AppState` of the same scheduler.
     pub api: Arc<crate::apimodels::ApiModels>,
+    /// Per-key in-flight counters (`limits`).
+    pub limiter: Arc<limits::Limiter>,
 }
 
 impl AppState {
@@ -67,13 +70,22 @@ impl AppState {
             .dns_resolver(Arc::new(crate::apimodels::policy::GuardedResolver { api: api.clone() }))
             .build()
             .unwrap();
-        Self { cfg: sched.cfg.clone(), metrics: sched.metrics.clone(), api, sched, http, api_http, audio: Default::default() }
+        Self {
+            cfg: sched.cfg.clone(),
+            metrics: sched.metrics.clone(),
+            api,
+            sched,
+            http,
+            api_http,
+            audio: Default::default(),
+            limiter: Default::default(),
+        }
     }
 }
 
 pub fn public_router(st: AppState) -> Router {
     let boot = st.cfg.current();
-    let limit = boot.server.max_retryable_body_bytes.max(64 * 1024 * 1024) as usize;
+    let limit = boot.server.max_json_body_bytes as usize;
     let mut r = Router::new()
         .route("/v1/chat/completions", post(|s, h, b| json_route(s, h, b, "/chat/completions")))
         .route("/v1/completions", post(|s, h, b| json_route(s, h, b, "/completions")))
@@ -91,11 +103,18 @@ pub fn public_router(st: AppState) -> Router {
         .merge(crate::apimodels::mgmt::routes())
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .layer(DefaultBodyLimit::max(limit))
-        .layer(axum::middleware::from_fn_with_state(st.clone(), preauth::pre_auth));
+        .layer(axum::middleware::from_fn_with_state(st.clone(), preauth::pre_auth))
+        .layer(axum::middleware::from_fn_with_state(st.clone(), limits::key_inflight));
     if boot.server.metrics_public {
         r = r.route("/metrics", get(|State(st): State<AppState>| async move { metrics_response(&st) }));
     }
     r.layer(axum::middleware::from_fn_with_state(st.clone(), request_id)).with_state(st)
+}
+
+/// The dedicated public-edge listener's router (`server.edge_listen`): the public gateway routes only, every request treated as
+/// an edge request whatever headers it carries (admin, management, compat, upstream and metrics paths answer 404).
+pub fn edge_router(st: AppState) -> Router {
+    public_router(st).layer(axum::middleware::from_fn(limits::force_edge))
 }
 
 /// Prometheus text exposition of the shared registry (also served by the admin listener).
@@ -121,6 +140,7 @@ async fn request_id(State(st): State<AppState>, mut req: axum::extract::Request,
         return r;
     }
     let hv = HeaderValue::from_str(&id).unwrap();
+    let edge_req = edge::is_edge(req.headers());
     // Per-key metrics labels (`metrics.per_key_labels`): the configured key NAME of the bearer token, or `none`. Never the token.
     let key = st.cfg.current();
     let key_name = find_key(&key, req.headers()).map(|(k, _)| k.name.clone()).unwrap_or_else(|| "none".into());
@@ -138,6 +158,9 @@ async fn request_id(State(st): State<AppState>, mut req: axum::extract::Request,
         Some(k) => crate::metrics::REQUEST_KEY.scope(k, run).await,
         None => run.await,
     };
+    if edge_req {
+        resp = limits::sanitize_edge(resp);
+    }
     resp.headers_mut().insert("x-request-id", hv);
     resp
 }
@@ -171,7 +194,9 @@ pub fn admin_router(st: AppState) -> Router {
 }
 
 fn err(status: StatusCode, kind: &str, msg: impl ToString) -> Response {
-    (status, Json(json!({"error": {"type": kind, "message": msg.to_string()}}))).into_response()
+    let mut r = (status, Json(json!({"error": {"type": kind, "message": msg.to_string()}}))).into_response();
+    r.extensions_mut().insert(limits::RouterErr(kind.to_string()));
+    r
 }
 
 pub(crate) fn priority(h: &HeaderMap) -> Priority {
@@ -301,6 +326,51 @@ impl Attempt {
     }
 }
 
+/// How a request may be admitted: an alias `ride` or an edge request (`server.edge_ride_only`) never starts or swaps a model.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Ride {
+    No,
+    /// The resolved alias rides the hot model.
+    Alias,
+    /// An edge request: rides what is Hot, else 503 `model_not_loaded`.
+    Edge,
+}
+
+impl From<bool> for Ride {
+    fn from(b: bool) -> Self {
+        if b { Ride::Alias } else { Ride::No }
+    }
+}
+
+impl Ride {
+    pub(crate) fn on(self) -> bool {
+        self != Ride::No
+    }
+}
+
+/// True when this request must not start or swap a model (edge request, `server.edge_ride_only`).
+pub(crate) fn edge_ride(cfg: &Config, h: &HeaderMap) -> bool {
+    cfg.server.edge_ride_only && edge::is_edge(h)
+}
+
+/// The admission mode of a request whose alias resolved to `alias_ride`.
+pub(crate) fn ride_for(cfg: &Config, h: &HeaderMap, alias_ride: bool) -> Ride {
+    if alias_ride {
+        Ride::Alias
+    } else if edge_ride(cfg, h) {
+        Ride::Edge
+    } else {
+        Ride::No
+    }
+}
+
+fn not_loaded(cand: &str) -> Response {
+    tracing::info!(model = cand, "edge request refused: model is not loaded (edge_ride_only)");
+    let mut r = err(StatusCode::SERVICE_UNAVAILABLE, "model_not_loaded", "the model is not loaded right now, retry shortly");
+    r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    r
+}
+
 enum Prep {
     /// Ride request found its model gone: re-resolve instead of swapping.
     Retry,
@@ -308,8 +378,8 @@ enum Prep {
 }
 
 /// Make `cand` Hot, admit (slot reservation for ride aliases), and return what is needed to call it.
-async fn prepare(st: &AppState, cfg: &Config, cand: &str, prio: Priority, ride: bool, req: &str) -> Result<Attempt, Prep> {
-    prepare_with(st, cfg, cand, prio, ride, req, None).await
+async fn prepare(st: &AppState, cfg: &Config, cand: &str, prio: Priority, ride: impl Into<Ride>, req: &str) -> Result<Attempt, Prep> {
+    prepare_with(st, cfg, cand, prio, ride.into(), req, None).await
 }
 
 /// [`prepare`] with an optional slot already claimed by the caller (the stream fast path claims before it commits to the
@@ -319,10 +389,11 @@ async fn prepare_with(
     cfg: &Config,
     cand: &str,
     prio: Priority,
-    ride: bool,
+    ride: impl Into<Ride>,
     req: &str,
     pre: Option<InFlightGuard>,
 ) -> Result<Attempt, Prep> {
+    let ride: Ride = ride.into();
     // Cloud spend guard (opt-in per remote model): refused as primary, skipped as fallback (the caller tries the next one).
     let guard = cfg.models.get(cand).filter(|m| crate::cloudguard::guarded(m));
     let mut reservation = None;
@@ -360,7 +431,7 @@ async fn prepare_inner(
     cfg: &Config,
     cand: &str,
     prio: Priority,
-    ride: bool,
+    ride: Ride,
     req: &str,
     t0: std::time::Instant,
     pre: Option<InFlightGuard>,
@@ -383,10 +454,10 @@ async fn prepare_inner(
     // `ride` never swaps and keeps the short spillover wait. An ordinary request queues for a slot of a model held by
     // `max_concurrency` up to the model's own budget (`queue_timeout_s`, default the request timeout), not the ride wait.
     let slot_wait = match cfg.models.get(cand) {
-        Some(m) if !ride => m.queue_wait(cfg.server.request_timeout_s),
+        Some(m) if !ride.on() => m.queue_wait(cfg.server.request_timeout_s),
         _ => Duration::from_millis(ride_wait_ms(cfg)),
     };
-    match st.sched.acquire_for(cand, prio, ride, slot_wait, req).await {
+    match st.sched.acquire_for(cand, prio, ride.on(), slot_wait, req).await {
         Ok((guard, swap_ms)) => {
             let b = st.sched.backend(cand).unwrap();
             Ok(Attempt {
@@ -401,6 +472,7 @@ async fn prepare_inner(
                 res: None,
             })
         }
+        Err(crate::scheduler::SchedError::NotHot) if ride == Ride::Edge => Err(Prep::Fail(not_loaded(cand))),
         Err(crate::scheduler::SchedError::NotHot) => Err(Prep::Retry),
         Err(crate::scheduler::SchedError::SlotsFull) => {
             Err(Prep::Fail(err(StatusCode::SERVICE_UNAVAILABLE, "slots_full", "no free slot on the hot model")))
@@ -481,6 +553,8 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
     let est = estimate_tokens(&v);
     // Only a request that can reach a swappable (gpu_exclusive) backend counts as interactive activity.
     let act = match crate::resolver::Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: est }, &*st.sched) {
+        // An edge request never swaps (`edge_ride_only`): it is not interactive activity either.
+        Ok(_) if edge_ride(&cfg, &headers) => st.sched.begin_untracked(),
         Ok(r) => st.sched.begin_request_for(prio, r.candidate_names()),
         Err(_) => st.sched.begin_untracked(), // dispatch fails the same way right away
     };
@@ -516,24 +590,33 @@ async fn dispatch(
             Ok(r) => r,
             Err(e) => return Err(resolve_err(e)),
         };
-        let mut body = v.clone();
+        // The client's body is copied only when something changes it (guard, alias defaults/overrides/appends, token cap, model
+        // name): a plain request is sent from the parsed value as it is.
+        let mut body: std::borrow::Cow<Value> = std::borrow::Cow::Borrowed(v);
         if path == "/responses" {
-            guards::normalize_responses_input(&mut body);
+            guards::normalize_responses_input(body.to_mut());
         }
         // For a chat-only engine the Responses body is translated first and alias defaults/overrides are applied to the chat
         // body (so profile keys such as `chat_template_kwargs` reach the engine); `raw` is the body before any alias edits.
-        let raw = body.clone();
+        let raw: Option<Value> = (path == "/responses").then(|| body.as_ref().clone());
         let chat_only =
             |c: &str| path == "/responses" && st.sched.backend(c).is_some_and(|b| b.cfg().api == crate::config::ModelApi::ChatOnly);
         // A request that cannot be translated is refused before any model is started or swapped in for it.
         if chat_only(&resolved.backend) {
-            if let Err(m) = responses::to_chat(&raw) {
+            if let Err(m) = responses::to_chat(raw.as_ref().unwrap_or(v)) {
                 return Err(err(StatusCode::BAD_REQUEST, "invalid_request", m));
             }
         }
-        apply_defaults(&mut body, &resolved.defaults);
-        audio::edit::apply_json(&mut body, &resolved.overrides, &resolved.appends);
-        inject_default_max_tokens(&mut body, path, cfg.server.default_max_tokens);
+        if !resolved.defaults.is_empty() {
+            apply_defaults(body.to_mut(), &resolved.defaults);
+        }
+        if !resolved.overrides.is_empty() || !resolved.appends.is_empty() {
+            audio::edit::apply_json(body.to_mut(), &resolved.overrides, &resolved.appends);
+        }
+        if needs_max_tokens(&body, path, cfg.server.default_max_tokens) {
+            inject_default_max_tokens(body.to_mut(), path, cfg.server.default_max_tokens);
+        }
+        let ride = ride_for(cfg, headers, resolved.ride);
         let mut retry = false;
         let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
         let n = cands.len();
@@ -544,11 +627,8 @@ async fn dispatch(
             let claim = if i == 0 { pre.take() } else { None };
             let prepared = match wait {
                 Some(ms) => {
-                    match tokio::time::timeout(
-                        Duration::from_millis(ms),
-                        prepare_with(st, cfg, &cand, prio, resolved.ride, req_id(headers), claim),
-                    )
-                    .await
+                    match tokio::time::timeout(Duration::from_millis(ms), prepare_with(st, cfg, &cand, prio, ride, req_id(headers), claim))
+                        .await
                     {
                         Ok(p) => p,
                         Err(_) => {
@@ -557,7 +637,7 @@ async fn dispatch(
                         }
                     }
                 }
-                None => prepare_with(st, cfg, &cand, prio, resolved.ride, req_id(headers), claim).await,
+                None => prepare_with(st, cfg, &cand, prio, ride, req_id(headers), claim).await,
             };
             let mut att = match prepared {
                 Ok(a) => a,
@@ -574,17 +654,20 @@ async fn dispatch(
                 att.fallback = true;
                 st.metrics.fallback(&resolved.backend, &cand);
             }
-            body["model"] = json!(att.upstream_model);
+            if body.get("model").and_then(Value::as_str) != Some(att.upstream_model.as_str()) {
+                body.to_mut()["model"] = json!(att.upstream_model);
+            }
             // A chat-only engine gets `/v1/responses` as chat/completions; the reply is translated back on the way out.
             att.translate_responses = chat_only(&cand);
-            let (up_path, up_body) = if att.translate_responses {
-                match responses::to_chat(&raw) {
+            let mut translated: Option<Value> = None;
+            let (up_path, up_body): (&str, &Value) = if att.translate_responses {
+                match responses::to_chat(raw.as_ref().unwrap_or(v)) {
                     Ok(mut c) => {
                         c["model"] = json!(att.upstream_model);
                         apply_defaults(&mut c, &resolved.defaults);
                         audio::edit::apply_json(&mut c, &resolved.overrides, &resolved.appends);
                         inject_default_max_tokens(&mut c, "/chat/completions", cfg.server.default_max_tokens);
-                        ("/chat/completions", c)
+                        ("/chat/completions", translated.insert(c))
                     }
                     Err(m) => {
                         last = err(StatusCode::BAD_REQUEST, "invalid_request", m);
@@ -592,10 +675,10 @@ async fn dispatch(
                     }
                 }
             } else {
-                (path, body.clone())
+                (path, body.as_ref())
             };
             att.commit();
-            let mut rb = st.http.post(format!("{}{}", att.ep.base_url, up_path)).json(&up_body);
+            let mut rb = st.http.post(format!("{}{}", att.ep.base_url, up_path)).json(up_body);
             if let Some((k, val)) = &att.ep.auth_header {
                 rb = rb.header(k, val);
             }
@@ -630,7 +713,7 @@ async fn dispatch(
                 Err(e) if e.is_timeout() => {
                     last = err(StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", format!("{cand}: no response within request_timeout_s"))
                 }
-                Err(e) => last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {e}")),
+                Err(e) => last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {}", e.without_url())),
             }
         }
         if !retry {
@@ -646,6 +729,14 @@ fn backend_is_local(st: &AppState, backend: &str) -> bool {
 }
 
 /// Gateway policy: chat/completions requests of config models without any output cap get `server.default_max_tokens`.
+fn needs_max_tokens(body: &Value, path: &str, default: u64) -> bool {
+    if default == 0 || !matches!(path, "/chat/completions" | "/completions") {
+        return false;
+    }
+    let set = |k: &str| body.get(k).is_some_and(|v| !v.is_null());
+    !set("max_tokens") && !set("max_completion_tokens")
+}
+
 fn inject_default_max_tokens(body: &mut Value, path: &str, default: u64) {
     if default == 0 || !matches!(path, "/chat/completions" | "/completions") {
         return;

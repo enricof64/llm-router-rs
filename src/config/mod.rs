@@ -162,6 +162,25 @@ pub struct Server {
     /// `/v1/responses` served by a chat-only engine: cap on the cumulative translated output (text + tool arguments).
     #[serde(default = "d_responses_max")]
     pub responses_max_output_bytes: u64,
+    /// Body cap of every JSON route (chat, completions, responses, embeddings, rerank, speech, management). Not subject to
+    /// the 64 MiB floor that used to follow `max_retryable_body_bytes`; multipart/audio keep their own limits. Boot-time.
+    #[serde(default = "d_json_body")]
+    pub max_json_body_bytes: u64,
+    /// Body cap of a public-edge request (anything but the multipart transcription upload, which keeps its own limits).
+    #[serde(default = "d_edge_body")]
+    pub edge_max_body_bytes: u64,
+    /// Requests in flight at once per key flagged `public` (unless the key sets its own `max_inflight`). 0 = unlimited.
+    #[serde(default = "d_edge_inflight")]
+    pub edge_max_inflight_per_key: u32,
+    /// An edge request never starts or swaps a model: it uses what is Hot, else 503 `model_not_loaded` (ride semantics).
+    #[serde(default = "d_true")]
+    pub edge_ride_only: bool,
+    /// Hard cap on the length of one WebSocket session (seconds). 0 = unlimited.
+    #[serde(default = "d_ws_max_session")]
+    pub ws_max_session_s: u64,
+    /// Optional dedicated listener for the public edge: serves the gateway routes only and treats EVERY request as an edge
+    /// request whatever headers it carries. Startup-only.
+    pub edge_listen: Option<String>,
 }
 
 impl Server {
@@ -208,6 +227,10 @@ pub struct ApiKey {
     /// refused there (403 `key_not_public`). Never combined with `admin` or a `*` alias.
     #[serde(default)]
     pub public: bool,
+    /// Most requests (and WebSocket sessions) this key may have in flight at once; over the limit = 429 with `Retry-After`.
+    /// Unset = no cap, except that a `public` key gets `server.edge_max_inflight_per_key`. 0 = no cap.
+    #[serde(default)]
+    pub max_inflight: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -735,6 +758,18 @@ fn d_upload_total() -> u64 {
 }
 fn d_responses_max() -> u64 {
     16 * 1024 * 1024
+}
+fn d_json_body() -> u64 {
+    8 * 1024 * 1024
+}
+fn d_edge_body() -> u64 {
+    2 * 1024 * 1024
+}
+fn d_edge_inflight() -> u32 {
+    8
+}
+fn d_ws_max_session() -> u64 {
+    3600
 }
 fn d_header_read() -> u64 {
     30

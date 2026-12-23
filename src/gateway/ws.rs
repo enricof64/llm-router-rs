@@ -66,51 +66,72 @@ async fn ws_route(
     if let Some(r) = authorize(&cfg, &headers, &model) {
         return r;
     }
+    // A session counts against the key's in-flight cap for its whole life (the guard moves into the relay).
+    let key_guard = match super::limits::acquire(&st, &cfg, &headers) {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
     let prio = priority(&headers);
     let mut tr = st.metrics.begin(req_id(&headers).to_string(), &super::alias_label(&cfg, &model), prio.label());
     tr.set_session(super::session::effective(&headers, None).as_deref());
-    let resolved = match crate::resolver::Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
-        Ok(r) => r,
-        Err(e) => return rec(tr, resolve_err(e)),
-    };
-    tr.set_alias(&resolved.alias);
+    let resolver = crate::resolver::Resolver::new(cfg.clone());
     // A session lives for minutes or hours: it is not interactive activity (see `Scheduler::begin_untracked`).
     let act = st.sched.begin_untracked();
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
-    let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
-    for cand in cands {
-        let mut att = match prepare(&st, &cfg, &cand, prio, false, req_id(&headers)).await {
-            Ok(a) => a,
-            Err(Prep::Fail(r)) => {
-                last = r;
-                continue;
-            }
-            Err(Prep::Retry) => continue,
+    // Like the HTTP paths: a `ride` alias (or an edge request) never swaps; a model that went away between resolution and
+    // admission (`Prep::Retry`) means resolving again.
+    let mut key_guard = key_guard;
+    for _round in 0..3 {
+        let resolved = match resolver.resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
+            Ok(r) => r,
+            Err(e) => return rec(tr, resolve_err(e)),
         };
-        att.commit();
-        let local = super::backend_is_local(&st, &att.backend);
-        match connect_upstream(&att, path, &upstream_query(&q, &att.upstream_model), &headers, local).await {
-            Ok(up) => {
-                let Attempt { backend, swap_ms, guard, queue_ms, .. } = att;
-                let idle = Duration::from_secs(cfg.server.ws_idle_timeout_s.max(1));
-                let fell_back = cand != resolved.backend;
-                if fell_back {
-                    st.metrics.fallback(&resolved.backend, &cand);
+        tr.set_alias(&resolved.alias);
+        let ride = super::ride_for(&cfg, &headers, resolved.ride);
+        let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
+        let mut retry = false;
+        for cand in cands {
+            let mut att = match prepare(&st, &cfg, &cand, prio, ride, req_id(&headers)).await {
+                Ok(a) => a,
+                Err(Prep::Fail(r)) => {
+                    last = r;
+                    continue;
                 }
-                tr.set_backend(&backend, queue_ms, swap_ms, fell_back);
-                tr.set_status(101);
-                let mut resp = ws.on_upgrade(move |sock| relay(sock, up, guard, act, idle, tr));
-                let h = resp.headers_mut();
-                if let Ok(v) = HeaderValue::from_str(&backend) {
-                    h.insert("x-resolved-model", v);
+                Err(Prep::Retry) => {
+                    retry = true;
+                    break;
                 }
-                h.insert("x-swap-duration-ms", HeaderValue::from(swap_ms));
-                if let Ok(v) = HeaderValue::from_str(&resolved.alias) {
-                    h.insert("x-alias", v);
+            };
+            att.commit();
+            let local = super::backend_is_local(&st, &att.backend);
+            match connect_upstream(&att, path, &upstream_query(&q, &att.upstream_model), &headers, local).await {
+                Ok(up) => {
+                    let Attempt { backend, swap_ms, guard, queue_ms, .. } = att;
+                    let idle = Duration::from_secs(cfg.server.ws_idle_timeout_s.max(1));
+                    let max_session = (cfg.server.ws_max_session_s > 0).then(|| Duration::from_secs(cfg.server.ws_max_session_s));
+                    let fell_back = cand != resolved.backend;
+                    if fell_back {
+                        st.metrics.fallback(&resolved.backend, &cand);
+                    }
+                    tr.set_backend(&backend, queue_ms, swap_ms, fell_back);
+                    tr.set_status(101);
+                    let kg = key_guard.take();
+                    let mut resp = ws.on_upgrade(move |sock| relay(sock, up, (guard, act, kg), idle, max_session, tr));
+                    let h = resp.headers_mut();
+                    if let Ok(v) = HeaderValue::from_str(&backend) {
+                        h.insert("x-resolved-model", v);
+                    }
+                    h.insert("x-swap-duration-ms", HeaderValue::from(swap_ms));
+                    if let Ok(v) = HeaderValue::from_str(&resolved.alias) {
+                        h.insert("x-alias", v);
+                    }
+                    return resp.into_response();
                 }
-                return resp.into_response();
+                Err(e) => last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {e}")),
             }
-            Err(e) => last = err(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{cand}: {e}")),
+        }
+        if !retry {
+            break;
         }
     }
     // Stamp the failure on the trace: a dropped, unstamped trace would be recorded as a client cancellation (499).
@@ -221,7 +242,15 @@ where
 /// How long to keep relaying after one side sent Close, so the closing handshake can complete.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
-async fn relay(client: WebSocket, up: Upstream, _guard: InFlightGuard, _act: ActivityGuard, idle: Duration, mut tr: crate::metrics::Trace) {
+async fn relay(
+    client: WebSocket,
+    up: Upstream,
+    _guards: (InFlightGuard, ActivityGuard, Option<super::limits::KeyGuard>),
+    idle: Duration,
+    max_session: Option<Duration>,
+    mut tr: crate::metrics::Trace,
+) {
+    let session_end = max_session.map(|d| Instant::now() + d);
     let (mut ctx, mut crx) = client.split();
     let (mut utx, mut urx) = up.split();
     let mut last_data = Instant::now();
@@ -236,8 +265,20 @@ async fn relay(client: WebSocket, up: Upstream, _guard: InFlightGuard, _act: Act
                 None => std::future::pending().await,
             }
         };
+        let over = async {
+            match session_end {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = grace => break,
+            _ = over, if closing.is_none() => {
+                let (c, u) = close_msg(1008, "session time limit");
+                let _ = tsend(&mut ctx, c).await;
+                let _ = tsend(&mut utx, u).await;
+                closing = Some(Instant::now() + CLOSE_GRACE);
+            }
             _ = tick.tick() => {
                 if closing.is_none() {
                     if last_data.elapsed() >= idle {

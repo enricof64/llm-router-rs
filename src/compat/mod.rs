@@ -159,10 +159,12 @@ async fn upstream(State(st): State<AppState>, Path((model, path)): Path<(String,
         }
         rb = rb.header(k, v);
     }
-    // The router's own engine credential is only attached for callers that presented a VALID configured key: a keyless
+    // The router's own engine credential is only attached for callers that presented a VALID configured key allowed for the model: a keyless
     // caller (or one sending a made-up token) must not borrow it.
     let cfg = st.cfg.current();
-    let keyed = crate::gateway::find_key(&cfg, &parts.headers).is_some();
+    // ... and whose key may use THIS model (`authorize`): a key restricted to other aliases must not reach this engine's credential.
+    let keyed =
+        crate::gateway::find_key(&cfg, &parts.headers).is_some() && crate::gateway::authorize(&cfg, &parts.headers, &model).is_none();
     if let (Some((k, v)), true) = (&ep.auth_header, keyed) {
         rb = rb.header(k, v);
     }
@@ -177,7 +179,7 @@ async fn upstream(State(st): State<AppState>, Path((model, path)): Path<(String,
     };
     let up = match sent {
         Ok(u) => u,
-        Err(e) => return jerr(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{model}: {e}")),
+        Err(e) => return jerr(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{model}: {}", e.without_url())),
     };
     let mut resp = Response::builder().status(up.status().as_u16());
     for (k, v) in up.headers() {
