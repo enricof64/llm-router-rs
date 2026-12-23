@@ -21,6 +21,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 /// Largest preamble (everything before the file part) we are willing to hold in memory.
 const MAX_HEAD: usize = 64 * 1024;
@@ -265,6 +266,15 @@ struct Counted {
     /// Late-part scanner over the streamed remainder; `tripped` records why it aborted the stream (read after a send error).
     scan: Option<super::upload_scan::LateScan>,
     tripped: Arc<Mutex<Option<String>>>,
+    /// Idle gap allowed between two incoming chunks (`server.upload_idle_timeout_s`) and the deadline for the whole upload
+    /// (`server.upload_total_timeout_s`). Both only run while this stream waits on the client, never while the engine is slow
+    /// to take data (then nobody polls us). `timed_out` records which one fired (read after a send error).
+    idle: Option<Duration>,
+    idle_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    total_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    timed_out: Arc<Mutex<Option<&'static str>>>,
+    /// Notified when the client's body ended: the post-upload response-header wait starts from there.
+    done: Arc<tokio::sync::Notify>,
 }
 impl Counted {
     fn hold(&mut self, n: usize) {
@@ -281,6 +291,29 @@ impl Stream for Counted {
         // The rewritten preamble is ours (already validated and used to seed the scanner): only the client's remainder is scanned.
         let from_client = self.first.is_none();
         let item = if let Some(h) = self.first.take() { Poll::Ready(Some(Ok(h))) } else { self.inner.as_mut().poll_next(cx) };
+        match &item {
+            Poll::Pending => {
+                // Waiting on the client: arm the idle clock for this wait (once) and check both deadlines.
+                if let Some(d) = self.idle {
+                    if self.idle_sleep.is_none() {
+                        self.idle_sleep = Some(Box::pin(tokio::time::sleep(d)));
+                    }
+                }
+                let idle_hit = self.idle_sleep.as_mut().is_some_and(|t| t.as_mut().poll(cx).is_ready());
+                let total_hit = self.total_sleep.as_mut().is_some_and(|t| t.as_mut().poll(cx).is_ready());
+                if idle_hit || total_hit {
+                    let why = if total_hit { "upload_total_timeout_s" } else { "upload_idle_timeout_s" };
+                    *self.timed_out.lock().unwrap() = Some(why);
+                    return Poll::Ready(Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, why))));
+                }
+            }
+            Poll::Ready(Some(_)) => self.idle_sleep = None,
+            Poll::Ready(None) => {
+                self.idle_sleep = None;
+                self.total_sleep = None;
+                self.done.notify_one();
+            }
+        }
         if let Poll::Ready(Some(Ok(b))) = &item {
             if let Some(why) = from_client.then(|| self.scan.as_mut().and_then(|s| s.feed(b).err())).flatten() {
                 *self.tripped.lock().unwrap() = Some(why.clone());
@@ -310,6 +343,13 @@ async fn stream_upload(
     content_length: Option<u64>,
     mut incoming: BodyStream,
 ) -> Response {
+    let (idle, total) = {
+        let c = st.cfg.current();
+        let s = |v: u64| (v > 0).then(|| Duration::from_secs(v));
+        (s(c.server.upload_idle_timeout_s), s(c.server.upload_total_timeout_s))
+    };
+    let total_at = total.map(|d| tokio::time::Instant::now() + d);
+    let timeout_resp = |what: &str| err(StatusCode::REQUEST_TIMEOUT, "upload_timeout", format!("upload stalled: {what}"));
     // Walk every plain field up to the first file part: `model` must be among them (exactly once), the count and size of the
     // fields are capped, and the edits below need the whole preamble anyway.
     let mut head: Vec<u8> = Vec::new();
@@ -326,7 +366,25 @@ async fn stream_upload(
                 "form fields must be small and precede the file when the upload is streamed",
             );
         }
-        match incoming.next().await {
+        // The head is read before any backend is acquired, but a client that stalls here still holds a connection: same deadlines.
+        let next = async {
+            match idle {
+                Some(d) => tokio::time::timeout(d, incoming.next()).await.map_err(|_| "no data within upload_idle_timeout_s"),
+                None => Ok(incoming.next().await),
+            }
+        };
+        let next = match total_at {
+            Some(t) => match tokio::time::timeout_at(t, next).await {
+                Ok(r) => r,
+                Err(_) => Err("upload exceeded upload_total_timeout_s"),
+            },
+            None => next.await,
+        };
+        let next = match next {
+            Ok(n) => n,
+            Err(w) => return timeout_resp(w),
+        };
+        match next {
             Some(Ok(b)) => head.extend_from_slice(&b),
             _ => return err(StatusCode::BAD_REQUEST, "model_not_first", "body ended before the file part: `model` must precede it"),
         }
@@ -407,7 +465,7 @@ async fn stream_upload(
             break;
         }
     }
-    let Some(att) = chosen else {
+    let Some(mut att) = chosen else {
         return rec(
             tr,
             match skipped {
@@ -435,6 +493,8 @@ async fn stream_upload(
         return rec(tr, err(StatusCode::BAD_REQUEST, "duplicate_field", why));
     }
     let tripped: Arc<Mutex<Option<String>>> = Default::default();
+    let timed_out: Arc<Mutex<Option<&'static str>>> = Default::default();
+    let done: Arc<tokio::sync::Notify> = Default::default();
     drop(head);
     let mut counted = Counted {
         inner: incoming,
@@ -444,6 +504,11 @@ async fn stream_upload(
         first: Some(Bytes::from(new_head)),
         scan: Some(scan),
         tripped: tripped.clone(),
+        idle,
+        idle_sleep: None,
+        total_sleep: total_at.map(|t| Box::pin(tokio::time::sleep_until(t))),
+        timed_out: timed_out.clone(),
+        done: done.clone(),
     };
     // The head is accounted as soon as it exists, not when first polled.
     if let Some(h) = &counted.first {
@@ -452,6 +517,7 @@ async fn stream_upload(
         counted.held = 0;
         CURRENT.fetch_sub(n, Ordering::SeqCst);
     }
+    att.commit();
     let local = super::backend_is_local(&st, &att.backend);
     let mut rb = super::headers::forward_request_headers(st.http.post(format!("{}/audio/transcriptions", att.ep.base_url)), &headers);
     rb = super::session::forward(rb, &headers, local).header(header::CONTENT_TYPE, content_type).body(reqwest::Body::wrap_stream(counted));
@@ -465,13 +531,36 @@ async fn stream_upload(
     let mcfg = st.sched.backend(&att.backend).map(|b| b.cfg());
     let budget = mcfg.as_ref().and_then(|m| first_byte::budget_for(m, false, secs));
     // No header timeout here: the clock would include the time the client takes to upload (see ARCHITECTURE §15).
-    match first_byte::send(rb, budget, None).await {
+    // Once the client's body is complete the engine owes its response headers within `upstream_header_timeout_s`. Without a
+    // first-byte budget `send` returns at the headers, so that bound covers exactly the header wait.
+    let hdr_wait =
+        (budget.is_none() && cfg.server.upstream_header_timeout_s > 0).then(|| Duration::from_secs(cfg.server.upstream_header_timeout_s));
+    let sent = async {
+        match hdr_wait {
+            Some(h) => {
+                let after_upload = async {
+                    done.notified().await;
+                    tokio::time::sleep(h).await;
+                };
+                tokio::select! {
+                    r = first_byte::send(rb, budget, None) => r,
+                    _ = after_upload => Err(first_byte::FirstByteError::HeaderTimeout(h)),
+                }
+            }
+            None => first_byte::send(rb, budget, None).await,
+        }
+    };
+    match sent.await {
+        Err(first_byte::FirstByteError::Net(_)) if timed_out.lock().unwrap().is_some() => {
+            let w = timed_out.lock().unwrap().unwrap_or("upload timeout");
+            rec(tr, timeout_resp(&format!("{w} exceeded")))
+        }
         Ok(up) => match mcfg {
             Some(m) => {
                 let backend = att.backend.clone();
                 let mut tr = tr;
                 tr.set_alias(&resolved.alias);
-                audio::finish_up(audio::won(&st, &resolved, &backend, &m, up, att), &resolved.alias, act, tr)
+                audio::finish_up(audio::won(&st, &resolved, &backend, &m, up, att), &resolved.alias, act, tr, &cfg)
             }
             None => rec(tr, err(StatusCode::BAD_GATEWAY, "upstream_error", "backend vanished")),
         },

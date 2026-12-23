@@ -79,7 +79,7 @@ async fn ws_route(
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
     for cand in cands {
-        let att = match prepare(&st, &cfg, &cand, prio, false, req_id(&headers)).await {
+        let mut att = match prepare(&st, &cfg, &cand, prio, false, req_id(&headers)).await {
             Ok(a) => a,
             Err(Prep::Fail(r)) => {
                 last = r;
@@ -87,6 +87,7 @@ async fn ws_route(
             }
             Err(Prep::Retry) => continue,
         };
+        att.commit();
         let local = super::backend_is_local(&st, &att.backend);
         match connect_upstream(&att, path, &upstream_query(&q, &att.upstream_model), &headers, local).await {
             Ok(up) => {

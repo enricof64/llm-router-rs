@@ -3,7 +3,7 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::response::IntoResponse;
 use axum::routing::post;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use vram_router::gateway::upload::{peak_buffered_bytes, reset_peak};
@@ -248,4 +248,27 @@ async fn streamed_upload_fallback_is_flagged_and_counted() {
     };
     assert!(e.fallback_used, "traffic entry must say a fallback answered");
     assert!(m.render(&w.rig.sched).contains("fallbacks_total{from=\"whisper\",to=\"stt-fallback\"} 1"));
+}
+
+/// A client that sends the head of a large upload and then goes quiet must not keep the backend slot: the idle deadline
+/// answers 408 and the slot is free again.
+#[tokio::test]
+async fn stalled_streamed_upload_is_cut_by_the_idle_deadline() {
+    let _g = SERIAL.lock().await;
+    let cfg = rigx::CFG.replace("ws_idle_timeout_s = 300", "upload_idle_timeout_s = 1");
+    let w = world(&cfg).await;
+    let first = bytes::Bytes::from(vec![7u8; 64 * 1024]);
+    let s = stream::once(async move { Ok::<_, std::io::Error>(first) }).chain(stream::pending());
+    let part = reqwest::multipart::Part::stream_with_length(reqwest::Body::wrap_stream(s), 5 * MIB as u64)
+        .file_name("a.wav")
+        .mime_str("audio/wav")
+        .unwrap();
+    let f = reqwest::multipart::Form::new().text("model", "whisper-1").part("file", part);
+    let t0 = std::time::Instant::now();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(15), post_form(&w, f)).await.expect("upload held the slot forever");
+    assert_eq!(r.status(), 408, "{:?}", r.text().await);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(10));
+    // the backend is usable again
+    let (f, _) = form("whisper-1", 2 * MIB, true, false);
+    assert_eq!(post_form(&w, f).await.status(), 200);
 }

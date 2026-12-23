@@ -32,6 +32,8 @@ struct EngSt {
     /// 0 = 200.
     status: AtomicU16,
     fail_503_next: AtomicUsize,
+    /// After the first audio chunk the body never continues (headers were sent: the engine hangs mid-reply).
+    stall_after_first: std::sync::atomic::AtomicBool,
     seen: Mutex<Vec<Value>>,
 }
 
@@ -65,9 +67,13 @@ async fn speech(State(e): State<Eng>, Json(v): Json<Value>) -> Response {
         return r;
     }
     let (name, d) = (e.name.clone(), e.st.delay_chunk_ms.load(Ordering::SeqCst));
+    let stall = e.st.stall_after_first.load(Ordering::SeqCst);
     let s = futures_util::stream::unfold(0u8, move |i| {
         let name = name.clone();
         async move {
+            if i == 1 && stall {
+                futures_util::future::pending::<()>().await;
+            }
             match i {
                 0 => {
                     tokio::time::sleep(Duration::from_millis(d)).await;
@@ -818,4 +824,43 @@ fn config_validation_catches_voice_mistakes() {
     assert!(bad("api = \"form_tts\"\nform_tts = { path = \"/t\", voices = { a = \"f.wav\" } }", "").is_empty());
     let c = Config::parse(&format!("{}\n", head(&dir, "")).replace("public_base_url = \"http://router.test:8080\"", "")).unwrap();
     assert!(c.validate().is_empty());
+}
+
+// ------------------------------------------------------------------------------ final review: body deadlines, voices
+
+/// Engine sends headers and one chunk, then hangs: the body is aborted after `body_idle_timeout_s` and the slot is released.
+#[tokio::test]
+async fn audio_body_that_goes_silent_is_aborted_and_releases_the_slot() {
+    let dir = tmpdir();
+    let toml = format!("{}{}", head(&dir, "body_idle_timeout_s = 1"), model("tts-main", 9131, "autostart = true\nmax_concurrency = 1"));
+    let w = world(dir, toml).await;
+    w.e("tts-main").stall_after_first.store(true, Ordering::SeqCst);
+    let r = w.speak("tts-main", "v").await;
+    assert_eq!(r.status(), 200);
+    let body = tokio::time::timeout(Duration::from_secs(10), r.bytes()).await.expect("body never ended: guards held forever");
+    assert!(body.is_err(), "the client must see an aborted body");
+    // the single slot is free again: a normal request is admitted
+    w.e("tts-main").stall_after_first.store(false, Ordering::SeqCst);
+    let r = tokio::time::timeout(Duration::from_secs(10), w.speak("tts-main", "v")).await.expect("slot still held");
+    assert_eq!(r.status(), 200);
+    assert!(r.bytes().await.is_ok());
+}
+
+#[tokio::test]
+async fn tts_voice_urls_and_paths_never_reach_the_engine() {
+    let dir = tmpdir();
+    let w = world(dir.clone(), form_cfg(&dir)).await;
+    for bad in ["http://169.254.169.254/latest", "/etc/passwd", "../../x", "file:///etc/hosts"] {
+        let r = w.speak("tts-fallback", bad).await;
+        assert_eq!(r.status(), 400, "{bad}");
+        assert_eq!(r.json::<Value>().await.unwrap()["error"]["type"], "unknown_voice", "{bad}");
+    }
+    assert_eq!(w.hits("tts-fallback"), 0, "the engine was never called");
+    // JSON engines get the same refusal
+    let toml = format!("{}{}", head(&dir, ""), model("tts-main", 9132, "autostart = true"));
+    let w = world(dir, toml).await;
+    let r = w.speak("tts-main", "http://internal.example/x").await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(w.hits("tts-main"), 0);
+    assert_eq!(w.speak("tts-main", "alloy").await.status(), 200);
 }

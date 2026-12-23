@@ -19,6 +19,10 @@ upstream_header_timeout_s = 300          # request sent -> response headers, all
 default_max_tokens = 32768               # injected into chat/completions of config models without max_tokens/max_completion_tokens; 0 = off
 stream_write_timeout_s = 60              # SSE: a client that stops reading for this long is dropped and its slot/guards released; 0 = off
 max_unauth_body_bytes = 16777216         # body cap for requests without a valid key (open gateway, keyless compat clients); with keys configured, unknown/missing keys get 401 before the body is read
+body_idle_timeout_s = 120                # non-SSE response bodies (JSON, audio, compat passthrough): max silence between upstream chunks before the body is aborted and the slot released; 0 = off. The client write deadline is stream_write_timeout_s
+upload_idle_timeout_s = 60               # streamed multipart uploads: max silence between two incoming chunks (408 upload_timeout); 0 = off
+upload_total_timeout_s = 1800            # streamed multipart uploads: total time to receive the whole upload; 0 = off
+responses_max_output_bytes = 16777216    # /v1/responses on a chat-only engine: cap on cumulative translated output (text + tool arguments); beyond it the response is `failed`
 header_read_timeout_s = 30               # time to receive a complete request head (slowloris; also bounds an idle keep-alive wait); 0 = off; restart to change
 # admin_allowed_origins = ["http://admin.internal:8084"]   # extra origins/hosts for mutating admin requests; default: same host only. With no admin token, Host must also be an IP, localhost or listed here
 # allow_open_admin = false               # UNSAFE: allow a non-loopback admin_listen without admin_token_env (startup is refused otherwise)

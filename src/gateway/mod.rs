@@ -2,6 +2,7 @@
 //! before the first response byte. Multipart audio is buffered up to `max_retryable_body_bytes` (replayable on fallback) and
 //! streamed above it (`upload`, no retry); WebSocket proxying lives in `ws`.
 pub mod audio;
+pub mod body;
 pub mod edge;
 pub mod guards;
 pub mod headers;
@@ -19,7 +20,7 @@ use crate::drivers::Endpoint;
 use crate::metrics::{Metrics, Trace};
 use crate::resolver::{ResolveError, Resolver, RouteCtx, apply_defaults};
 use crate::scheduler::{ActivityGuard, InFlightGuard, Scheduler};
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -30,7 +31,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -276,25 +276,6 @@ async fn models(State(st): State<AppState>, headers: HeaderMap) -> Response {
     .into_response()
 }
 
-/// Streams the upstream body while holding the in-flight and activity guards: they drop when the client finishes or leaves.
-struct GuardedStream<S> {
-    inner: S,
-    _g: (InFlightGuard, ActivityGuard),
-    tr: Trace,
-}
-impl<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin> Stream for GuardedStream<S> {
-    type Item = Result<Bytes, std::io::Error>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let o = Pin::new(&mut self.inner).poll_next(cx);
-        match &o {
-            Poll::Ready(Some(Ok(b))) => self.tr.chunk(b),
-            Poll::Ready(_) => self.tr.complete(),
-            Poll::Pending => {}
-        }
-        o.map(|o| o.map(|r| r.map_err(std::io::Error::other)))
-    }
-}
-
 type BodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 
 struct Attempt {
@@ -307,6 +288,17 @@ struct Attempt {
     upstream_model: String,
     /// `/v1/responses` served by a chat-only engine: request and response are translated (`responses.rs`).
     translate_responses: bool,
+    /// Cloud-cap reservation of a guarded remote model: given back if this attempt is dropped before [`Attempt::commit`].
+    res: Option<crate::cloudguard::Reservation>,
+}
+
+impl Attempt {
+    /// The upstream request is about to be sent: from here the cloud-cap count stays.
+    fn commit(&mut self) {
+        if let Some(r) = self.res.take() {
+            r.commit();
+        }
+    }
 }
 
 enum Prep {
@@ -333,29 +325,33 @@ async fn prepare_with(
 ) -> Result<Attempt, Prep> {
     // Cloud spend guard (opt-in per remote model): refused as primary, skipped as fallback (the caller tries the next one).
     let guard = cfg.models.get(cand).filter(|m| crate::cloudguard::guarded(m));
+    let mut reservation = None;
     if let Some(m) = guard {
-        if let Err(r) = crate::cloudguard::admit(cand, m, prio) {
-            let (status, msg) = match &r {
-                crate::cloudguard::Refusal::DailyCap { cap, .. } => {
-                    (StatusCode::TOO_MANY_REQUESTS, format!("{cand}: daily request cap of {cap} reached (rolling 24 h)"))
+        match crate::cloudguard::admit(cand, m, prio) {
+            Ok(r) => reservation = Some(r),
+            Err(r) => {
+                let (status, msg) = match &r {
+                    crate::cloudguard::Refusal::DailyCap { cap, .. } => {
+                        (StatusCode::TOO_MANY_REQUESTS, format!("{cand}: daily request cap of {cap} reached (rolling 24 h)"))
+                    }
+                    crate::cloudguard::Refusal::Background => {
+                        (StatusCode::FORBIDDEN, format!("{cand} does not serve background requests (block_background)"))
+                    }
+                };
+                let mut resp = err(status, r.code(), msg);
+                if let crate::cloudguard::Refusal::DailyCap { retry_after_s, .. } = r {
+                    resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(retry_after_s));
                 }
-                crate::cloudguard::Refusal::Background => {
-                    (StatusCode::FORBIDDEN, format!("{cand} does not serve background requests (block_background)"))
-                }
-            };
-            let mut resp = err(status, r.code(), msg);
-            if let crate::cloudguard::Refusal::DailyCap { retry_after_s, .. } = r {
-                resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(retry_after_s));
+                return Err(Prep::Fail(resp));
             }
-            return Err(Prep::Fail(resp));
         }
     }
     let t0 = std::time::Instant::now();
-    let r = prepare_inner(st, cfg, cand, prio, ride, req, t0, pre.filter(|g| g.backend_name() == cand)).await;
-    if guard.is_some() && r.is_err() {
-        crate::cloudguard::unreserve(cand);
-    }
-    r
+    // The reservation is a local of this future: a cancelled wait (client gone, spillover timeout) or any failure drops it and
+    // gives the count back. On success it travels in the `Attempt` and is committed when the upstream request starts.
+    let mut a = prepare_inner(st, cfg, cand, prio, ride, req, t0, pre.filter(|g| g.backend_name() == cand)).await?;
+    a.res = reservation;
+    Ok(a)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -381,6 +377,7 @@ async fn prepare_inner(
             ep: b.driver().endpoint(),
             upstream_model: b.cfg().upstream_model.clone(),
             translate_responses: false,
+            res: None,
         });
     }
     // `ride` never swaps and keeps the short spillover wait. An ordinary request queues for a slot of a model held by
@@ -401,6 +398,7 @@ async fn prepare_inner(
                 ep: b.driver().endpoint(),
                 upstream_model: b.cfg().upstream_model.clone(),
                 translate_responses: false,
+                res: None,
             })
         }
         Err(crate::scheduler::SchedError::NotHot) => Err(Prep::Retry),
@@ -436,7 +434,7 @@ fn resolve_err(e: ResolveError) -> Response {
     }
 }
 
-fn finish(up: reqwest::Response, a: Attempt, alias: &str, act: ActivityGuard, mut tr: Trace) -> Response {
+fn finish(up: reqwest::Response, a: Attempt, alias: &str, act: ActivityGuard, mut tr: Trace, cfg: &Config) -> Response {
     tr.set_backend(&a.backend, a.queue_ms, a.swap_ms, a.fallback);
     tr.set_status(up.status().as_u16());
     let rb = Response::builder().status(up.status().as_u16());
@@ -448,9 +446,12 @@ fn finish(up: reqwest::Response, a: Attempt, alias: &str, act: ActivityGuard, mu
     let ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
     let ok = up.status().is_success();
     let inner = rewrite::wrap(Box::pin(up.bytes_stream()), ct.as_deref(), &a.upstream_model, alias);
-    let inner: BodyStream =
-        if a.translate_responses && ok { Box::pin(responses::ResponsesStream::new(inner, false)) } else { Box::pin(inner) };
-    let body = Body::from_stream(GuardedStream { inner, _g: (a.guard, act), tr });
+    let inner: BodyStream = if a.translate_responses && ok {
+        Box::pin(responses::ResponsesStream::with_cap(inner, false, cfg.server.responses_max_output_bytes as usize))
+    } else {
+        Box::pin(inner)
+    };
+    let body = body::guarded(inner, (a.guard, act), Some(tr), body::Deadlines::from_cfg(cfg));
     rb.body(body).unwrap()
 }
 
@@ -489,7 +490,7 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
     match dispatch(&st, &cfg, &headers, &v, path, &model, prio, est, None).await {
         Ok((up, att, alias)) => {
             tr.set_alias(&alias);
-            finish(up, att, &alias, act, tr)
+            finish(up, att, &alias, act, tr, &cfg)
         }
         Err(r) => fail(tr, r),
     }
@@ -593,6 +594,7 @@ async fn dispatch(
             } else {
                 (path, body.clone())
             };
+            att.commit();
             let mut rb = st.http.post(format!("{}{}", att.ep.base_url, up_path)).json(&up_body);
             if let Some((k, val)) = &att.ep.auth_header {
                 rb = rb.header(k, val);

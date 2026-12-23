@@ -16,14 +16,12 @@ pub mod normalize;
 
 pub use first_byte::{AudioState, Upstream};
 
-use super::{
-    AppState, Attempt, Field, GuardedStream, Prep, alias_label, authorize, err, fail, prepare, priority, req_id, resolve_err, rewrite,
-};
+use super::{AppState, Attempt, Field, Prep, alias_label, authorize, err, fail, prepare, priority, req_id, resolve_err, rewrite};
 use crate::config::{Config, Model, ModelApi, Priority};
 use crate::metrics::Trace;
 use crate::resolver::{Resolved, Resolver, RouteCtx, apply_defaults};
 use crate::scheduler::ActivityGuard;
-use axum::body::{Body, Bytes};
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
@@ -121,6 +119,7 @@ pub(super) async fn run_candidates(
                     break;
                 }
             };
+            att.commit();
             let hdr = (cfg.server.upstream_header_timeout_s > 0).then(|| Duration::from_secs(cfg.server.upstream_header_timeout_s));
             match first_byte::send(rb, budget, hdr).await {
                 Ok(up) if up.status().as_u16() == 503 && attempt + 1 < tries => attempt += 1,
@@ -172,7 +171,7 @@ fn protected(name: &str) -> bool {
 }
 
 /// Build the client response from the winning candidate (streams the body, holding the guards until it ends).
-pub(super) fn finish_up(w: Won, alias: &str, act: ActivityGuard, mut tr: Trace) -> Response {
+pub(super) fn finish_up(w: Won, alias: &str, act: ActivityGuard, mut tr: Trace, cfg: &Config) -> Response {
     let Won { up, att, headers, ct_default } = w;
     tr.set_backend(&att.backend, att.queue_ms, att.swap_ms, att.fallback);
     tr.set_status(up.status().as_u16());
@@ -199,7 +198,7 @@ pub(super) fn finish_up(w: Won, alias: &str, act: ActivityGuard, mut tr: Trace) 
     }
     let ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
     let inner = rewrite::wrap(up.bytes_stream(), ct.as_deref(), &att.upstream_model, alias);
-    rb.body(Body::from_stream(GuardedStream { inner, _g: (att.guard, act), tr })).unwrap()
+    rb.body(super::body::guarded(Box::pin(inner), (att.guard, act), Some(tr), super::body::Deadlines::from_cfg(cfg))).unwrap()
 }
 
 /// `POST /v1/audio/speech`: JSON in, audio streamed out, with forced voice, per-candidate first-byte budget and sticky engine.
@@ -231,9 +230,13 @@ pub(crate) async fn speech(State(st): State<AppState>, headers: HeaderMap, body:
     let mut build = |att: &Attempt, m: &Model| -> Result<reqwest::RequestBuilder, Response> {
         let mut rb = if m.api == ModelApi::FormTts {
             let f = m.form_tts.as_ref().ok_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "config_error", "form_tts table missing"))?;
-            let fields = form_tts::fields(f, &server, &body).map_err(|e| err(StatusCode::BAD_REQUEST, "invalid_request", e))?;
+            let fields = form_tts::fields(f, &server, &body).map_err(|(code, e)| err(StatusCode::BAD_REQUEST, code, e))?;
             form_tts::request(&http, &format!("{}{}", form_tts::origin(&att.ep.base_url), f.path), f, fields)
         } else {
+            // An OpenAI-style engine may read `voice` as a path or URL (voice cloning): never forward one.
+            if body.get("voice").and_then(Value::as_str).is_some_and(form_tts::unsafe_voice) {
+                return Err(err(StatusCode::BAD_REQUEST, "unknown_voice", "voice must be a plain name, not a URL or path"));
+            }
             let mut b = body.clone();
             b["model"] = json!(att.upstream_model);
             http.post(format!("{}/audio/speech", att.ep.base_url)).json(&b)
@@ -247,7 +250,7 @@ pub(crate) async fn speech(State(st): State<AppState>, headers: HeaderMap, body:
         Ok(w) => {
             let mut tr = tr;
             tr.set_alias(&resolved.alias);
-            finish_up(w, &resolved.alias, act, tr)
+            finish_up(w, &resolved.alias, act, tr, &cfg)
         }
         Err(r) => fail(tr, r),
     }
@@ -349,7 +352,7 @@ pub(super) async fn stt_buffered(
         Ok(w) => {
             let mut tr = tr;
             tr.set_alias(&resolved.alias);
-            finish_up(w, &resolved.alias, act, tr)
+            finish_up(w, &resolved.alias, act, tr, &cfg)
         }
         Err(r) => fail(tr, r),
     }

@@ -149,6 +149,19 @@ pub struct Server {
     /// Time a client has to send the complete request head (also bounds an idle keep-alive connection). 0 = off.
     #[serde(default = "d_header_read")]
     pub header_read_timeout_s: u64,
+    /// Non-SSE response bodies (JSON, audio, compat passthrough): max silence between two upstream chunks before the body is
+    /// aborted and the admission guards released. 0 = off. The client write deadline is `stream_write_timeout_s`.
+    #[serde(default = "d_body_idle")]
+    pub body_idle_timeout_s: u64,
+    /// Streamed (above `max_retryable_body_bytes`) multipart uploads: max silence between two incoming chunks. 0 = off.
+    #[serde(default = "d_upload_idle")]
+    pub upload_idle_timeout_s: u64,
+    /// Streamed uploads: total time allowed for receiving the whole upload. 0 = off.
+    #[serde(default = "d_upload_total")]
+    pub upload_total_timeout_s: u64,
+    /// `/v1/responses` served by a chat-only engine: cap on the cumulative translated output (text + tool arguments).
+    #[serde(default = "d_responses_max")]
+    pub responses_max_output_bytes: u64,
 }
 
 impl Server {
@@ -601,8 +614,13 @@ pub struct FormTts {
     /// Voice name -> reference file served by `GET /assets/{file}` (or an absolute `http(s)://` URL).
     #[serde(default)]
     pub voices: BTreeMap<String, String>,
-    /// Key of `voices` used when the requested voice is not mapped. Without it an unmapped value is sent unchanged.
+    /// Key of `voices` used when the requested voice is not mapped. Without it an unmapped voice is a 400 (see `allow_raw_voice`).
     pub default_voice: Option<String>,
+    /// Allow a requested voice that is not a key of `voices` to reach the engine unchanged (engine-native voice names).
+    /// Values that look like a URL or a path (`://`, leading `/`, `..`) are refused either way. Default false: an unmapped
+    /// voice is a 400 `unknown_voice` (or answered by `default_voice` when one is set).
+    #[serde(default)]
+    pub allow_raw_voice: bool,
     /// Constant extra form fields.
     #[serde(default)]
     pub extra_fields: BTreeMap<String, String>,
@@ -704,6 +722,18 @@ fn d_stream_write() -> u64 {
     60
 }
 fn d_unauth_body() -> u64 {
+    16 * 1024 * 1024
+}
+fn d_body_idle() -> u64 {
+    120
+}
+fn d_upload_idle() -> u64 {
+    60
+}
+fn d_upload_total() -> u64 {
+    1800
+}
+fn d_responses_max() -> u64 {
     16 * 1024 * 1024
 }
 fn d_header_read() -> u64 {
