@@ -351,7 +351,7 @@ async fn budget_window_cost_and_streamed_usage() {
     let extra = json!({"litellm_params": {"max_budget": 0.0099, "budget_duration": "1h"}});
     assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, extra)).await.0, 200);
     for i in 0..5 {
-        assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200, "request {i}");
+        assert_eq!(t.chat_as(KA, "paid-a", json!({"max_tokens": 50})).await.0, 200, "request {i}");
     }
     let hits = t.up.hits();
     let info = t.info().await;
@@ -373,7 +373,7 @@ async fn budget_window_cost_and_streamed_usage() {
 
     // window elapses -> spend resets and the model answers again
     t.api().advance_clock(3_601_000);
-    assert_eq!(t.chat_as(KA, "paid-a", json!({})).await.0, 200);
+    assert_eq!(t.chat_as(KA, "paid-a", json!({"max_tokens": 50})).await.0, 200);
     let info = t.info().await;
     assert!((T::spend_of(&info, "dep-1") - 0.002).abs() < 1e-9, "window spend restarted");
     assert!((info["data"][0]["model_info"]["spend_total"].as_f64().unwrap() - 0.012).abs() < 1e-9);
@@ -384,7 +384,7 @@ async fn budget_window_cost_and_streamed_usage() {
         .http
         .post(format!("{}/v1/chat/completions", t.rig.url))
         .bearer_auth(KA)
-        .json(&json!({"model": "paid-a", "stream": true, "messages": []}))
+        .json(&json!({"model": "paid-a", "stream": true, "messages": [], "max_tokens": 50}))
         .send()
         .await
         .unwrap();
@@ -410,7 +410,7 @@ async fn budget_window_cost_and_streamed_usage() {
         .http
         .post(format!("{}/v1/chat/completions", t.rig.url))
         .bearer_auth(KA)
-        .json(&json!({"model": "paid-a", "stream": true, "stream_options": {"include_usage": true}, "messages": []}))
+        .json(&json!({"model": "paid-a", "stream": true, "stream_options": {"include_usage": true}, "messages": [], "max_tokens": 50}))
         .send()
         .await
         .unwrap();
@@ -626,13 +626,13 @@ async fn anthropic_errors_budget_and_thinking_selection() {
     assert_eq!(t.new_model(d).await.0, 200);
     // error mapping: 529 overloaded -> 503, shown as last_error
     an.status.store(529, Ordering::SeqCst);
-    let (s, v, raw) = t.chat_as(KA, "claude-x", json!({})).await;
+    let (s, v, raw) = t.chat_as(KA, "claude-x", json!({"max_tokens": 50})).await;
     assert_eq!(s, 503, "{raw}");
     assert_eq!(v["error"]["code"], "overloaded_error");
     assert_eq!(t.info().await["data"][0]["model_info"]["last_error"], "HTTP 529");
     an.status.store(200, Ordering::SeqCst);
     // adaptive thinking is what reaches the provider
-    assert_eq!(t.chat_as(KA, "claude-x", json!({"reasoning_effort": "high"})).await.0, 200);
+    assert_eq!(t.chat_as(KA, "claude-x", json!({"reasoning_effort": "high", "max_tokens": 50})).await.0, 200);
     assert_eq!(an.seen.lock().unwrap().last().unwrap().1["thinking"]["type"], "adaptive");
     // one request cost AN_COST (> 0.003): the next one is refused before the provider is called
     let hits = an.seen.lock().unwrap().len();
@@ -1063,4 +1063,100 @@ async fn api_base_must_not_silently_receive_the_stored_key() {
     // changing the provider keeps another provider's key: needs a new one
     assert_eq!(patch("dep-d", json!({"litellm_params": {"model": "mistral/m"}})).await.0, 400);
     assert_eq!(patch("dep-d", json!({"litellm_params": {"model": "mistral/m", "api_key": "sk-m", "api_base": null}})).await.0, 200);
+}
+
+#[tokio::test]
+async fn budget_reservation_cannot_be_dodged_with_competing_keys_or_choices() {
+    let t = setup().await;
+    // price: 1e-5 in, 2e-5 out -> 1000 output tokens reserve ~0.02
+    let extra = json!({"litellm_params": {"max_budget": 0.05}});
+    assert_eq!(t.new_model(deployment("paid-a", "dep-1", &t.up, extra)).await.0, 200);
+    // a small max_tokens next to a huge max_completion_tokens: the maximum is reserved (refused), not the first key
+    let (s, v, _) = t.chat_as(KA, "paid-a", json!({"max_tokens": 1, "max_completion_tokens": 900_000})).await;
+    assert_eq!((s, v["error"]["type"].as_str()), (400, Some("budget_exceeded")));
+    // n multiplies the reservation
+    let (s, _, _) = t.chat_as(KA, "paid-a", json!({"max_tokens": 1000, "n": 50})).await;
+    assert_eq!(s, 400);
+    let (s, _, _) = t.chat_as(KA, "paid-a", json!({"max_tokens": 1000, "best_of": 50})).await;
+    assert_eq!(s, 400);
+    assert_eq!(t.up.hits(), 0, "nothing was sent upstream");
+    // a lone request that cannot fit what is left is refused too (no idle exception)
+    let (s, _, _) = t.chat_as(KA, "paid-a", json!({"max_tokens": 5000})).await;
+    assert_eq!(s, 400);
+    // what fits goes through, and the body upstream carries the clamped values
+    let (s, _, _) = t.chat_as(KA, "paid-a", json!({"max_tokens": 100, "max_output_tokens": 50, "n": 2})).await;
+    assert_eq!(s, 200);
+    let sent = t.up.last().1;
+    assert_eq!((sent["max_tokens"].as_u64(), sent["max_output_tokens"].as_u64(), sent["n"].as_u64()), (Some(100), Some(50), Some(2)));
+}
+
+/// Anthropic mock whose stream reports input usage and a large cumulative output count, then keeps trickling text forever
+/// (the stream never reaches `message_stop`).
+async fn mock_an_endless() -> An {
+    #[derive(Clone)]
+    struct S(An);
+    async fn messages(State(S(a)): State<S>, headers: axum::http::HeaderMap, Json(v): Json<Value>) -> axum::response::Response {
+        a.seen.lock().unwrap().push((headers, v));
+        let ev = |n: &str, d: Value| format!("event: {n}\ndata: {d}\n\n");
+        let mut head = ev(
+            "message_start",
+            json!({"type": "message_start", "message": {"id": "msg_9", "type": "message", "role": "assistant", "model": "claude-x", "content": [], "usage": {"input_tokens": 1000, "output_tokens": 1}}}),
+        );
+        head +=
+            &ev("content_block_start", json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}));
+        head += &ev("message_delta", json!({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 6000}}));
+        let tick =
+            ev("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "x"}}));
+        let s = futures_util::stream::unfold(Some(head), move |first| {
+            let tick = tick.clone();
+            async move {
+                let next = match first {
+                    Some(h) => h,
+                    None => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        tick
+                    }
+                };
+                Some((Ok::<Bytes, std::io::Error>(Bytes::from(next)), None))
+            }
+        });
+        axum::response::Response::builder().header("content-type", "text/event-stream").body(axum::body::Body::from_stream(s)).unwrap()
+    }
+    let a = An { base: String::new(), seen: Default::default(), status: Arc::new(AtomicU16::new(200)) };
+    let app = Router::new().route("/v1/messages", post(messages)).with_state(S(a.clone()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    An { base, ..a }
+}
+
+#[tokio::test]
+async fn anthropic_reservation_follows_the_translated_limit_and_a_cut_stream_keeps_provider_usage() {
+    let t = setup().await;
+    let an = mock_an_endless().await;
+    assert_eq!(t.new_model(claude(&an, json!({"litellm_params": {"max_budget": 10.0}}))).await.0, 200);
+    let mut r = t
+        .rig
+        .http
+        .post(format!("{}/v1/chat/completions", t.rig.url))
+        .bearer_auth(KA)
+        .json(&json!({"model": "claude-x", "stream": true, "reasoning_effort": "high", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert!(r.chunk().await.unwrap().is_some());
+    }
+    // thinking raises the provider's limit to 17408: that, not the 4096 default, is what was reserved
+    let sent = an.seen.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(sent["max_tokens"], 17408);
+    assert!(reserved_of(&t, "dep-an") > 17408.0 * 2e-5, "reserved {}", reserved_of(&t, "dep-an"));
+    drop(r); // cut: no message_stop, no final usage frame
+    let api = t.api();
+    until("the abandoned stream to be charged", || api.get("dep-an").unwrap().state_copy(api.now_ms()).spend_total > 0.0).await;
+    let st = api.get("dep-an").unwrap().state_copy(api.now_ms());
+    assert!(st.reserved < 1e-12, "reservation released");
+    // the provider reported 1000 input and 6000 output tokens before the cut
+    assert!(st.spend_total >= 1000.0 * 1e-5 + 6000.0 * 2e-5 - 1e-9, "charged only {}", st.spend_total);
+    assert!(st.spend_total <= 1000.0 * 1e-5 + 17408.0 * 2e-5 + 1e-3, "{}", st.spend_total);
 }

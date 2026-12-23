@@ -342,18 +342,18 @@ impl Dep {
     }
 
     /// Admission control: atomically check the budget against recorded spend PLUS what requests in flight may still cost, and
-    /// reserve `est` USD for this one. Rule: a request is admitted when nothing is in flight and the recorded spend is below
-    /// `max_budget` (so a lone request may overshoot by its own cost, as before), or when `spend + reserved + est` fits the
-    /// budget. N concurrent requests therefore cannot all pass on the same remaining budget. `Err(message)` otherwise.
+    /// reserve `est` USD for this one. Rule: a request is admitted only when `spend + reserved + est` fits the budget (the estimate is
+    /// the request's output cap times its choices, so a lone request cannot be admitted on a nearly exhausted budget and
+    /// overshoot by its declared limit; it can overshoot only by what the provider returns beyond the cap). N concurrent requests therefore cannot all pass on the same remaining budget. `Err(message)` otherwise.
     pub fn reserve(&self, now: u64, est: f64) -> Result<Reservation, String> {
         let est = if est.is_finite() && est > 0.0 { est } else { 0.0 };
         let mut st = self.ledger.lock().unwrap();
         self.roll(&mut st, now);
         if let Some(max) = self.max_budget {
-            let idle = st.reserved <= 1e-12;
+            // Even a lone request must fit what is left: only what the provider actually returns may overshoot.
             let fits = st.spend_window + st.reserved + est <= max;
             let open = st.spend_window < max;
-            if !(open && (idle || fits)) {
+            if !(open && fits) {
                 let reset = self.reset_at_ms(&st).map(|r| format!(" Resets at {}.", crate::admin::audit::iso(r))).unwrap_or_default();
                 let held = if st.reserved > 1e-12 && open {
                     format!(" (+{:.6} reserved by requests in flight)", st.reserved)

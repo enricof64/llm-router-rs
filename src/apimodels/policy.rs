@@ -152,7 +152,7 @@ pub fn check(provider: Provider, api_base: Option<&str>, params: &Map<String, Va
         return Err("litellm_params.api_base needs a host".into());
     }
     let ip = host.parse::<Ipv4Addr>().map(IpAddr::V4).or_else(|_| host.parse::<Ipv6Addr>().map(IpAddr::V6)).ok();
-    if ip.is_some_and(never_allowed) || host == "metadata.google.internal" {
+    if ip.is_some_and(|i| never_allowed(i) || is_metadata_v6(i)) || host == "metadata.google.internal" {
         return Err("litellm_params.api_base points at a link-local, unspecified or metadata address, which is never allowed".into());
     }
     if origin_of(provider, api_base) == origin_of(provider, None) {
@@ -189,6 +189,19 @@ mod tests {
             assert!(check_addrs(&ips(&[p]), true).is_ok(), "{p}");
         }
         assert!(check_addrs(&ips(&["93.184.216.34", "2606:2800:220:1::1", "100.128.0.1"]), false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn ipv6_metadata_literal_is_never_allowed() {
+        let mut yes = Map::new();
+        yes.insert(CONFIRM_FIELD.into(), Value::Bool(true));
+        let p = Provider::parse("openai/x").unwrap().0;
+        for base in ["http://[fd00:ec2::254]", "http://[fd00:ec2::254]:8080/v1", "http://[FD00:EC2:0:0:0:0:0:254]/v1"] {
+            assert!(check(p, Some(base), &yes).is_err(), "{base}");
+            assert!(check_resolved(p, Some(base), &yes).await.is_err(), "{base}");
+        }
+        // other unique-local literals still work with the confirmation
+        assert!(check(p, Some("http://[fd12::1]/v1"), &yes).is_ok());
     }
 
     #[tokio::test]

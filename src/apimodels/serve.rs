@@ -86,15 +86,47 @@ fn tokens_of(len: usize) -> u64 {
     (len as u64).div_ceil(3)
 }
 
-/// `(input tokens, output cap)` estimated from the client's request body.
+/// Most choices (`n` / `best_of`) one request may ask for; more is clamped in the request that is sent upstream.
+const MAX_CHOICES: u64 = 128;
+const OUT_KEYS: [&str; 3] = ["max_tokens", "max_completion_tokens", "max_output_tokens"];
+
+/// A positive number the way a provider would read it: integers and whole-ish floats (`4096.0`), rounded up.
+fn num_of(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.ceil() as u64))
+}
+
+/// Output the client allows per choice: the MAXIMUM of every limit key it sent (providers do not agree on which key wins),
+/// the default when it sent none.
+fn out_limit(body: &Value) -> u64 {
+    OUT_KEYS.iter().filter_map(|k| body.get(*k).and_then(num_of)).max().unwrap_or(DEFAULT_MAX_OUT_TOKENS).clamp(1, MAX_OUT_TOKENS_CAP)
+}
+
+/// Choices generated (and billed) per request: the largest of `n` and `best_of`, at least 1.
+fn choices_of(body: &Value) -> u64 {
+    ["n", "best_of"].iter().filter_map(|k| body.get(*k).and_then(num_of)).max().unwrap_or(1).clamp(1, MAX_CHOICES)
+}
+
+/// Make the body that is sent upstream carry exactly what was reserved: every output-limit key is clamped to the reserved
+/// per-choice cap and `n` / `best_of` to the reserved number of choices (a key the client did not send stays absent).
+fn bind_to_reservation(body: &mut Value, out: u64) {
+    let Some(o) = body.as_object_mut() else { return };
+    for k in OUT_KEYS {
+        if let Some(n) = o.get(k).and_then(num_of) {
+            o.insert(k.into(), json!(n.clamp(1, out)));
+        }
+    }
+    for k in ["n", "best_of"] {
+        if let Some(n) = o.get(k).and_then(num_of) {
+            o.insert(k.into(), json!(n.clamp(1, MAX_CHOICES)));
+        }
+    }
+}
+
+/// `(input tokens, total output cap)` estimated from the client's request body: the largest output limit times the number
+/// of choices.
 fn estimate_tokens(body: &Value) -> (u64, u64) {
     let input = tokens_of(body.to_string().len());
-    let out = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
-        .iter()
-        .find_map(|k| body.get(*k).and_then(Value::as_u64))
-        .unwrap_or(DEFAULT_MAX_OUT_TOKENS)
-        .clamp(1, MAX_OUT_TOKENS_CAP);
-    (input, out)
+    (input, out_limit(body).saturating_mul(choices_of(body)))
 }
 
 /// Characters of generated text in a chunk (`delta`) or a complete response (`message`): content, reasoning, tool calls.
@@ -133,6 +165,8 @@ struct Meter {
     api: Arc<super::ApiModels>,
     resv: Option<Reservation>,
     usage: Option<Value>,
+    /// Usage an Anthropic stream reported so far, final or not (a cut stream never reaches the final usage frame).
+    partial: Option<Value>,
     in_tokens: u64,
     max_out: u64,
     out_chars: usize,
@@ -145,15 +179,24 @@ impl Meter {
         self.out_chars = p.out_chars;
     }
 }
+impl Meter {
+    /// Cost of a request that ended without final usage: the estimate (input estimate + generated characters / 3, capped at
+    /// the reserved output), raised to what the provider reported before the stream broke.
+    fn fallback_cost(&self) -> f64 {
+        let out = tokens_of(self.out_chars).min(self.max_out);
+        let estimate = self.in_tokens as f64 * self.dep.prices.input + out as f64 * self.dep.prices.output;
+        match &self.partial {
+            Some(p) => estimate.max(cost_usd(&self.dep.prices, p)),
+            None => estimate,
+        }
+    }
+}
 impl Drop for Meter {
     fn drop(&mut self) {
         let Some(resv) = self.resv.take() else { return };
         let cost = match &self.usage {
             Some(u) => cost_usd(&self.dep.prices, u),
-            None => {
-                let out = tokens_of(self.out_chars).min(self.max_out);
-                self.in_tokens as f64 * self.dep.prices.input + out as f64 * self.dep.prices.output
-            }
+            None => self.fallback_cost(),
         };
         resv.settle(self.api.now_ms(), cost);
     }
@@ -295,14 +338,31 @@ pub async fn handle(
         );
     }
     let now = st.api.now_ms();
+    let mut v = v;
     let (in_tokens, max_out) = estimate_tokens(&v);
+    let per_choice = out_limit(&v);
+    bind_to_reservation(&mut v, per_choice);
     let mut budget_err = None;
     let mut chosen = None;
     for d in allowed {
-        let est = in_tokens as f64 * d.prices.input + max_out as f64 * d.prices.output;
+        // An Anthropic deployment is reserved against the TRANSLATED request: its `max_tokens` is what the provider may
+        // generate (it can exceed the client's limit, e.g. room for a thinking budget).
+        let mut translated = None;
+        let mut out_cap = max_out;
+        if d.provider == Provider::Anthropic && path == "/chat/completions" {
+            let opts = anthropic::Options { thinking: thinking_mode(&d), ..Default::default() };
+            match anthropic::to_request_with(&v, &d.upstream, &opts) {
+                Ok(b) => {
+                    out_cap = b.get("max_tokens").and_then(Value::as_u64).unwrap_or(DEFAULT_MAX_OUT_TOKENS).clamp(1, MAX_OUT_TOKENS_CAP);
+                    translated = Some(b);
+                }
+                Err(e) => return fail(tr, lerr(StatusCode::BAD_REQUEST, "invalid_request", e)),
+            }
+        }
+        let est = in_tokens as f64 * d.prices.input + out_cap as f64 * d.prices.output;
         match d.reserve(now, est) {
             Ok(r) => {
-                chosen = Some((d, r));
+                chosen = Some((d, r, translated, out_cap));
                 break;
             }
             Err(m) => {
@@ -311,7 +371,7 @@ pub async fn handle(
         }
     }
     // The reservation lives until the request ends: every early return below releases it without charging.
-    let Some((dep, resv)) = chosen else {
+    let Some((dep, resv, translated, max_out)) = chosen else {
         return fail(tr, lerr(StatusCode::BAD_REQUEST, "budget_exceeded", budget_err.unwrap_or_default()));
     };
     let anth = dep.provider == Provider::Anthropic;
@@ -325,11 +385,7 @@ pub async fn handle(
     let asked = body.pointer("/stream_options/include_usage").and_then(Value::as_bool) == Some(true);
     let mut strip_usage = false;
     let (url, req_headers) = if anth {
-        let opts = anthropic::Options { thinking: thinking_mode(&dep), ..Default::default() };
-        body = match anthropic::to_request_with(&body, &dep.upstream, &opts) {
-            Ok(b) => b,
-            Err(e) => return fail(tr, lerr(StatusCode::BAD_REQUEST, "invalid_request", e)),
-        };
+        body = translated.expect("an anthropic request was translated for its reservation");
         strip_usage = stream && !asked;
         let base = dep.base_url();
         let url = if base.ends_with("/v1") { format!("{base}/messages") } else { format!("{base}/v1/messages") };
@@ -400,7 +456,8 @@ pub async fn handle(
         return rb.body(Body::from(bytes)).unwrap();
     }
     dep.clear_error();
-    let meter = Meter { dep: dep.clone(), api: st.api.clone(), resv: Some(resv), usage: None, in_tokens, max_out, out_chars: 0 };
+    let meter =
+        Meter { dep: dep.clone(), api: st.api.clone(), resv: Some(resv), usage: None, partial: None, in_tokens, max_out, out_chars: 0 };
     if stream {
         let st_ = StreamState {
             up: Box::pin(up.bytes_stream()),
@@ -458,6 +515,7 @@ pub async fn handle(
                         };
                         s.out.extend(o);
                         s.meter.sync(&s.proc);
+                        s.meter.partial = s.xlate.as_ref().and_then(StreamTranslator::partial_usage);
                     }
                     Ok(Some(Err(e))) => {
                         s.out.push_back(error_event("upstream_error", &format!("provider stream failed: {}", e.without_url())));
