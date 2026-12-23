@@ -970,18 +970,7 @@ impl Scheduler {
                 self.make_ram_room(&target).await;
                 let was_parked = target.state().is_parked();
                 let pre: TxnResult = async {
-                    for d in &target.cfg().depends_on {
-                        let db = self.bk(d);
-                        if db.suppressed.load(Ordering::SeqCst) {
-                            continue;
-                        }
-                        if db.state() != BackendState::Hot {
-                            // Wakes a parked dependency (load/restore/sleep) instead of starting a second process over it.
-                            self.activate_backend(&db).await?;
-                        }
-                        // Engines that take all free VRAM at launch need their dependencies holding memory first (deps.rs).
-                        self.wait_healthy(&target, &db).await?;
-                    }
+                    self.prepare_dependencies(&target, !victims.is_empty(), &mut vec![target.name.clone()]).await?;
                     self.wait_resources(&target, !victims.is_empty()).await
                 }
                 .await;
@@ -1120,6 +1109,49 @@ impl Scheduler {
         }
     }
 
+    /// Bring every `depends_on` entry of `owner` up (pool held). A dependency that is not Hot goes through the same admission
+    /// as a direct request (`admit_and_activate`: its own dependencies, host-RAM room, resource check), then must report
+    /// Ready (deps.rs). `stack` = the backends being activated on this path, for cycle detection.
+    fn prepare_dependencies<'a>(
+        self: &'a Arc<Self>,
+        owner: &'a Arc<Backend>,
+        poll: bool,
+        stack: &'a mut Vec<String>,
+    ) -> futures_util::future::BoxFuture<'a, TxnResult> {
+        Box::pin(async move {
+            for d in &owner.cfg().depends_on {
+                let db = self.bk(d);
+                if db.suppressed.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if db.state() != BackendState::Hot {
+                    // Wakes a parked dependency (load/restore/sleep) instead of starting a second process over it.
+                    if stack.contains(&db.name) {
+                        return Err(SchedError::StartFailed(owner.name.clone(), format!("dependency cycle through {}", db.name)));
+                    }
+                    stack.push(db.name.clone());
+                    let r = self.admit_and_activate(&db, poll, stack).await;
+                    stack.pop();
+                    r?;
+                }
+                // Engines that take all free VRAM at launch need their dependencies holding memory first (deps.rs).
+                self.wait_healthy(owner, &db).await?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The one activation routine for a backend that is not the transaction's target (a dependency, a resident being
+    /// restored); the pool is held. Same admission as the target gets: its dependencies first (recursively), then room in the
+    /// host RAM (reclaiming retained backends), then the resource check, then the wake/start. A failed check leaves the backend
+    /// untouched and returns the error; callers that must keep retrying (residents) keep it tracked.
+    async fn admit_and_activate(self: &Arc<Self>, b: &Arc<Backend>, poll: bool, stack: &mut Vec<String>) -> TxnResult {
+        self.prepare_dependencies(b, poll, stack).await?;
+        self.make_ram_room(b).await;
+        self.wait_resources(b, poll).await?;
+        self.activate_backend(b).await
+    }
+
     /// Bring evicted residents back. Every one is attempted; the first failure is returned so the caller never launches an
     /// exclusive model over VRAM a resident still needs. A resident that failed to start or to become healthy stays in
     /// `evicted` (retried by the next restore), one that came back (or was removed from the config) leaves it.
@@ -1127,7 +1159,7 @@ impl Scheduler {
         let (order, evicted) = self.restore_plan();
         let mut first_err: Option<SchedError> = None;
         for n in order {
-            if let Err(e) = self.restore_one(&n, &evicted).await {
+            if let Err(e) = self.restore_one(&n, &evicted, true).await {
                 first_err.get_or_insert(e);
             }
         }
@@ -1146,7 +1178,7 @@ impl Scheduler {
                 if !self.pool_quiet() || self.shutting_down.load(Ordering::SeqCst) {
                     break;
                 }
-                if let Err(e) = self.restore_one(&n, &evicted).await {
+                if let Err(e) = self.restore_one(&n, &evicted, false).await {
                     first_err.get_or_insert(e);
                 }
                 self.recompute_reserve();
@@ -1177,7 +1209,8 @@ impl Scheduler {
     }
 
     /// One step of the restore list; the caller holds the pool.
-    async fn restore_one(self: &Arc<Self>, n: &str, evicted: &[String]) -> TxnResult {
+    /// `poll` = wait for VRAM still being released by what was just stopped (inside a swap); housekeeping steps do not wait.
+    async fn restore_one(self: &Arc<Self>, n: &str, evicted: &[String], poll: bool) -> TxnResult {
         let b = self.bk(n);
         if !evicted.iter().any(|e| e == n) {
             // an external service in restore_order: nothing to start, but the next step waits for its probe
@@ -1194,7 +1227,9 @@ impl Scheduler {
         }
         // A resident that already started but never became healthy is only waited for again: restarting a running
         // engine would kill it.
-        let started = if b.state() == BackendState::Hot { Ok(()) } else { self.start_backend(&b).await };
+        // Through the normal admission (its dependencies, RAM room, resource check): a failed check keeps it tracked for retry.
+        let started =
+            if b.state() == BackendState::Hot { Ok(()) } else { self.admit_and_activate(&b, poll, &mut vec![b.name.clone()]).await };
         // each step waits for real readiness before the next one (a no-op for engines whose start already did)
         let r = match started {
             Ok(()) => self.wait_healthy(&b, &b).await,

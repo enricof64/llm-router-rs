@@ -70,16 +70,60 @@ impl HardwareMonitor for SystemMonitor {
     }
     fn mem_budget_mib(&self) -> anyhow::Result<u64> {
         let avail = self.mem_available_mib()?;
-        let max = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok();
-        let cur = std::fs::read_to_string("/sys/fs/cgroup/memory.current").ok();
-        Ok(match (max.as_deref().map(str::trim), cur.as_deref().map(str::trim)) {
-            (Some(m), Some(c)) => match (m.parse::<u64>(), c.parse::<u64>()) {
-                (Ok(m), Ok(c)) => avail.min(m.saturating_sub(c) / (1024 * 1024)),
-                _ => avail, // "max" = unlimited
-            },
-            _ => avail,
+        let own = std::fs::read_to_string("/proc/self/cgroup");
+        let own = match &own {
+            Ok(t) => Some(t.as_str()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => anyhow::bail!("/proc/self/cgroup: {e}"),
+        };
+        Ok(match cgroup_headroom_mib(std::path::Path::new("/sys/fs/cgroup"), own)? {
+            Some(h) => avail.min(h),
+            None => avail,
         })
     }
+}
+
+/// Read one cgroup-v2 counter file: `Ok(None)` when it does not exist (controller not enabled there, or the root cgroup),
+/// `Ok(Some(None))` for the literal `max`, `Ok(Some(Some(n)))` for a number; unreadable or malformed content is an error.
+fn read_cg_value(path: &std::path::Path) -> anyhow::Result<Option<Option<u64>>> {
+    let t = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => anyhow::bail!("{}: {e}", path.display()),
+    };
+    let t = t.trim();
+    if t == "max" {
+        return Ok(Some(None));
+    }
+    t.parse::<u64>().map(|n| Some(Some(n))).map_err(|_| anyhow::anyhow!("{}: malformed value {t:?}", path.display()))
+}
+
+/// Smallest memory headroom (MiB) over the process's own cgroup and every ancestor up to the mount root `root`
+/// (`memory.max - memory.current`, the nearest tight limit wins). `proc_self_cgroup` is the text of `/proc/self/cgroup`; its
+/// unified (`0::`) line names the cgroup, relative to the root of this mount. `None` = no limit anywhere (all `max`, or no
+/// v2 membership known, in which case only the mount root is examined). A limit with unreadable or malformed counters is an
+/// error rather than "unlimited".
+pub fn cgroup_headroom_mib(root: &std::path::Path, proc_self_cgroup: Option<&str>) -> anyhow::Result<Option<u64>> {
+    let rel = proc_self_cgroup.and_then(|t| t.lines().find_map(|l| l.strip_prefix("0::"))).map(|p| p.trim().trim_end_matches(" (deleted)"));
+    let mut dirs = vec![root.to_path_buf()];
+    if let Some(rel) = rel {
+        let mut cur = root.to_path_buf();
+        for c in rel.split('/').filter(|c| !c.is_empty()) {
+            anyhow::ensure!(c != "." && c != "..", "unsafe component in /proc/self/cgroup path {rel:?}");
+            cur.push(c);
+            dirs.push(cur.clone());
+        }
+    }
+    let mut best: Option<u64> = None;
+    for d in dirs {
+        let Some(Some(max)) = read_cg_value(&d.join("memory.max"))? else { continue };
+        let cur = read_cg_value(&d.join("memory.current"))?
+            .and_then(|c| c)
+            .ok_or_else(|| anyhow::anyhow!("{}: memory.current missing or max while memory.max is set", d.display()))?;
+        let h = max.saturating_sub(cur) / (1024 * 1024);
+        best = Some(best.map_or(h, |b| b.min(h)));
+    }
+    Ok(best)
 }
 
 /// Parse `MemAvailable` (kB) out of /proc/meminfo text, return MiB.
@@ -168,6 +212,64 @@ mod tests {
         })
         .unwrap();
         assert_eq!(inits.load(Ordering::SeqCst), 2, "an error drops the handle so the next read re-inits");
+    }
+
+    fn tree(levels: &[(&str, Option<&str>, Option<&str>)]) -> std::path::PathBuf {
+        use std::sync::atomic::AtomicUsize;
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!("vrcg-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        for (rel, max, cur) in levels {
+            let d = root.join(rel);
+            std::fs::create_dir_all(&d).unwrap();
+            if let Some(m) = max {
+                std::fs::write(d.join("memory.max"), format!("{m}\n")).unwrap();
+            }
+            if let Some(c) = cur {
+                std::fs::write(d.join("memory.current"), format!("{c}\n")).unwrap();
+            }
+        }
+        root
+    }
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn cgroup_headroom_uses_the_own_cgroup_and_the_tightest_ancestor() {
+        let g = |n: u64| (n * GIB).to_string();
+        let root = tree(&[
+            ("", None, None),                                            // the root cgroup has no memory.max
+            ("system.slice", Some(&g(10)), Some(&g(8))),                 // ancestor: 2 GiB left
+            ("system.slice/router.service", Some(&g(100)), Some(&g(1))), // own: 99 GiB left
+        ]);
+        let own = "0::/system.slice/router.service\n";
+        assert_eq!(cgroup_headroom_mib(&root, Some(own)).unwrap(), Some(2048), "the tight ancestor wins");
+        // own cgroup unlimited, ancestor limited: still the ancestor
+        std::fs::write(root.join("system.slice/router.service/memory.max"), "max\n").unwrap();
+        assert_eq!(cgroup_headroom_mib(&root, Some(own)).unwrap(), Some(2048));
+        // everything unlimited
+        std::fs::write(root.join("system.slice/memory.max"), "max\n").unwrap();
+        assert_eq!(cgroup_headroom_mib(&root, Some(own)).unwrap(), None);
+        // a namespaced process sees "/" as its own cgroup: only the mount root is examined
+        let ns = tree(&[("", Some(&g(4)), Some(&g(1)))]);
+        assert_eq!(cgroup_headroom_mib(&ns, Some("0::/\n")).unwrap(), Some(3072));
+        // no v2 line (v1/hybrid) or no /proc/self/cgroup: mount root only
+        assert_eq!(cgroup_headroom_mib(&ns, Some("12:memory:/x\n")).unwrap(), Some(3072));
+        assert_eq!(cgroup_headroom_mib(&ns, None).unwrap(), Some(3072));
+        // over its limit: zero headroom, no underflow
+        std::fs::write(ns.join("memory.current"), g(9)).unwrap();
+        assert_eq!(cgroup_headroom_mib(&ns, None).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn cgroup_headroom_distinguishes_max_from_malformed_or_unreadable() {
+        let root = tree(&[("a", Some("garbage"), Some("5"))]);
+        assert!(cgroup_headroom_mib(&root, Some("0::/a\n")).is_err(), "malformed limit is not 'unlimited'");
+        let root = tree(&[("a", Some("1073741824"), None)]);
+        assert!(cgroup_headroom_mib(&root, Some("0::/a\n")).is_err(), "a limit without a usable memory.current is an error");
+        let root = tree(&[("a", Some("1073741824"), Some("max"))]);
+        assert!(cgroup_headroom_mib(&root, Some("0::/a\n")).is_err());
+        let root = tree(&[("a", Some("max"), None)]);
+        assert_eq!(cgroup_headroom_mib(&root, Some("0::/a\n")).unwrap(), None, "max = unlimited");
+        assert!(cgroup_headroom_mib(&root, Some("0::/../etc\n")).is_err(), "no path escape");
     }
 
     #[test]
