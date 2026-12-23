@@ -3,7 +3,7 @@ use crate::config::Model;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -118,10 +118,11 @@ async fn signal_group(pgid: i32, sig: nix::sys::signal::Signal) {
 fn forward(name: String, stream: &'static str, r: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let ring = crate::logring::ring(&name);
-        let mut lines = BufReader::new(r).lines();
-        while let Ok(Some(l)) = lines.next_line().await {
-            ring.push(stream, &l);
+        let mut r = BufReader::new(r);
+        // Bounded read, then scrub + truncate once: the same sanitized line goes to the ring and to `tracing`.
+        while let Ok(Some(l)) = crate::logring::read_record(&mut r).await {
             tracing::info!(target: "engine", model = %name, stream, "{l}");
+            ring.push_clean(stream, l);
         }
     })
 }

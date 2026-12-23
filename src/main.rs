@@ -1,6 +1,6 @@
 use clap::Parser;
 use std::sync::{Arc, atomic::AtomicU64};
-use vram_router::{compat, config::Config, drivers, gateway, hardware, scheduler::Scheduler, serve::serve};
+use vram_router::{compat, config::Config, drivers, gateway, hardware, scheduler::Scheduler, serve::serve_with_force};
 
 #[derive(Parser)]
 #[command(version, about = "VRAM-aware model router")]
@@ -92,12 +92,13 @@ async fn main() -> anyhow::Result<()> {
     let shutdown = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
         let _ = rx.wait_for(|v| *v).await;
     };
+    let (force_tx, force_rx) = tokio::sync::watch::channel(false);
     let hr = (cfg.server.header_read_timeout_s > 0).then(|| std::time::Duration::from_secs(cfg.server.header_read_timeout_s));
-    let a = serve(main_l, gateway::public_router(st.clone()), hr, shutdown(stop_rx.clone()));
-    let b = serve(admin_l, gateway::admin_router(st.clone()), hr, shutdown(stop_rx.clone()));
+    let a = serve_with_force(main_l, gateway::public_router(st.clone()), hr, shutdown(stop_rx.clone()), shutdown(force_rx.clone()));
+    let b = serve_with_force(admin_l, gateway::admin_router(st.clone()), hr, shutdown(stop_rx.clone()), shutdown(force_rx.clone()));
     let c = async {
         if let Some(l) = compat_l {
-            serve(l, compat::compat_router(st), hr, shutdown(stop_rx)).await
+            serve_with_force(l, compat::compat_router(st), hr, shutdown(stop_rx), shutdown(force_rx)).await
         }
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -115,11 +116,14 @@ async fn main() -> anyhow::Result<()> {
     let finish_serving = async {
         if !served && tokio::time::timeout(drain + std::time::Duration::from_secs(1), &mut serving).await.is_err() {
             tracing::warn!("connections still open after the shutdown deadline: closing them");
+            // abort every remaining connection task and wait until they are really gone (their spend meters settle on drop)
+            let _ = force_tx.send(true);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), &mut serving).await;
         }
     };
     tokio::join!(sched.shutdown(), finish_serving);
-    // Drop the serving futures first: they own the request bodies and with them the live spend meters of open streams, which
-    // settle on drop. Only then flush the API-models spend store, so that spend is not lost.
+    // The connection tasks own the request bodies and with them the live spend meters of open streams, which settle on drop:
+    // they have been aborted and awaited above, so only now is the spend store flushed.
     drop(serving);
     api.flush();
     metrics.flush_persistence().await;

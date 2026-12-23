@@ -83,11 +83,14 @@ impl HelperConfig {
 pub struct HelperState {
     cfg: HelperConfig,
     token: Option<String>,
+    /// One lock per docker container: `start` and `stop` run one at a time, so a start that outlived its caller's deadline
+    /// cannot complete after a later stop and leave the container running.
+    locks: std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl HelperState {
     pub fn new(cfg: HelperConfig, token: Option<String>) -> Arc<Self> {
-        Arc::new(Self { cfg, token: token.filter(|t| !t.is_empty()) })
+        Arc::new(Self { cfg, token: token.filter(|t| !t.is_empty()), locks: Default::default() })
     }
 }
 
@@ -146,6 +149,28 @@ async fn docker(bin: &str, args: Vec<String>, timeout: std::time::Duration) -> R
     }
 }
 
+impl HelperState {
+    fn lock_for(&self, container: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks.lock().unwrap_or_else(|e| e.into_inner()).entry(container.to_string()).or_default().clone()
+    }
+}
+
+/// Run a lifecycle operation (`start`/`stop`) serialized per container. It runs in its own task: when the caller gives up
+/// (client deadline, dropped connection) the operation still runs to its end *while holding the lock*, so the next operation on
+/// that container starts only after it finished and always sees (and overrides) its outcome.
+async fn serialized<F, Fut>(st: &Arc<HelperState>, container: &str, op: F) -> Result<Json<serde_json::Value>, Reply>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<Json<serde_json::Value>, Reply>> + Send + 'static,
+{
+    let lock = st.lock_for(container);
+    let h = tokio::spawn(async move {
+        let _g = lock.lock_owned().await;
+        op().await
+    });
+    h.await.unwrap_or_else(|e| Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("operation task failed: {e}"))))
+}
+
 /// `docker inspect` mapped to `{status, health}`. Format output is `<status>|<health or empty>`.
 async fn inspect(st: &HelperState, alias: &str, rule: &ContainerRule) -> Result<serde_json::Value, Reply> {
     let args = vec![
@@ -180,10 +205,14 @@ async fn start(State(st): State<Arc<HelperState>>, h: HeaderMap, Path(alias): Pa
     let rule = lookup(&st, &alias, Verb::Start)?;
     tracing::info!(%alias, container = %rule.name, "start");
     // `docker start` on a running container succeeds, so the verb is idempotent.
-    docker(&st.cfg.docker_bin, vec!["start".into(), rule.name.clone()], DOCKER_TIMEOUT)
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("start failed: {e}")))?;
-    inspect(&st, &alias, rule).await.map(Json)
+    let (st2, rule2) = (st.clone(), rule.clone());
+    serialized(&st, &rule.name, move || async move {
+        docker(&st2.cfg.docker_bin, vec!["start".into(), rule2.name.clone()], DOCKER_TIMEOUT)
+            .await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("start failed: {e}")))?;
+        inspect(&st2, &alias, &rule2).await.map(Json)
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -205,14 +234,18 @@ async fn stop(
     }
     .min(st.cfg.max_stop_timeout_s);
     tracing::info!(%alias, container = %rule.name, timeout_s = secs, "stop");
-    docker(
-        &st.cfg.docker_bin,
-        vec!["stop".into(), "-t".into(), secs.to_string(), rule.name.clone()],
-        DOCKER_TIMEOUT + std::time::Duration::from_secs(secs),
-    )
+    let (st2, rule2) = (st.clone(), rule.clone());
+    serialized(&st, &rule.name, move || async move {
+        docker(
+            &st2.cfg.docker_bin,
+            vec!["stop".into(), "-t".into(), secs.to_string(), rule2.name.clone()],
+            DOCKER_TIMEOUT + std::time::Duration::from_secs(secs),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("stop failed: {e}")))?;
+        inspect(&st2, &alias, &rule2).await.map(Json)
+    })
     .await
-    .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("stop failed: {e}")))?;
-    inspect(&st, &alias, rule).await.map(Json)
 }
 
 /// Bind the socket without ever exposing it with wider permissions than the final 0660: it is created inside a

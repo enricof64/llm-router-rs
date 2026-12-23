@@ -38,7 +38,11 @@ pub struct LogRing {
 
 impl LogRing {
     pub fn push(&self, stream: &'static str, text: &str) {
-        let text = scrub(&truncate(text));
+        self.push_clean(stream, sanitize(text));
+    }
+
+    /// Store a line that already went through [`sanitize`] (so it is not scrubbed or cut a second time).
+    pub fn push_clean(&self, stream: &'static str, text: String) {
         let ts_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         let cap = CAPACITY.load(Ordering::Relaxed);
         let mut q = self.lines.lock().unwrap_or_else(|e| e.into_inner());
@@ -92,9 +96,61 @@ pub fn get(name: &str) -> Option<Arc<LogRing>> {
     registry().lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned()
 }
 
+/// Truncate to `MAX_LINE` characters, then scrub. Done once, at ingestion: the result is what both the ring and `tracing` see.
+pub fn sanitize(s: &str) -> String {
+    scrub(&truncate(s))
+}
+
+/// Most bytes of one engine record kept in memory while it is read; the rest, up to the next newline, is discarded unread.
+/// 4 bytes per character is the UTF-8 maximum, so a capped record always exceeds `MAX_LINE` characters.
+const MAX_RECORD_BYTES: usize = MAX_LINE * 4 + 4;
+const TRUNC_MARK: &str = "... [truncated]";
+
+/// Read the next newline-terminated record from `r` holding at most `MAX_RECORD_BYTES` in memory (a newline-free flood is
+/// discarded as it arrives), and return it sanitized (`\r\n` stripped, scrubbed, cut with a truncation marker). `None` at EOF.
+pub async fn read_record<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> std::io::Result<Option<String>> {
+    use tokio::io::AsyncBufReadExt;
+    let mut acc: Vec<u8> = Vec::new();
+    let (mut any, mut cut) = (false, false);
+    loop {
+        let (used, done) = {
+            let chunk = r.fill_buf().await?;
+            if chunk.is_empty() {
+                break;
+            }
+            any = true;
+            let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+                Some(i) => (i, true),
+                None => (chunk.len(), false),
+            };
+            let room = MAX_RECORD_BYTES.saturating_sub(acc.len());
+            if take > room {
+                cut = true;
+            }
+            acc.extend_from_slice(&chunk[..take.min(room)]);
+            (if done { take + 1 } else { take }, done)
+        };
+        r.consume(used);
+        if done {
+            break;
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    if acc.last() == Some(&b'\r') {
+        acc.pop();
+    }
+    let mut text = sanitize(&String::from_utf8_lossy(&acc));
+    if cut && !text.ends_with(TRUNC_MARK) {
+        text.push_str(TRUNC_MARK);
+    }
+    Ok(Some(text))
+}
+
 fn truncate(s: &str) -> String {
     match s.char_indices().nth(MAX_LINE) {
-        Some((i, _)) => format!("{}... [truncated]", &s[..i]),
+        Some((i, _)) => format!("{}{TRUNC_MARK}", &s[..i]),
         None => s.to_string(),
     }
 }
@@ -247,6 +303,35 @@ mod tests {
         r.push("stdout", &"é".repeat(5000));
         let l = &r.tail(1, "all")[0];
         assert!(l.text.chars().count() < MAX_LINE + 30 && l.text.ends_with("[truncated]"));
+    }
+
+    #[tokio::test]
+    async fn read_record_bounds_memory_and_resyncs_at_the_next_newline() {
+        use tokio::io::{AsyncWriteExt, BufReader};
+        let (mut tx, rx) = tokio::io::duplex(64 * 1024);
+        let writer = tokio::spawn(async move {
+            tx.write_all(b"first\r\n").await.unwrap();
+            // 3 MiB without a newline, token placed past the cut: must never be stored or logged
+            for _ in 0..48 {
+                tx.write_all(&vec![b'x'; 64 * 1024]).await.unwrap();
+            }
+            tx.write_all(b" Bearer SECRETTOKEN123\nlast line").await.unwrap();
+        });
+        let mut r = BufReader::with_capacity(4096, rx);
+        assert_eq!(read_record(&mut r).await.unwrap().as_deref(), Some("first"));
+        let big = read_record(&mut r).await.unwrap().unwrap();
+        assert!(big.chars().count() < MAX_LINE + 30 && big.ends_with("[truncated]"), "{}", big.len());
+        assert!(!big.contains("SECRET"));
+        assert_eq!(read_record(&mut r).await.unwrap().as_deref(), Some("last line"));
+        assert_eq!(read_record(&mut r).await.unwrap(), None);
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_record_scrubs_before_anyone_sees_the_line() {
+        let mut r = tokio::io::BufReader::new(&b"Authorization: Bearer abc.def-123 sent\n"[..]);
+        let l = read_record(&mut r).await.unwrap().unwrap();
+        assert!(!l.contains("abc.def-123") && l.contains("<redacted>"));
     }
 
     #[test]

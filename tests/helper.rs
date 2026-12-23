@@ -223,3 +223,35 @@ async fn binary_exits_cleanly_on_sigterm_and_removes_socket() {
     assert!(st.success(), "exit status {st:?}");
     assert!(!f.socket().exists(), "socket file left behind");
 }
+
+/// S5: a start that outlives its caller's deadline is serialized with the next stop: the stop waits for it and wins, so the
+/// container is not left running by a start that completes late.
+#[tokio::test]
+async fn a_timed_out_start_cannot_complete_after_a_later_stop() {
+    let (f, s) = setup("", None).await;
+    f.set_state("speech-engine", "exited|");
+    let d = f.dir.display();
+    let script = format!(
+        r#"#!/bin/sh
+echo "$@" >> {d}/argv.log
+last=
+for a; do last=$a; done
+case "$1" in
+  inspect) cat {d}/state/$last ;;
+  start) sleep 1; echo "running|" > {d}/state/$last ;;
+  stop) echo "exited|" > {d}/state/$last ;;
+esac
+"#
+    );
+    std::fs::write(&f.bin, script).unwrap();
+    // the caller gives up after 200 ms (its connection is dropped) while the slow `docker start` is still running
+    let r = request(&s, "POST", "/v1/containers/speech/start", None, Duration::from_millis(200)).await;
+    assert!(r.is_err());
+    let r = request(&s, "POST", "/v1/containers/speech/stop", None, T).await.unwrap();
+    assert_eq!((r.status, r.json()["status"].as_str().unwrap().to_string()), (200, "exited".into()));
+    tokio::time::sleep(Duration::from_millis(1500)).await; // anything unserialized would flip it to running by now
+    assert_eq!(std::fs::read_to_string(f.dir.join("state/speech-engine")).unwrap().trim(), "exited|");
+    let argv = f.argv();
+    let (a, b) = (argv.iter().position(|x| x.starts_with("start ")), argv.iter().position(|x| x.starts_with("stop ")));
+    assert!(a < b, "start must run before the stop: {argv:?}");
+}

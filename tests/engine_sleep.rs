@@ -44,6 +44,8 @@ struct Engine {
     posts: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
     sleep_delay_ms: Arc<AtomicU64>,
     body_override: Arc<Mutex<Option<&'static str>>>,
+    /// Raw 200 body replacing the JSON acknowledgement (empty, invalid JSON, `{}`, wrong type ...).
+    raw_override: Arc<Mutex<Option<&'static str>>>,
 }
 
 async fn engine() -> (Engine, u16) {
@@ -57,7 +59,8 @@ async fn engine() -> (Engine, u16) {
         body: serde_json::Value,
         ok_status: &'static str,
         loaded: bool,
-    ) -> (StatusCode, Json<serde_json::Value>) {
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
         e.posts.lock().unwrap().push((name.into(), body));
         if name == "sleep" {
             let d = e.sleep_delay_ms.load(std::sync::atomic::Ordering::SeqCst);
@@ -72,15 +75,18 @@ async fn engine() -> (Engine, u16) {
             // after an explicit sleep the weights are gone: `loaded` goes false until woken, like a real engine's 503 window
             *e.loaded.lock().unwrap() = loaded;
             let status = e.body_override.lock().unwrap().unwrap_or(ok_status);
-            (StatusCode::OK, Json(serde_json::json!({"status": status})))
+            if let Some(raw) = *e.raw_override.lock().unwrap() {
+                return (StatusCode::OK, raw).into_response();
+            }
+            (StatusCode::OK, Json(serde_json::json!({"status": status}))).into_response()
         } else {
-            (StatusCode::from_u16(code).unwrap(), Json(serde_json::json!({"status": "busy"})))
+            (StatusCode::from_u16(code).unwrap(), Json(serde_json::json!({"status": "busy"}))).into_response()
         }
     }
-    async fn sleep(State(e): State<Engine>, Json(b): Json<serde_json::Value>) -> (StatusCode, Json<serde_json::Value>) {
+    async fn sleep(State(e): State<Engine>, Json(b): Json<serde_json::Value>) -> axum::response::Response {
         act(e, "sleep", b, "asleep", false).await
     }
-    async fn wake(State(e): State<Engine>, Json(b): Json<serde_json::Value>) -> (StatusCode, Json<serde_json::Value>) {
+    async fn wake(State(e): State<Engine>, Json(b): Json<serde_json::Value>) -> axum::response::Response {
         act(e, "wake", b, "awake", true).await
     }
     let app = Router::new().route("/health", get(health)).route("/sleep", post(sleep)).route("/wake", post(wake)).with_state(e.clone());
@@ -186,4 +192,21 @@ async fn wake_retries_while_busy_and_waits_for_loaded() {
     assert_eq!(d.health().await, Health::Sleeping, "never Ready after a failed wake");
     d.wake().await.unwrap();
     d.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_200_without_a_valid_exact_status_is_an_ambiguous_failure_for_sleep_and_wake() {
+    for raw in ["", "not json", "{}", "{\"status\": 7}", "{\"status\": null}", "{\"status\": [\"asleep\"]}", "[]"] {
+        let (e, port) = engine().await;
+        let d = driver(port, "");
+        d.start().await.unwrap();
+        *e.raw_override.lock().unwrap() = Some(raw);
+        assert!(matches!(d.sleep().await, Err(DriverError::Failed(_))), "sleep must reject {raw:?}");
+        // the engine may or may not be asleep: never claim Ready, the scheduler stops the process
+        assert_eq!(d.health().await, Health::Sleeping, "{raw:?}");
+        *e.raw_override.lock().unwrap() = Some(raw);
+        assert!(matches!(d.wake().await, Err(DriverError::Failed(_))), "wake must reject {raw:?}");
+        assert_eq!(d.health().await, Health::Sleeping, "{raw:?}: a failed wake is never Ready");
+        d.stop().await.unwrap();
+    }
 }
