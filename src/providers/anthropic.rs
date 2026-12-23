@@ -795,6 +795,7 @@ pub struct StreamTranslator {
     next_tool: usize,
     finish_reason: &'static str,
     usage: StreamUsage,
+    usage_seen: bool,
 }
 
 impl StreamTranslator {
@@ -818,7 +819,15 @@ impl StreamTranslator {
             next_tool: 0,
             finish_reason: "stop",
             usage: StreamUsage::default(),
+            usage_seen: false,
         }
+    }
+
+    /// Usage the provider reported so far (`message_start`: input and cache tokens; `message_delta`: cumulative output), in
+    /// OpenAI shape. `None` before the provider reported any. Partial until `message_stop`: a stream cut short may have
+    /// generated more than the last reported output count.
+    pub fn partial_usage(&self) -> Option<Value> {
+        self.usage_seen.then(|| self.usage_value())
     }
 
     /// True once `[DONE]` has been emitted.
@@ -912,6 +921,7 @@ impl StreamTranslator {
     }
 
     fn absorb_usage(&mut self, u: &Value) {
+        self.usage_seen = true;
         let set = |dst: &mut u64, k: &str| {
             if let Some(n) = u.get(k).and_then(Value::as_u64) {
                 *dst = n;

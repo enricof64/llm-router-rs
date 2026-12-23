@@ -1089,3 +1089,74 @@ async fn budget_reservation_cannot_be_dodged_with_competing_keys_or_choices() {
     let sent = t.up.last().1;
     assert_eq!((sent["max_tokens"].as_u64(), sent["max_output_tokens"].as_u64(), sent["n"].as_u64()), (Some(100), Some(50), Some(2)));
 }
+
+/// Anthropic mock whose stream reports input usage and a large cumulative output count, then keeps trickling text forever
+/// (the stream never reaches `message_stop`).
+async fn mock_an_endless() -> An {
+    #[derive(Clone)]
+    struct S(An);
+    async fn messages(State(S(a)): State<S>, headers: axum::http::HeaderMap, Json(v): Json<Value>) -> axum::response::Response {
+        a.seen.lock().unwrap().push((headers, v));
+        let ev = |n: &str, d: Value| format!("event: {n}\ndata: {d}\n\n");
+        let mut head = ev(
+            "message_start",
+            json!({"type": "message_start", "message": {"id": "msg_9", "type": "message", "role": "assistant", "model": "claude-x", "content": [], "usage": {"input_tokens": 1000, "output_tokens": 1}}}),
+        );
+        head +=
+            &ev("content_block_start", json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}));
+        head += &ev("message_delta", json!({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 6000}}));
+        let tick =
+            ev("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "x"}}));
+        let s = futures_util::stream::unfold(Some(head), move |first| {
+            let tick = tick.clone();
+            async move {
+                let next = match first {
+                    Some(h) => h,
+                    None => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        tick
+                    }
+                };
+                Some((Ok::<Bytes, std::io::Error>(Bytes::from(next)), None))
+            }
+        });
+        axum::response::Response::builder().header("content-type", "text/event-stream").body(axum::body::Body::from_stream(s)).unwrap()
+    }
+    let a = An { base: String::new(), seen: Default::default(), status: Arc::new(AtomicU16::new(200)) };
+    let app = Router::new().route("/v1/messages", post(messages)).with_state(S(a.clone()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    An { base, ..a }
+}
+
+#[tokio::test]
+async fn anthropic_reservation_follows_the_translated_limit_and_a_cut_stream_keeps_provider_usage() {
+    let t = setup().await;
+    let an = mock_an_endless().await;
+    assert_eq!(t.new_model(claude(&an, json!({"litellm_params": {"max_budget": 10.0}}))).await.0, 200);
+    let mut r = t
+        .rig
+        .http
+        .post(format!("{}/v1/chat/completions", t.rig.url))
+        .bearer_auth(KA)
+        .json(&json!({"model": "claude-x", "stream": true, "reasoning_effort": "high", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert!(r.chunk().await.unwrap().is_some());
+    }
+    // thinking raises the provider's limit to 17408: that, not the 4096 default, is what was reserved
+    let sent = an.seen.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(sent["max_tokens"], 17408);
+    assert!(reserved_of(&t, "dep-an") > 17408.0 * 2e-5, "reserved {}", reserved_of(&t, "dep-an"));
+    drop(r); // cut: no message_stop, no final usage frame
+    let api = t.api();
+    until("the abandoned stream to be charged", || api.get("dep-an").unwrap().state_copy(api.now_ms()).spend_total > 0.0).await;
+    let st = api.get("dep-an").unwrap().state_copy(api.now_ms());
+    assert!(st.reserved < 1e-12, "reservation released");
+    // the provider reported 1000 input and 6000 output tokens before the cut
+    assert!(st.spend_total >= 1000.0 * 1e-5 + 6000.0 * 2e-5 - 1e-9, "charged only {}", st.spend_total);
+    assert!(st.spend_total <= 1000.0 * 1e-5 + 17408.0 * 2e-5 + 1e-3, "{}", st.spend_total);
+}
