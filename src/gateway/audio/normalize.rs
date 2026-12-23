@@ -88,27 +88,40 @@ fn fix_wav_sizes(out: &mut [u8]) {
     }
 }
 
+/// Demuxers the normalizer accepts. The upload is untrusted, so probing is restricted to plain audio/container formats:
+/// playlist-like demuxers (hls, concat, ffconcat, sdp ...) can name other files or URLs and are never tried.
+const DEMUXERS: &str = "wav,mp3,ogg,flac,mov,mp4,m4a,matroska,webm,aac,opus,amr,amrnb,amrwb,aiff";
+
+/// ffmpeg command line: input only through `pipe:0`, no other protocol, only the whitelisted demuxers.
+fn ffmpeg_args() -> Vec<&'static str> {
+    vec![
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "pipe",
+        "-format_whitelist",
+        DEMUXERS,
+        "-i",
+        "pipe:0",
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-acodec",
+        "pcm_s16le",
+        "-f",
+        "wav",
+        "pipe:1",
+    ]
+}
+
 /// Convert `input` to WAV 16 kHz mono with `bin`.
 pub async fn wav16k_mono(bin: &str, input: Bytes, timeout: Duration, max_out: u64) -> Result<Bytes, NormErr> {
     let mut child = Command::new(bin)
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            "pipe:0",
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-acodec",
-            "pcm_s16le",
-            "-f",
-            "wav",
-            "pipe:1",
-        ])
+        .args(ffmpeg_args())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -179,6 +192,38 @@ mod tests {
         b.extend(declared.to_le_bytes());
         b.extend(vec![0u8; data]);
         b
+    }
+
+    #[test]
+    fn ffmpeg_input_is_restricted_to_pipe_and_audio_demuxers() {
+        let a = ffmpeg_args();
+        let at = |x: &str| a.iter().position(|v| *v == x).unwrap();
+        assert_eq!(a[at("-protocol_whitelist") + 1], "pipe");
+        assert!(at("-protocol_whitelist") < at("-i") && at("-format_whitelist") < at("-i"), "input options must precede -i");
+        let wl = a[at("-format_whitelist") + 1];
+        for ok in ["wav", "mp3", "ogg", "flac", "mov", "matroska", "aac", "amr"] {
+            assert!(wl.split(',').any(|d| d == ok), "{ok}");
+        }
+        for bad in ["hls", "concat", "ffconcat", "sdp", "rtsp", "image2"] {
+            assert!(!wl.split(',').any(|d| d == bad), "{bad}");
+        }
+    }
+
+    /// With a real ffmpeg on PATH: a playlist-like upload that names a local file is rejected, a real WAV still converts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_ffmpeg_rejects_playlists_when_available() {
+        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+            eprintln!("ffmpeg not installed: skipped");
+            return;
+        }
+        let t = Duration::from_secs(20);
+        for evil in [&b"#EXTM3U\n#EXTINF:1,\nfile:///etc/passwd\n"[..], b"ffconcat version 1.0\nfile /etc/passwd\n"] {
+            let r = wav16k_mono("ffmpeg", Bytes::copy_from_slice(evil), t, 1 << 20).await;
+            assert!(matches!(r, Err(NormErr::Failed(_))), "playlist accepted: {r:?}");
+        }
+        let ok = wav16k_mono("ffmpeg", Bytes::from(wav(16000, 3200, 3200)), t, 1 << 20).await;
+        assert!(ok.is_ok(), "{ok:?}");
     }
 
     #[test]

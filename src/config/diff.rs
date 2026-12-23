@@ -258,7 +258,11 @@ pub fn diff(old: &Config, new: &Config) -> ConfigDiff {
             stream_write_timeout_s,
             admin_allowed_origins,
             max_unauth_body_bytes,
-            header_read_timeout_s
+            header_read_timeout_s,
+            body_idle_timeout_s,
+            upload_idle_timeout_s,
+            upload_total_timeout_s,
+            responses_max_output_bytes
         ]
     );
     d.hardware_changed =

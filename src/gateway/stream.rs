@@ -52,13 +52,13 @@ async fn pipe(
     wt: Option<Duration>,
     tr: &mut Trace,
     rw: (&str, &str),
-    translate: bool,
+    translate: Option<usize>,
 ) {
     let ct = up.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let translate = translate && up.status().is_success();
+    let translate = translate.filter(|_| up.status().is_success());
     let s = super::rewrite::wrap(Box::pin(up.bytes_stream()), ct.as_deref(), rw.0, rw.1);
     let mut s: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
-        if translate { Box::pin(super::responses::ResponsesStream::new(s, true)) } else { Box::pin(s) };
+        if let Some(cap) = translate { Box::pin(super::responses::ResponsesStream::with_cap(s, true, cap)) } else { Box::pin(s) };
     loop {
         let next = tokio::select! {
             _ = tx.closed() => return,
@@ -138,6 +138,7 @@ pub async fn route(
     };
     let idle = Duration::from_secs(cfg.server.stream_idle_timeout_s.max(1));
     let wt = write_timeout(&cfg);
+    let cap = cfg.server.responses_max_output_bytes as usize;
     let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(16);
     // Fast path: the primary is Hot and (for ride aliases, which never swap) has a free slot. Nothing to wait for. The slot is
     // claimed atomically here (claim, then dispatch with the claim) so two requests cannot both pass a free-slot check for one
@@ -151,7 +152,7 @@ pub async fn route(
     // Test mode never starts a model: skip the keep-alive path (it exists to wait for a start) so a cold model gets the plain 503.
     if fast || st.sched.test_mode_on() {
         return match dispatch(&st, &cfg, &headers, &v, path, &model, prio, est, claim).await {
-            Ok((up, att, alias)) => fast_response(up, att, &alias, act, tx, rx, idle, wt, tr),
+            Ok((up, att, alias)) => fast_response(up, att, &alias, act, tx, rx, idle, wt, cap, tr),
             Err(r) => fail_trace(tr, r),
         };
     }
@@ -185,7 +186,7 @@ pub async fn route(
                     tr.set_backend(&att.backend, att.queue_ms, att.swap_ms, att.fallback);
                     tr.set_status(up.status().as_u16());
                     let _guard = att.guard;
-                    pipe(up, &tx, idle, wt, &mut tr, (&att.upstream_model, &alias), att.translate_responses).await;
+                    pipe(up, &tx, idle, wt, &mut tr, (&att.upstream_model, &alias), att.translate_responses.then_some(cap)).await;
                 }
                 Ok((up, att, alias)) => {
                     tr.set_alias(&alias);
@@ -239,6 +240,7 @@ fn fast_response(
     rx: tokio::sync::mpsc::Receiver<Chunk>,
     idle: Duration,
     wt: Option<Duration>,
+    cap: usize,
     mut tr: Trace,
 ) -> Response {
     tr.set_alias(alias);
@@ -251,7 +253,7 @@ fn fast_response(
         .header("x-swap-duration-ms", a.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
     let span = tracing::Span::current();
-    let (up_model, alias_owned, translate) = (a.upstream_model.clone(), alias.to_string(), a.translate_responses);
+    let (up_model, alias_owned, translate) = (a.upstream_model.clone(), alias.to_string(), a.translate_responses.then_some(cap));
     tokio::spawn(tracing::Instrument::instrument(
         async move {
             let _g = (a.guard, act);
@@ -286,7 +288,7 @@ mod tests {
         let mut tr = crate::metrics::Metrics::new(10).begin("t".into(), "m", "interactive");
         let done = tokio::time::timeout(
             Duration::from_secs(10),
-            pipe(up, &tx, Duration::from_secs(30), Some(Duration::from_millis(300)), &mut tr, ("m", "a"), false),
+            pipe(up, &tx, Duration::from_secs(30), Some(Duration::from_millis(300)), &mut tr, ("m", "a"), None),
         )
         .await;
         assert!(done.is_ok(), "pipe kept waiting on a client that does not read");

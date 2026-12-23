@@ -2,18 +2,14 @@
 //! so host scripts written for llama-swap keep working after cutover. Only adds routes; the main listener is untouched.
 use crate::config::{CompatAuth, Tier};
 use crate::gateway::{AppState, public_router};
-use crate::scheduler::{ActivityGuard, Admit, BackendState, InFlightGuard, SchedError};
-use axum::body::{Body, Bytes};
+use crate::scheduler::{Admit, BackendState, SchedError};
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
-use futures_util::Stream;
 use serde_json::{Value, json};
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 /// Public OpenAI router plus the llama-swap routes. Compat routes win over public ones (`/health` answers plain `OK`).
 pub fn compat_router(st: AppState) -> Router {
@@ -121,17 +117,6 @@ async fn unload_all(State(st): State<AppState>) -> Response {
     Json(json!({"status": "ok"})).into_response()
 }
 
-struct Guarded<S> {
-    inner: S,
-    _g: (InFlightGuard, ActivityGuard),
-}
-impl<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin> Stream for Guarded<S> {
-    type Item = Result<Bytes, std::io::Error>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(cx).map(|o| o.map(|r| r.map_err(std::io::Error::other)))
-    }
-}
-
 /// Engine paths the passthrough may reach (first path segment, or the `v1/models` prefix): read-only introspection.
 fn upstream_path_allowed(path: &str) -> bool {
     // The path arrives percent-decoded once and is pasted into a URL that the client library normalises again: a `%` or a
@@ -201,7 +186,13 @@ async fn upstream(State(st): State<AppState>, Path((model, path)): Path<(String,
         }
         resp = resp.header(k, v);
     }
-    resp.body(Body::from_stream(Guarded { inner: Box::pin(up.bytes_stream()), _g: (guard, act) })).unwrap()
+    resp.body(crate::gateway::body::guarded(
+        Box::pin(up.bytes_stream()),
+        (guard, act),
+        None,
+        crate::gateway::body::Deadlines::from_cfg(&cfg),
+    ))
+    .unwrap()
 }
 
 #[cfg(test)]

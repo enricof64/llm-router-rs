@@ -180,21 +180,23 @@ impl Daily {
         }
     }
 
-    /// Write the pending deltas (blocking pool) and prune old days. A failed write puts the deltas back.
+    /// Write the pending deltas (blocking pool) and prune old days. A failed *write* puts the deltas back; a failed prune does
+    /// not (the deltas are already committed: putting them back would count them twice on the next flush).
     pub async fn flush(self: &Arc<Self>, now_ms: u64) {
         let Some(store) = self.store.get().cloned() else { return };
         let rows = std::mem::take(&mut *self.pending.lock().unwrap());
         let cutoff = cutoff_day(now_ms, self.retention_days());
         let me = self.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let r = store.upsert(&rows).and_then(|_| store.prune_before(&cutoff));
-            (rows, r)
+        let res = tokio::task::spawn_blocking(move || match store.upsert(&rows) {
+            Ok(()) => (None, store.prune_before(&cutoff).err()),
+            Err(e) => (Some(rows), Some(e)),
         })
         .await;
         match res {
-            Ok((_, Ok(()))) => {}
-            Ok((rows, Err(e))) => {
-                tracing::warn!("metrics persistence: flush failed, keeping the counters in memory: {e}");
+            Ok((None, None)) => {}
+            Ok((None, Some(e))) => tracing::warn!("metrics persistence: pruning old days failed (counters were written): {e}"),
+            Ok((Some(rows), e)) => {
+                tracing::warn!("metrics persistence: flush failed, keeping the counters in memory: {}", e.unwrap_or_default());
                 merge(&mut me.pending.lock().unwrap(), rows);
             }
             Err(e) => tracing::warn!("metrics persistence: flush task failed: {e}"),
@@ -264,6 +266,9 @@ fn render(all: HashMap<Key, Row>, persisted: bool, retention_days: u32) -> Value
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// Test hook: make `prune_before` fail.
+    #[cfg(test)]
+    fail_prune: std::sync::atomic::AtomicBool,
 }
 
 fn e<T: std::fmt::Display>(x: T) -> String {
@@ -319,7 +324,11 @@ impl Store {
                 conn.execute_batch(&format!("ALTER TABLE daily ADD COLUMN {c} INTEGER NOT NULL DEFAULT 0")).map_err(e)?;
             }
         }
-        Ok(Store { conn: Mutex::new(conn) })
+        Ok(Store {
+            conn: Mutex::new(conn),
+            #[cfg(test)]
+            fail_prune: Default::default(),
+        })
     }
 
     /// Add `rows` to the stored sums in one transaction.
@@ -366,6 +375,10 @@ impl Store {
 
     /// Delete every row of a day before `cutoff` (`YYYY-MM-DD`, compared as text).
     pub fn prune_before(&self, cutoff: &str) -> Result<(), String> {
+        #[cfg(test)]
+        if self.fail_prune.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("injected prune failure".into());
+        }
         self.conn.lock().unwrap().execute("DELETE FROM daily WHERE day < ?1", params![cutoff]).map(|_| ()).map_err(e)
     }
 
@@ -445,6 +458,25 @@ mod tests {
             ttft_ms: Some(100),
             key: "k1",
         }
+    }
+
+    /// A prune that fails after a successful upsert must not put the committed deltas back (they would be counted twice).
+    #[tokio::test]
+    async fn failed_prune_does_not_double_count() {
+        let store = Arc::new(Store::open(None).unwrap());
+        let d = Arc::new(Daily::default());
+        assert!(d.attach(store.clone(), 90));
+        let day = day_of(D1);
+        d.record_request(&day, &sample("a1", 200));
+        store.fail_prune.store(true, std::sync::atomic::Ordering::SeqCst);
+        d.flush(D1).await;
+        assert!(d.pending.lock().unwrap().is_empty(), "committed deltas were requeued");
+        store.fail_prune.store(false, std::sync::atomic::Ordering::SeqCst);
+        d.record_request(&day, &sample("a1", 200));
+        d.flush(D1).await;
+        let rows = store.query_from(&day).unwrap();
+        let a1 = rows.iter().find(|(k, _)| k.1 == "alias" && k.2 == "a1").unwrap().1;
+        assert_eq!(a1.requests, 2, "each request counted exactly once");
     }
 
     #[test]

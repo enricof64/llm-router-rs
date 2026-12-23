@@ -315,8 +315,11 @@ struct Tool {
 }
 
 /// Chat SSE -> Responses SSE, one `data:` line at a time. No I/O: feed it lines, get encoded events back.
-#[derive(Default)]
 pub struct SseTranslator {
+    /// Cap on the cumulative translated output (message text + tool arguments); beyond it the response fails.
+    cap: usize,
+    produced: usize,
+    done_seen: bool,
     seq: u64,
     started: bool,
     finished: bool,
@@ -332,9 +335,63 @@ pub struct SseTranslator {
     usage: Value,
 }
 
+/// Most distinct tool-call indices one streamed response may open.
+const MAX_TOOLS: usize = 256;
+/// Default for `server.responses_max_output_bytes`.
+pub const DEFAULT_MAX_OUTPUT: usize = 16 * 1024 * 1024;
+
+impl Default for SseTranslator {
+    fn default() -> Self {
+        Self::with_cap(DEFAULT_MAX_OUTPUT)
+    }
+}
+
 impl SseTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_cap(cap: usize) -> Self {
+        Self {
+            cap,
+            produced: 0,
+            done_seen: false,
+            seq: 0,
+            started: false,
+            finished: false,
+            base: String::new(),
+            model: String::new(),
+            created: 0,
+            next_out: 0,
+            text: None,
+            tools: BTreeMap::new(),
+            items: BTreeMap::new(),
+            finish_reason: None,
+            usage: Value::Null,
+        }
+    }
+
+    /// Terminal failure: close what is open and send `response.failed` (status `failed`, with the error). Idempotent.
+    fn fail(&mut self, code: &str, msg: &str, out: &mut Vec<Bytes>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if !self.started {
+            return;
+        }
+        self.close_text(out);
+        self.close_tools(out);
+        let mut r = self.snapshot(true);
+        r["status"] = json!("failed");
+        r["error"] = json!({"code": code, "message": msg});
+        out.push(self.ev("response.failed", json!({"response": r})));
+    }
+
+    /// Account `n` more output bytes; false when the cap is exceeded (the caller fails the response).
+    fn room(&mut self, n: usize) -> bool {
+        self.produced = self.produced.saturating_add(n);
+        self.produced <= self.cap
     }
 
     fn ev(&mut self, ty: &str, mut v: Value) -> Bytes {
@@ -400,6 +457,10 @@ impl SseTranslator {
                     json!({"item_id": id, "output_index": idx, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}),
                 ));
             }
+            if !self.room(c.len()) {
+                self.fail("output_too_large", "translated output exceeds server.responses_max_output_bytes", out);
+                return;
+            }
             let t = self.text.as_mut().unwrap();
             if t.open {
                 t.text.push_str(c);
@@ -412,6 +473,10 @@ impl SseTranslator {
         for tc in d.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
             let ci = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
             if !self.tools.contains_key(&ci) {
+                if self.tools.len() >= MAX_TOOLS {
+                    self.fail("output_too_large", "too many tool calls in one response", out);
+                    return;
+                }
                 self.close_text(out);
                 let (idx, n) = (self.next_out, self.tools.len());
                 self.next_out += 1;
@@ -420,6 +485,11 @@ impl SseTranslator {
                 let item = call_item(&self.base, n, &call_id, &name, "", false);
                 self.tools.insert(ci, Tool { out: idx, n, call_id, name, args: String::new(), open: true });
                 out.push(self.ev("response.output_item.added", json!({"output_index": idx, "item": item})));
+            }
+            let alen = tc["function"].get("arguments").and_then(Value::as_str).map_or(0, str::len);
+            if !self.room(alen) {
+                self.fail("output_too_large", "translated output exceeds server.responses_max_output_bytes", out);
+                return;
             }
             let t = self.tools.get_mut(&ci).unwrap();
             if !t.open {
@@ -448,6 +518,7 @@ impl SseTranslator {
             return out;
         }
         if payload == "[DONE]" {
+            self.done_seen = true;
             return self.finish();
         }
         let Ok(chunk) = serde_json::from_str::<Value>(payload) else { return out };
@@ -457,6 +528,9 @@ impl SseTranslator {
             let msg = e.get("message").and_then(Value::as_str).unwrap_or("upstream error").to_string();
             let code = e.get("type").or_else(|| e.get("code")).cloned().unwrap_or(Value::Null);
             out.push(self.ev("error", json!({"message": msg, "code": code, "param": null})));
+            // An error after the response started ends it as failed, never as completed.
+            self.fail("upstream_error", &msg, &mut out);
+            self.finished = true;
             return out;
         }
         if !self.started {
@@ -468,12 +542,26 @@ impl SseTranslator {
         if let Some(c) = chunk.get("choices").and_then(Value::as_array).and_then(|c| c.first()) {
             if let Some(d) = c.get("delta") {
                 self.delta(d, &mut out);
+                if self.finished {
+                    return out;
+                }
             }
             if let Some(f) = c.get("finish_reason").and_then(Value::as_str) {
                 self.finish_reason = Some(f.to_string());
             }
         }
         out
+    }
+
+    /// The upstream body ended. Without `[DONE]` and without a `finish_reason` the model never finished: the response is failed
+    /// instead of presented as completed.
+    pub fn eof(&mut self) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        if !self.finished && self.started && !self.done_seen && self.finish_reason.is_none() {
+            self.fail("upstream_incomplete", "the upstream stream ended before the model finished", &mut out);
+            return out;
+        }
+        self.finish()
     }
 
     /// End of stream (`[DONE]` or EOF): close open items and send the terminal event. Idempotent.
@@ -504,7 +592,18 @@ pub struct ResponsesStream<S> {
 
 impl<S> ResponsesStream<S> {
     pub fn new(inner: S, sse: bool) -> Self {
-        Self { inner, sse: sse.then(SseTranslator::new), buf: BytesMut::new(), pending: VecDeque::new(), done: false, passthrough: false }
+        Self::with_cap(inner, sse, DEFAULT_MAX_OUTPUT)
+    }
+
+    pub fn with_cap(inner: S, sse: bool, cap: usize) -> Self {
+        Self {
+            inner,
+            sse: sse.then(|| SseTranslator::with_cap(cap)),
+            buf: BytesMut::new(),
+            pending: VecDeque::new(),
+            done: false,
+            passthrough: false,
+        }
     }
 
     fn lines(&mut self) {
@@ -513,6 +612,12 @@ impl<S> ResponsesStream<S> {
             let s = String::from_utf8_lossy(&line[..line.len() - 1]);
             let ev = self.sse.as_mut().unwrap().line(s.trim_end_matches('\r'));
             self.pending.extend(ev);
+            // The response ended (completed or failed): stop reading, so the upstream body and its guards are dropped.
+            if self.sse.as_ref().is_some_and(|t| t.finished) {
+                self.done = true;
+                self.buf.clear();
+                return;
+            }
         }
         if self.buf.len() > LINE_CAP {
             self.buf.clear();
@@ -552,7 +657,7 @@ impl<S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin> Stream for Respons
                     if let Some(t) = self.sse.as_mut() {
                         let mut ev =
                             if rest.is_empty() { Vec::new() } else { t.line(String::from_utf8_lossy(&rest).trim_end_matches('\r')) };
-                        ev.extend(t.finish());
+                        ev.extend(t.eof());
                         self.pending.extend(ev);
                     } else {
                         let conv = serde_json::from_slice::<Value>(&rest).ok().and_then(|v| chat_to_response(&v));
@@ -641,7 +746,7 @@ mod tests {
     fn feed(lines: &[&str]) -> Vec<(String, Value)> {
         let mut t = SseTranslator::new();
         let mut out: Vec<Bytes> = lines.iter().flat_map(|l| t.line(l)).collect();
-        out.extend(t.finish());
+        out.extend(t.eof());
         out.iter()
             .map(|b| {
                 let s = std::str::from_utf8(b).unwrap();
@@ -714,6 +819,51 @@ mod tests {
         let ev = feed(&[r#"data: {"error":{"type":"stream_idle_timeout","message":"slow"}}"#]);
         assert_eq!(ev.len(), 1);
         assert_eq!((ev[0].0.as_str(), ev[0].1["message"].as_str()), ("error", Some("slow")));
+    }
+
+    fn line_of(content: &str, extra: &str) -> String {
+        format!(r#"data: {{"id":"a","model":"m","choices":[{{"delta":{{"content":{content:?}}}{extra}}}]}}"#)
+    }
+
+    #[test]
+    fn premature_eof_and_in_band_errors_are_failed_not_completed() {
+        // EOF with neither [DONE] nor a finish_reason
+        let ev = feed(&[&line_of("part", "")]);
+        let last = ev.last().unwrap();
+        assert_eq!(last.0, "response.failed", "{ev:?}");
+        assert_eq!(last.1["response"]["status"], "failed");
+        assert_eq!(last.1["response"]["error"]["code"], "upstream_incomplete");
+        // [DONE] or a finish_reason is a normal end
+        assert_eq!(feed(&[&line_of("x", ""), "data: [DONE]"]).last().unwrap().0, "response.completed");
+        assert_eq!(feed(&[&line_of("x", r#","finish_reason":"stop""#)]).last().unwrap().0, "response.completed");
+        // an error after the response started: error event, then failed (and a later [DONE] adds nothing)
+        let ev = feed(&[&line_of("x", ""), r#"data: {"error":{"type":"boom","message":"engine died"}}"#, "data: [DONE]"]);
+        let names: Vec<&str> = ev.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"error") && names.last() == Some(&"response.failed"), "{names:?}");
+        assert!(!names.contains(&"response.completed"));
+    }
+
+    #[test]
+    fn cumulative_output_and_tool_count_are_capped() {
+        let mut t = SseTranslator::with_cap(100);
+        let mut out = Vec::new();
+        for _ in 0..50 {
+            out.extend(t.line(&line_of("0123456789", "")));
+        }
+        let txt: String = out.iter().map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+        assert!(txt.contains("response.failed") && txt.contains("output_too_large"), "{txt}");
+        assert!(t.text.as_ref().unwrap().text.len() <= 100, "accumulation stopped at the cap");
+        assert!(t.line(&line_of("more", "")).is_empty(), "nothing after the failure");
+        // tool-call indices
+        let mut t = SseTranslator::new();
+        let mut out = Vec::new();
+        for i in 0..(MAX_TOOLS + 5) {
+            out.extend(t.line(&format!(
+                r#"data: {{"id":"a","model":"m","choices":[{{"delta":{{"tool_calls":[{{"index":{i},"id":"c{i}","function":{{"name":"f","arguments":"{{}}"}}}}]}}}}]}}"#
+            )));
+        }
+        assert!(t.tools.len() <= MAX_TOOLS);
+        assert!(out.iter().any(|b| String::from_utf8_lossy(b).contains("response.failed")));
     }
 
     fn bytes_stream(parts: &[&str]) -> impl Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + use<> {

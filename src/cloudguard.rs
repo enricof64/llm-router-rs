@@ -11,7 +11,9 @@ const WINDOW: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Default)]
 struct State {
-    times: VecDeque<Instant>,
+    /// `(reservation id, admission time)`, only kept while a daily cap is configured (a background-only guard has nothing to count).
+    times: VecDeque<(u64, Instant)>,
+    next_id: u64,
     refused_cap: u64,
     refused_background: u64,
 }
@@ -26,7 +28,7 @@ fn lock() -> std::sync::MutexGuard<'static, HashMap<String, State>> {
 }
 
 fn prune(s: &mut State, now: Instant) {
-    while s.times.front().is_some_and(|t| now.duration_since(*t) >= WINDOW) {
+    while s.times.front().is_some_and(|(_, t)| now.duration_since(*t) >= WINDOW) {
         s.times.pop_front();
     }
 }
@@ -50,14 +52,44 @@ impl Refusal {
     }
 }
 
+/// A counted slot of the daily cap. Dropped without [`Reservation::commit`] (the request was cancelled while waiting for the
+/// model, a spillover timeout fired, the model could not be made ready) it gives back its own entry. The gateway commits when
+/// the upstream attempt starts: from then on the spend may have happened and the entry stays.
+#[must_use = "a dropped reservation is given back"]
+#[derive(Debug)]
+pub struct Reservation {
+    name: String,
+    id: Option<u64>,
+}
+
+impl Reservation {
+    /// The upstream attempt starts: keep the count.
+    pub fn commit(mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            if let Some(s) = lock().get_mut(&self.name) {
+                if let Some(i) = s.times.iter().position(|(x, _)| *x == id) {
+                    s.times.remove(i);
+                }
+            }
+        }
+    }
+}
+
 /// Decide whether `name` may take a request now and, if so, count it (reserve). Unguarded models always pass untouched.
-pub fn admit(name: &str, m: &Model, prio: Priority) -> Result<(), Refusal> {
+pub fn admit(name: &str, m: &Model, prio: Priority) -> Result<Reservation, Refusal> {
     admit_at(name, m, prio, Instant::now())
 }
 
-fn admit_at(name: &str, m: &Model, prio: Priority, now: Instant) -> Result<(), Refusal> {
+fn admit_at(name: &str, m: &Model, prio: Priority, now: Instant) -> Result<Reservation, Refusal> {
+    let mut res = Reservation { name: name.to_string(), id: None };
     if !guarded(m) {
-        return Ok(());
+        return Ok(res);
     }
     let mut g = lock();
     let s = g.entry(name.to_string()).or_default();
@@ -69,19 +101,14 @@ fn admit_at(name: &str, m: &Model, prio: Priority, now: Instant) -> Result<(), R
         prune(s, now);
         if s.times.len() as u64 >= cap {
             s.refused_cap += 1;
-            let retry = s.times.front().map_or(1, |t| WINDOW.saturating_sub(now.duration_since(*t)).as_secs().max(1));
+            let retry = s.times.front().map_or(1, |(_, t)| WINDOW.saturating_sub(now.duration_since(*t)).as_secs().max(1));
             return Err(Refusal::DailyCap { cap, retry_after_s: retry });
         }
+        s.next_id += 1;
+        s.times.push_back((s.next_id, now));
+        res.id = Some(s.next_id);
     }
-    s.times.push_back(now);
-    Ok(())
-}
-
-/// Give back the slot reserved by `admit` when the request never reached the model (it could not be made ready).
-pub fn unreserve(name: &str) {
-    if let Some(s) = lock().get_mut(name) {
-        s.times.pop_back();
-    }
+    Ok(res)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -159,8 +186,8 @@ mod tests {
     fn cap_rolls_over_24h() {
         let m = model("daily_request_cap = 2");
         let t0 = Instant::now();
-        assert!(admit_at("cg-roll", &m, Priority::Interactive, t0).is_ok());
-        assert!(admit_at("cg-roll", &m, Priority::Interactive, t0 + Duration::from_secs(10)).is_ok());
+        admit_at("cg-roll", &m, Priority::Interactive, t0).unwrap().commit();
+        admit_at("cg-roll", &m, Priority::Interactive, t0 + Duration::from_secs(10)).unwrap().commit();
         let r = admit_at("cg-roll", &m, Priority::Interactive, t0 + Duration::from_secs(20)).unwrap_err();
         assert!(matches!(r, Refusal::DailyCap { cap: 2, retry_after_s } if retry_after_s > 86000 && retry_after_s <= 86400));
         // the first request leaves the window
@@ -170,11 +197,51 @@ mod tests {
     #[test]
     fn background_is_blocked_without_consuming_cap() {
         let m = model("daily_request_cap = 1\nblock_background = true");
-        assert_eq!(admit("cg-bg", &m, Priority::Background), Err(Refusal::Background));
-        assert!(admit("cg-bg", &m, Priority::Interactive).is_ok());
+        assert_eq!(admit("cg-bg", &m, Priority::Background).unwrap_err(), Refusal::Background);
+        let r = admit("cg-bg", &m, Priority::Interactive).unwrap();
         let s = snapshot("cg-bg", &m).unwrap();
         assert_eq!((s.requests_24h, s.refused_background_total, s.refused_cap_total), (1, 1, 0));
-        unreserve("cg-bg");
-        assert_eq!(snapshot("cg-bg", &m).unwrap().requests_24h, 0);
+        drop(r);
+        assert_eq!(snapshot("cg-bg", &m).unwrap().requests_24h, 0, "an uncommitted reservation is given back on drop");
+    }
+
+    #[test]
+    fn committed_reservation_stays_and_a_drop_removes_only_its_own_entry() {
+        let m = model("daily_request_cap = 5");
+        let t0 = Instant::now();
+        let a = admit_at("cg-own", &m, Priority::Interactive, t0).unwrap();
+        let b = admit_at("cg-own", &m, Priority::Interactive, t0 + Duration::from_secs(1)).unwrap();
+        let c = admit_at("cg-own", &m, Priority::Interactive, t0 + Duration::from_secs(2)).unwrap();
+        // the OLDEST request fails: its own entry goes, not the newest one
+        drop(a);
+        {
+            let g = lock();
+            let ts: Vec<_> = g["cg-own"].times.iter().map(|(_, t)| t.duration_since(t0).as_secs()).collect();
+            assert_eq!(ts, [1, 2]);
+        }
+        b.commit();
+        drop(c);
+        assert_eq!(snapshot("cg-own", &m).unwrap().requests_24h, 1, "committed entry survives");
+    }
+
+    #[test]
+    fn cancelled_request_does_not_leak_a_cap_slot() {
+        let m = model("daily_request_cap = 1");
+        for _ in 0..10 {
+            // a request that reserved and was cancelled before its upstream attempt
+            let _r = admit("cg-cancel", &m, Priority::Interactive).unwrap();
+        }
+        assert_eq!(snapshot("cg-cancel", &m).unwrap().requests_24h, 0);
+        admit("cg-cancel", &m, Priority::Interactive).unwrap().commit();
+        assert!(admit("cg-cancel", &m, Priority::Interactive).is_err());
+    }
+
+    #[test]
+    fn background_only_guard_keeps_no_timestamps() {
+        let m = model("block_background = true");
+        for _ in 0..1000 {
+            admit("cg-bgonly", &m, Priority::Interactive).unwrap().commit();
+        }
+        assert!(lock()["cg-bgonly"].times.is_empty());
     }
 }
