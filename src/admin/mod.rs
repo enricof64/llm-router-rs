@@ -196,9 +196,10 @@ async fn api_status(State(a): State<Admin>) -> Json<Value> {
 
 fn alias_json(name: &str, al: &Alias) -> Value {
     match al {
-        Alias::Active { fallback, mode, defaults_profile, defaults, .. } => json!({
+        Alias::Active { fallback, mode, defaults_profile, vision_target, swap_wait_ms, defaults, .. } => json!({
             "name": name, "strategy": "active", "mode": if *mode == ActiveMode::Ride { "ride" } else { "hot" },
             "targets": [], "fallbacks": [fallback], "defaults_profile": defaults_profile, "defaults": defaults,
+            "vision_target": vision_target, "swap_wait_ms": swap_wait_ms,
         }),
         Alias::Affinity { candidates, preferred, defaults, .. } => json!({
             "name": name, "strategy": "affinity", "targets": candidates, "preferred": preferred, "fallbacks": [], "defaults": defaults,
@@ -300,6 +301,9 @@ struct RouteTest {
     priority: Option<String>,
     #[serde(default)]
     est_tokens: u64,
+    /// The request carries image input (decides vision-aware ride aliases).
+    #[serde(default)]
+    has_image: bool,
 }
 
 /// Dry-run of the resolver plus the scheduler's plan. Reads state only; starts and stops nothing.
@@ -322,7 +326,7 @@ async fn route_test(State(a): State<Admin>, Json(req): Json<RouteTest>) -> Respo
     }
     let r = match crate::resolver::Resolver::new(a.st.cfg.current()).resolve(
         &req.alias,
-        &RouteCtx { est_tokens: req.est_tokens },
+        &RouteCtx { est_tokens: req.est_tokens, has_image: req.has_image },
         &*a.st.sched,
     ) {
         Ok(r) => r,

@@ -138,7 +138,11 @@ pub async fn route(
     mut tr: Trace,
 ) -> Response {
     tr.set_stream();
-    let resolved = match crate::resolver::Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: est }, &*st.sched) {
+    let resolved = match crate::resolver::Resolver::new(cfg.clone()).resolve(
+        &model,
+        &RouteCtx { est_tokens: est, has_image: crate::resolver::has_image(&v) },
+        &*st.sched,
+    ) {
         Ok(r) => r,
         Err(e) => return fail_trace(tr, resolve_err(e)),
     };
@@ -150,7 +154,8 @@ pub async fn route(
     // claimed atomically here (claim, then dispatch with the claim) so two requests cannot both pass a free-slot check for one
     // slot; the loser sees `SlotsFull` and takes the queued path below, which sends keep-alives while it waits.
     let slots = if super::ride_for(&cfg, &headers, resolved.ride).on() { Slots::Ride } else { Slots::Ordinary };
-    let claim = st.sched.backend(&resolved.backend).and_then(|b| match b.try_admit_slots(slots) {
+    let touch = super::touches_ttl(&cfg, &resolved.backend, super::ride_for(&cfg, &headers, resolved.ride));
+    let claim = st.sched.backend(&resolved.backend).and_then(|b| match b.try_admit_opts(slots, touch) {
         Admit::Admitted(g) => Some(g),
         _ => None,
     });
@@ -233,6 +238,7 @@ pub async fn route(
         .header("cache-control", "no-cache")
         .header("x-accel-buffering", "no")
         .header("x-resolved-model", HeaderValue::from_str(&primary).unwrap_or(HeaderValue::from_static("")))
+        .header("x-router-model", HeaderValue::from_str(&primary).unwrap_or(HeaderValue::from_static("")))
         .header("x-alias", HeaderValue::from_str(&alias).unwrap_or(HeaderValue::from_static("")))
         .body(body_of(rx))
         .unwrap()
@@ -265,6 +271,7 @@ fn fast_response(
     let mut rb = super::headers::copy_response_headers(rb, up.headers(), a.upstream_model != alias || a.translate_responses, &[]);
     rb = rb
         .header("x-resolved-model", HeaderValue::from_str(&a.backend).unwrap_or(HeaderValue::from_static("")))
+        .header("x-router-model", HeaderValue::from_str(&a.backend).unwrap_or(HeaderValue::from_static("")))
         .header("x-swap-duration-ms", a.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
     let span = tracing::Span::current();

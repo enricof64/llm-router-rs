@@ -413,7 +413,7 @@ async fn stream_upload(
     let mut tr = st.metrics.begin(req_id(&headers).to_string(), &alias_label(&cfg, &model), prio.label());
     tr.set_session(super::session::effective(&headers, None).as_deref());
     let resolver = crate::resolver::Resolver::new(cfg.clone());
-    let mut resolved = match resolver.resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
+    let mut resolved = match resolver.resolve(&model, &RouteCtx::default(), &*st.sched) {
         Ok(r) => r,
         Err(e) => return rec(tr, resolve_err(e)),
     };
@@ -427,7 +427,7 @@ async fn stream_upload(
     // between resolution and admission (`Prep::Retry`) means resolving again.
     for round in 0..3 {
         if round > 0 {
-            resolved = match resolver.resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
+            resolved = match resolver.resolve(&model, &RouteCtx::default(), &*st.sched) {
                 Ok(r) => r,
                 Err(e) => return rec(tr, resolve_err(e)),
             };

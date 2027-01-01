@@ -364,6 +364,12 @@ pub(crate) fn ride_for(cfg: &Config, h: &HeaderMap, alias_ride: bool) -> Ride {
     }
 }
 
+/// Whether admitting/finishing a request on `cand` refreshes its idle-TTL clock: not when the request came through a `ride`
+/// alias (it would keep a guest alive forever), unless the model sets `ride_refreshes_ttl`. Edge and ordinary requests do.
+pub(crate) fn touches_ttl(cfg: &Config, cand: &str, ride: Ride) -> bool {
+    ride != Ride::Alias || cfg.models.get(cand).is_some_and(|m| m.ride_refreshes_ttl)
+}
+
 fn not_loaded(cand: &str) -> Response {
     tracing::info!(model = cand, "edge request refused: model is not loaded (edge_ride_only)");
     let mut r = err(StatusCode::SERVICE_UNAVAILABLE, "model_not_loaded", "the model is not loaded right now, retry shortly");
@@ -379,11 +385,12 @@ enum Prep {
 
 /// Make `cand` Hot, admit (slot reservation for ride aliases), and return what is needed to call it.
 async fn prepare(st: &AppState, cfg: &Config, cand: &str, prio: Priority, ride: impl Into<Ride>, req: &str) -> Result<Attempt, Prep> {
-    prepare_with(st, cfg, cand, prio, ride.into(), req, None).await
+    prepare_with(st, cfg, cand, prio, ride.into(), req, None, None).await
 }
 
 /// [`prepare`] with an optional slot already claimed by the caller (the stream fast path claims before it commits to the
 /// no-keep-alive route, so two requests cannot both pass a free-slot check for one slot). A claim for another backend is dropped.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_with(
     st: &AppState,
     cfg: &Config,
@@ -392,6 +399,7 @@ async fn prepare_with(
     ride: impl Into<Ride>,
     req: &str,
     pre: Option<InFlightGuard>,
+    drain_bound: Option<Duration>,
 ) -> Result<Attempt, Prep> {
     let ride: Ride = ride.into();
     // Cloud spend guard (opt-in per remote model): refused as primary, skipped as fallback (the caller tries the next one).
@@ -420,7 +428,7 @@ async fn prepare_with(
     let t0 = std::time::Instant::now();
     // The reservation is a local of this future: a cancelled wait (client gone, spillover timeout) or any failure drops it and
     // gives the count back. On success it travels in the `Attempt` and is committed when the upstream request starts.
-    let mut a = prepare_inner(st, cfg, cand, prio, ride, req, t0, pre.filter(|g| g.backend_name() == cand)).await?;
+    let mut a = prepare_inner(st, cfg, cand, prio, ride, req, t0, pre.filter(|g| g.backend_name() == cand), drain_bound).await?;
     a.res = reservation;
     Ok(a)
 }
@@ -435,6 +443,7 @@ async fn prepare_inner(
     req: &str,
     t0: std::time::Instant,
     pre: Option<InFlightGuard>,
+    drain_bound: Option<Duration>,
 ) -> Result<Attempt, Prep> {
     if let Some(guard) = pre {
         st.sched.metrics.admission("admitted");
@@ -457,7 +466,8 @@ async fn prepare_inner(
         Some(m) if !ride.on() => m.queue_wait(cfg.server.request_timeout_s),
         _ => Duration::from_millis(ride_wait_ms(cfg)),
     };
-    match st.sched.acquire_for(cand, prio, ride.on(), slot_wait, req).await {
+    let opts = crate::scheduler::AcquireOpts { touch: touches_ttl(cfg, cand, ride), drain_bound };
+    match st.sched.acquire_opts(cand, prio, ride.on(), slot_wait, req, opts).await {
         Ok((guard, swap_ms)) => {
             let b = st.sched.backend(cand).unwrap();
             Ok(Attempt {
@@ -475,7 +485,22 @@ async fn prepare_inner(
         Err(crate::scheduler::SchedError::NotHot) if ride == Ride::Edge => Err(Prep::Fail(not_loaded(cand))),
         Err(crate::scheduler::SchedError::NotHot) => Err(Prep::Retry),
         Err(crate::scheduler::SchedError::SlotsFull) => {
-            Err(Prep::Fail(err(StatusCode::SERVICE_UNAVAILABLE, "slots_full", "no free slot on the hot model")))
+            let mut r = err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "slots_full",
+                format!("{cand} has no free slot (waited {} ms); retry shortly", slot_wait.as_millis()),
+            );
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            Err(Prep::Fail(r))
+        }
+        Err(crate::scheduler::SchedError::DrainTimeout(busy)) => {
+            let mut r = err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "backend_busy",
+                format!("the queue is busy: {busy} is in use and could not be released for {cand}; retry later"),
+            );
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
+            Err(Prep::Fail(r))
         }
         Err(e @ crate::scheduler::SchedError::TestMode) => {
             st.metrics.admission("test_mode");
@@ -513,6 +538,7 @@ fn finish(up: reqwest::Response, a: Attempt, alias: &str, act: ActivityGuard, mu
     let mut rb = headers::copy_response_headers(rb, up.headers(), a.upstream_model != alias || a.translate_responses, &[]);
     rb = rb
         .header("x-resolved-model", HeaderValue::from_str(&a.backend).unwrap_or(HeaderValue::from_static("")))
+        .header("x-router-model", HeaderValue::from_str(&a.backend).unwrap_or(HeaderValue::from_static("")))
         .header("x-swap-duration-ms", a.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
     let ct = up.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -552,7 +578,11 @@ async fn json_route(State(st): State<AppState>, headers: HeaderMap, body: Bytes,
     }
     let est = estimate_tokens(&v);
     // Only a request that can reach a swappable (gpu_exclusive) backend counts as interactive activity.
-    let act = match crate::resolver::Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: est }, &*st.sched) {
+    let act = match crate::resolver::Resolver::new(cfg.clone()).resolve(
+        &model,
+        &RouteCtx { est_tokens: est, has_image: crate::resolver::has_image(&v) },
+        &*st.sched,
+    ) {
         // An edge request never swaps (`edge_ride_only`): it is not interactive activity either.
         Ok(_) if edge_ride(&cfg, &headers) => st.sched.begin_untracked(),
         Ok(r) => st.sched.begin_request_for(prio, r.candidate_names()),
@@ -586,7 +616,11 @@ async fn dispatch(
 ) -> Result<(reqwest::Response, Attempt, String), Response> {
     let mut last = err(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", "no backend");
     for _round in 0..3 {
-        let resolved = match Resolver::new(cfg.clone()).resolve(model, &RouteCtx { est_tokens: est }, &*st.sched) {
+        let resolved = match Resolver::new(cfg.clone()).resolve(
+            model,
+            &RouteCtx { est_tokens: est, has_image: crate::resolver::has_image(v) },
+            &*st.sched,
+        ) {
             Ok(r) => r,
             Err(e) => return Err(resolve_err(e)),
         };
@@ -617,6 +651,7 @@ async fn dispatch(
             inject_default_max_tokens(body.to_mut(), path, cfg.server.default_max_tokens);
         }
         let ride = ride_for(cfg, headers, resolved.ride);
+        let drain_bound = resolved.swap_wait_ms.map(Duration::from_millis);
         let mut retry = false;
         let cands: Vec<String> = std::iter::once(resolved.backend.clone()).chain(resolved.fallbacks.iter().cloned()).collect();
         let n = cands.len();
@@ -627,8 +662,11 @@ async fn dispatch(
             let claim = if i == 0 { pre.take() } else { None };
             let prepared = match wait {
                 Some(ms) => {
-                    match tokio::time::timeout(Duration::from_millis(ms), prepare_with(st, cfg, &cand, prio, ride, req_id(headers), claim))
-                        .await
+                    match tokio::time::timeout(
+                        Duration::from_millis(ms),
+                        prepare_with(st, cfg, &cand, prio, ride, req_id(headers), claim, drain_bound),
+                    )
+                    .await
                     {
                         Ok(p) => p,
                         Err(_) => {
@@ -637,7 +675,7 @@ async fn dispatch(
                         }
                     }
                 }
-                None => prepare_with(st, cfg, &cand, prio, ride, req_id(headers), claim).await,
+                None => prepare_with(st, cfg, &cand, prio, ride, req_id(headers), claim, drain_bound).await,
             };
             let mut att = match prepared {
                 Ok(a) => a,
@@ -800,7 +838,7 @@ pub(crate) async fn transcriptions_buffered(st: AppState, headers: HeaderMap, mu
     if let Some(r) = authorize(&cfg, &headers, &model) {
         return fail(tr, r);
     }
-    let resolved = match Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
+    let resolved = match Resolver::new(cfg.clone()).resolve(&model, &RouteCtx::default(), &*st.sched) {
         Ok(r) => r,
         Err(e) => return fail(tr, resolve_err(e)),
     };

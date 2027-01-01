@@ -218,7 +218,7 @@ autostart = true
 [models.qwen4-35b]
 tier = "gpu_exclusive"
 driver = "capy_flash"                    # switch to "process" + the basalt block below if the 1v1 bench says so
-capabilities = ["chat"]
+capabilities = ["chat", "vision"]           # "vision" = accepts image input (see [aliases.local-auto])
 # capy-flash ships its own libc: some builds ship their own libc: the loader is then the command, e.g.
 #   command = "<root>/rootfs/lib64/ld-linux-x86-64.so.2", args = ["--library-path", "...", "<root>/opt/capy-flash/bin/ninfer-serve", ...]
 command = "/opt/capy-flash/bin/ninfer-serve"
@@ -249,6 +249,7 @@ ready_json = { state = "ready" }         # field names: take them from your engi
 unloaded_json = { state = "unloaded" }   # lets health tell Unloaded from Down/Loading
 ready_timeout_s = 240
 ttl_idle_s = 0                           # 0 = never park on idle; idle parking uses `park` like a swap does; the home model is exempt
+# ride_refreshes_ttl = false             # default: requests admitted through a `mode = "ride"` alias do not restart the idle clock
 
 [models.qwen3-8-27b]
 tier = "gpu_exclusive"
@@ -476,6 +477,20 @@ defaults_profile = "nothink"
 strategy = "active"
 mode = "ride"
 fallback = "qwen4-35b"
+defaults_profile = "nothink"
+
+# "Follow whatever is loaded": rides the hot rideable model (a long session's big guest), never swaps for text requests.
+# Image requests only ride a model with the "vision" capability; otherwise they go to `vision_target` (default `fallback`)
+# as a normal request that swaps the guest out, but at most `swap_wait_ms` waits for the guest's in-flight work: after that
+# the client gets 503 backend_busy + Retry-After and the guest keeps serving. Needs `capabilities = ["vision", ...]` on the
+# models that can see it (and on `vision_target`). Ride traffic does not refresh a model's `ttl_idle_s` (see
+# `ride_refreshes_ttl` on the model); responses carry X-Resolved-Model and X-Router-Model with the backend that served them.
+[aliases.local-auto]
+strategy = "active"
+mode = "ride"
+fallback = "qwen4-35b"
+vision_target = "qwen4-35b"              # must be a model with capabilities = ["vision", ...]
+swap_wait_ms = 60000
 defaults_profile = "nothink"
 
 [aliases.coding]

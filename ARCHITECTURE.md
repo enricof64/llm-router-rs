@@ -289,6 +289,7 @@ returned). `/v1/responses` must support SSE streaming as well as non-streaming.
 Optional `ttl_idle_s` per `gpu_exclusive` model: after N idle seconds, park
 (per `park`) to free VRAM, so a later whisper/TTS burst has headroom. `0` =
 never. Idle = no admission and no completed request for `ttl_idle_s`; the housekeeping task (`scheduler.housekeeping_ms`, default 1000) checks it.
+Requests admitted through a `ride` alias do not refresh the clock (admission or completion) unless the model sets `ride_refreshes_ttl = true`, see §11.
 The home model is never parked by TTL. Only `stop` is implemented so far. The TTL also applies to non-exclusive, non-`autostart`, non-remote models
 (on-demand helpers such as a CPU fallback engine; see "Audio pipeline").
 
@@ -402,6 +403,36 @@ whatever is hot, with thinking off, in a free parallel slot.
   declared `cache_sensitive = true` (agent/tool sessions).
 - Slots count: `max_concurrency` per model comes from config (qwen4: 3, mistral: 2, 27b: 1); a 1-slot model is not
   rideable by default.
+
+### 11.1 Following a guest model (vision, TTL, identification)
+
+A `ride` alias used as "follow whatever is loaded" (the guest is whatever a long session loaded; everyone else keeps
+being served by it instead of swapping the normal driver back in) has three extra rules.
+
+- **Vision-aware ride.** A model that can see lists `"vision"` in `capabilities`. A request with image input (chat
+  `image_url` part, Responses `input_image` part; `resolver::has_image`) only rides a hot rideable model with that
+  capability (the one with a free slot first). If none qualifies the request leaves the ride lane: it resolves to the
+  alias' `vision_target` (default `fallback`) as a **normal, swapping** request (`Resolved::ride = false`, profile of that
+  target). Requests without images keep riding. `vision_target` must be a model with `vision` and the alias' profile;
+  `vision_target`/`swap_wait_ms` need `mode = "ride"` (validated).
+- **Bounded swap wait (`swap_wait_ms`).** Only for such a redirected request. The swap never evicts in-flight work (I2),
+  so it first drains the guest. `swap_wait_ms` caps that drain for the transaction the request creates (a request that joins
+  a running transaction gets its result): when it expires with work still in flight the swap is abandoned, the guest goes
+  back to Hot and keeps serving, and the client gets `503 backend_busy` with `Retry-After: 10` and a message naming the
+  busy model. It bounds the drain only, not the start of the new model. **Relation to `scheduler.drain_timeout_s`: the
+  shorter one wins**; both end in the same `backend_busy` 503 (any swap whose victims do not drain in time now gets it,
+  not only image requests). Streams see it as the usual error event because headers are already out.
+- **TTL neutrality.** A request admitted through a ride alias (`Resolved::ride`, not edge requests) touches neither at
+  admission nor at completion the idle-TTL clock of the model it rides; direct (non-ride) admissions and a start do. While
+  it is in flight the model is not idle (in-flight > 0 blocks parking). So ride-only traffic cannot keep a guest alive
+  beyond `ttl_idle_s` after its last direct use; a guest whose last direct request is older than the TTL is parked right
+  after the last in-flight ride request finishes. Model switch `ride_refreshes_ttl = true` restores the old behaviour.
+- **Identification.** Every successful response of a chat/completions/responses request (streaming or not; audio and
+  WebSocket upgrades too) carries `X-Resolved-Model` and `X-Router-Model`, both the backend that served it; the body is
+  not rewritten. They are stripped on the public edge like `X-Resolved-Model`. A streaming request that had to wait
+  (keep-alive path) carries the headers of the primary chosen at resolution time.
+- **Full guest.** When the ridden guest has no free slot the request waits the ride wait (`queue_timeout_ms` of the
+  largest `spillover` alias, default 5 s), then gets `503 slots_full` with `Retry-After: 5` and the model name.
 
 ## 12. Home model and watchdog (built in)
 
