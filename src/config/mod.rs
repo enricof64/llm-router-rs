@@ -537,6 +537,10 @@ pub struct Model {
     pub profiles: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     #[serde(default)]
     pub ttl_idle_s: u64,
+    /// Requests admitted through a `ride` alias refresh the idle-TTL clock only when this is set (default off: a model kept
+    /// alive solely by ride traffic still parks `ttl_idle_s` after its last direct request).
+    #[serde(default)]
+    pub ride_refreshes_ttl: bool,
     #[serde(default)]
     pub evict_all: bool,
     #[serde(default)]
@@ -687,6 +691,14 @@ pub enum Alias {
         #[serde(default)]
         mode: ActiveMode,
         defaults_profile: Option<String>,
+        /// `mode = "ride"`: model that serves a request with image input when the model it would ride has no `vision`
+        /// capability (default: `fallback`). That request is a normal, swapping one.
+        #[serde(default)]
+        vision_target: Option<String>,
+        /// Bound for the swap of such a redirected request: if the model in the way still has work in flight after this many
+        /// ms, the request gets 503 `backend_busy` + `Retry-After` instead of waiting for `scheduler.drain_timeout_s`.
+        #[serde(default)]
+        swap_wait_ms: Option<u64>,
         #[serde(default)]
         defaults: BTreeMap<String, serde_json::Value>,
         #[serde(flatten, default)]

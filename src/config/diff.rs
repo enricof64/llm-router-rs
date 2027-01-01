@@ -135,6 +135,7 @@ pub fn model_fields_changed(a: &Model, b: &Model) -> Vec<String> {
             rideable,
             profiles,
             ttl_idle_s,
+            ride_refreshes_ttl,
             evict_all,
             allow_evict_resident,
             base_url,

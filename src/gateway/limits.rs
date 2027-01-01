@@ -147,6 +147,7 @@ fn generic(status: StatusCode) -> &'static str {
 /// keep their text: they describe the client's own request.
 pub(crate) fn sanitize_edge(mut resp: Response) -> Response {
     resp.headers_mut().remove("x-resolved-model");
+    resp.headers_mut().remove("x-router-model");
     resp.headers_mut().remove("x-swap-duration-ms");
     let status = resp.status();
     if status.as_u16() < 400 {

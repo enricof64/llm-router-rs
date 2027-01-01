@@ -210,6 +210,10 @@ pub(super) struct AliasBody {
     overflow_context_tokens: Option<u64>,
     #[serde(default)]
     queue_timeout_ms: Option<u64>,
+    #[serde(default)]
+    vision_target: Option<String>,
+    #[serde(default)]
+    swap_wait_ms: Option<u64>,
 }
 
 const ALIAS_KEYS: &[&str] = &[
@@ -225,6 +229,8 @@ const ALIAS_KEYS: &[&str] = &[
     "overflow_target",
     "overflow_context_tokens",
     "queue_timeout_ms",
+    "vision_target",
+    "swap_wait_ms",
     "defaults",
 ];
 
@@ -247,6 +253,12 @@ fn alias_fields(b: &AliasBody) -> Result<Vec<(&'static str, Value)>, ReloadError
             }
             if let Some(p) = &b.defaults_profile {
                 f.push(("defaults_profile", json!(p)));
+            }
+            if let Some(t) = &b.vision_target {
+                f.push(("vision_target", json!(t)));
+            }
+            if let Some(n) = b.swap_wait_ms {
+                f.push(("swap_wait_ms", json!(n)));
             }
         }
         "affinity" => {
@@ -333,6 +345,7 @@ const MODEL_FIELDS: &[&str] = &[
     "max_concurrency",
     "rideable",
     "ttl_idle_s",
+    "ride_refreshes_ttl",
     "park",
     "park_verified",
     "listed",
@@ -352,7 +365,7 @@ fn check_model_field(k: &str, v: &Value) -> Result<(), ReloadError> {
         "capabilities" | "depends_on" | "args" => str_list(v),
         "max_concurrency" => v.as_u64().is_some_and(|n| (1..=u32::MAX as u64).contains(&n)),
         "ttl_idle_s" | "host_ram_mib" => v.is_u64(),
-        "rideable" | "park_verified" | "listed" => v.is_boolean(),
+        "rideable" | "park_verified" | "listed" | "ride_refreshes_ttl" => v.is_boolean(),
         "park" => v.as_str().is_some_and(|s| matches!(s, "sleep" | "unload" | "checkpoint" | "stop")),
         "min_free_mib" | "reserved_vram_mib" => v.as_object().is_some_and(|o| o.values().all(Value::is_u64)),
         "profiles" => v.as_object().is_some_and(|o| o.values().all(Value::is_object)),

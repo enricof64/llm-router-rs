@@ -163,6 +163,27 @@ impl Config {
                     e.push(format!("alias {a}: unknown target {r}"));
                 }
             }
+            if let Alias::Active { vision_target, swap_wait_ms, mode, defaults_profile, .. } = al {
+                if (vision_target.is_some() || swap_wait_ms.is_some()) && *mode != crate::config::ActiveMode::Ride {
+                    e.push(format!("alias {a}: vision_target / swap_wait_ms need mode = \"ride\""));
+                }
+                if swap_wait_ms == &Some(0) {
+                    e.push(format!("alias {a}: swap_wait_ms must be > 0 (omit it for no bound)"));
+                }
+                if let Some(t) = vision_target {
+                    match self.models.get(t) {
+                        None => e.push(format!("alias {a}: vision_target {t} must be a model (unknown or an alias)")),
+                        Some(m) => {
+                            if !m.capabilities.iter().any(|c| c == "vision") {
+                                e.push(format!("alias {a}: vision_target {t} lacks the `vision` capability"));
+                            }
+                            if defaults_profile.as_ref().is_some_and(|p| !m.profiles.contains_key(p)) {
+                                e.push(format!("alias {a}: vision_target {t} lacks profile {}", defaults_profile.as_deref().unwrap_or("")));
+                            }
+                        }
+                    }
+                }
+            }
             if let Alias::Active { fallback, .. } = al {
                 if self.aliases.contains_key(fallback) {
                     e.push(format!("alias {a}: active fallback {fallback} must be a model, not an alias (it is booted directly)"));

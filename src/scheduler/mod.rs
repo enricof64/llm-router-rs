@@ -133,6 +133,25 @@ pub enum Admit {
 
 pub struct InFlightGuard {
     backend: Arc<Backend>,
+    /// Whether finishing this request refreshes the idle-TTL clock (a ride-alias request does not, see [`Backend::try_admit_opts`]).
+    touch: bool,
+}
+
+/// Per-request options of [`Scheduler::acquire_opts`].
+#[derive(Clone, Copy, Debug)]
+pub struct AcquireOpts {
+    /// Admission and completion refresh the backend's idle-TTL clock (default). False for requests admitted through a `ride`
+    /// alias unless the model sets `ride_refreshes_ttl`.
+    pub touch: bool,
+    /// Upper bound on how long a swap started for this request waits for in-flight work of the model(s) in its way to drain,
+    /// applied only when this request creates the transaction. Shorter than `scheduler.drain_timeout_s` wins (same error).
+    pub drain_bound: Option<Duration>,
+}
+
+impl Default for AcquireOpts {
+    fn default() -> Self {
+        Self { touch: true, drain_bound: None }
+    }
 }
 
 impl InFlightGuard {
@@ -160,7 +179,9 @@ impl Drop for Seeker {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.backend.in_flight.fetch_sub(1, Ordering::SeqCst);
-        self.backend.touch();
+        if self.touch {
+            self.backend.touch();
+        }
         self.backend.notify.notify_waiters();
     }
 }
@@ -258,6 +279,12 @@ impl Backend {
     }
 
     pub fn try_admit_slots(self: &Arc<Self>, slots: Slots) -> Admit {
+        self.try_admit_opts(slots, true)
+    }
+
+    /// [`try_admit_slots`](Self::try_admit_slots); with `touch = false` neither the admission nor the request's completion
+    /// refreshes the idle-TTL clock. While the request is in flight the backend is never parked (in-flight > 0).
+    pub fn try_admit_opts(self: &Arc<Self>, slots: Slots, touch: bool) -> Admit {
         let st = self.state.lock().unwrap();
         // A removed backend takes no new work (the flag is set under this same lock, see `reload.rs`).
         if *st != BackendState::Hot || self.reload.removed() {
@@ -273,8 +300,10 @@ impl Backend {
             return Admit::SlotsFull;
         }
         self.in_flight.fetch_add(1, Ordering::SeqCst);
-        self.touch();
-        Admit::Admitted(InFlightGuard { backend: self.clone() })
+        if touch {
+            self.touch();
+        }
+        Admit::Admitted(InFlightGuard { backend: self.clone(), touch })
     }
 
     /// Wait (up to `timeout`) for a free slot on a Hot backend. Used by `ride` aliases: never touches the swap path.
@@ -283,12 +312,16 @@ impl Backend {
     }
 
     pub async fn admit_wait_slots(self: &Arc<Self>, slots: Slots, timeout: Duration) -> Admit {
+        self.admit_wait_opts(slots, timeout, true).await
+    }
+
+    pub async fn admit_wait_opts(self: &Arc<Self>, slots: Slots, timeout: Duration, touch: bool) -> Admit {
         let deadline = Instant::now() + timeout;
         loop {
             let fut = self.notify.notified();
             tokio::pin!(fut);
             fut.as_mut().enable();
-            match self.try_admit_slots(slots) {
+            match self.try_admit_opts(slots, touch) {
                 Admit::SlotsFull => {}
                 other => return other,
             }
@@ -549,11 +582,18 @@ impl Scheduler {
     /// `home` marks a housekeeping home restore: it is gated by the caller (no interactive traffic when it starts),
     /// re-checks right before it takes the pool, never waits for claims, and aborts if the router is shutting down.
     async fn ensure_hot_opts(self: &Arc<Self>, name: &str, prio: Priority, home: bool) -> Result<u64, SchedError> {
-        self.ensure_hot_inner(name, prio, home, false).await
+        self.ensure_hot_inner(name, prio, home, false, None).await
     }
 
     /// `operator` marks an explicit admin start: it is the one path that still works while test mode is on.
-    async fn ensure_hot_inner(self: &Arc<Self>, name: &str, prio: Priority, home: bool, operator: bool) -> Result<u64, SchedError> {
+    async fn ensure_hot_inner(
+        self: &Arc<Self>,
+        name: &str,
+        prio: Priority,
+        home: bool,
+        operator: bool,
+        drain_bound: Option<Duration>,
+    ) -> Result<u64, SchedError> {
         let b = self.backend(name).ok_or_else(|| SchedError::Unknown(name.into()))?;
         let t0 = Instant::now();
         b.touch();
@@ -640,7 +680,7 @@ impl Scheduler {
                             (None, Ok(_)) => match s.txn_gate(&s.bk(&n), operator) {
                                 Err(e) => Err(e),
                                 Ok(()) if prio == Priority::Background && s.interactive_busy() => Err(SchedError::BackgroundBusy),
-                                Ok(()) => s.run_txn(&n).await,
+                                Ok(()) => s.run_txn(&n, drain_bound).await,
                             },
                         };
                         cleanup.run();
@@ -800,13 +840,26 @@ impl Scheduler {
         slot_wait: Duration,
         req: &str,
     ) -> Result<(InFlightGuard, u64), SchedError> {
+        self.acquire_opts(name, prio, ride, slot_wait, req, AcquireOpts::default()).await
+    }
+
+    /// [`acquire_for`](Self::acquire_for) with per-request [`AcquireOpts`].
+    pub async fn acquire_opts(
+        self: &Arc<Self>,
+        name: &str,
+        prio: Priority,
+        ride: bool,
+        slot_wait: Duration,
+        req: &str,
+        opts: AcquireOpts,
+    ) -> Result<(InFlightGuard, u64), SchedError> {
         let b = self.backend(name).ok_or_else(|| SchedError::Unknown(name.into()))?;
         let _queued = self.metrics.queue_guard(name, prio == Priority::Interactive);
         let _seeker = Seeker::new(&b);
         let mut total = 0;
         for _ in 0..8 {
             if ride {
-                return match b.admit_wait(true, slot_wait).await {
+                return match b.admit_wait_opts(Slots::Ride, slot_wait, opts.touch).await {
                     Admit::Admitted(g) => {
                         self.metrics.admission("admitted");
                         Ok((g, 0))
@@ -824,10 +877,10 @@ impl Scheduler {
             if b.state() != BackendState::Hot {
                 self.metrics.note_joiner(name, req);
             }
-            total += self.ensure_hot(name, prio).await?;
+            total += self.ensure_hot_inner(name, prio, false, false, opts.drain_bound).await?;
             // An explicit `max_concurrency` holds ordinary requests too: wait (bounded) for a slot on the Hot backend. The wait
             // never swaps; if the backend stopped being Hot meanwhile the loop makes it Hot again.
-            match b.admit_wait_slots(Slots::Ordinary, slot_wait).await {
+            match b.admit_wait_opts(Slots::Ordinary, slot_wait, opts.touch).await {
                 Admit::Admitted(g) => {
                     b.claims.fetch_add(1, Ordering::SeqCst);
                     self.metrics.admission("admitted");
@@ -855,7 +908,7 @@ impl Scheduler {
     }
 
     /// Runs with `pool` held by the caller (the spawned transaction task).
-    async fn run_txn(self: &Arc<Self>, name: &str) -> TxnResult {
+    async fn run_txn(self: &Arc<Self>, name: &str, drain_bound: Option<Duration>) -> TxnResult {
         let txn_id = self.metrics.next_txn_id();
         let t0 = Instant::now();
         let target = self.bk(name);
@@ -880,7 +933,7 @@ impl Scheduler {
             return Ok(());
         }
         tracing::info!(%txn_id, phase = "start", model = name, %from, requesters = ?self.metrics.take_joiners(name), "transaction");
-        let res = self.run_txn_phases(name, &txn_id).await;
+        let res = self.run_txn_phases(name, &txn_id, drain_bound).await;
         let requesters = self.metrics.take_joiners(name);
         match &res {
             Ok(()) => {
@@ -896,14 +949,17 @@ impl Scheduler {
         res
     }
 
-    async fn run_txn_phases(self: &Arc<Self>, name: &str, txn_id: &str) -> TxnResult {
+    async fn run_txn_phases(self: &Arc<Self>, name: &str, txn_id: &str, drain_bound: Option<Duration>) -> TxnResult {
         let t0 = Instant::now();
         let target = self.bk(name);
         target.claims.store(0, Ordering::SeqCst);
         if target.state() == BackendState::Hot {
             return Ok(());
         }
-        let drain_to = Duration::from_secs(self.cfg.current().scheduler.drain_timeout_s);
+        let mut drain_to = Duration::from_secs(self.cfg.current().scheduler.drain_timeout_s);
+        if let Some(bound) = drain_bound {
+            drain_to = drain_to.min(bound);
+        }
         let ev = self.metrics.events();
         ev.txn_begin(name);
 
@@ -1375,7 +1431,7 @@ impl Scheduler {
 
     /// Operator action: make a backend Hot (same path as a request, interactive priority).
     pub async fn start_model(self: &Arc<Self>, name: &str) -> Result<u64, SchedError> {
-        self.ensure_hot_inner(name, Priority::Interactive, false, true).await
+        self.ensure_hot_inner(name, Priority::Interactive, false, true, None).await
     }
 
     /// Crash supervision (ARCHITECTURE §17.1): the exit event is delivered independently of `pool`.
@@ -1444,7 +1500,7 @@ impl Scheduler {
                     return;
                 }
                 // Restart is allowed here only if test mode is off or `test_mode_restart_crashed` is set: bypass the gate.
-                match self.ensure_hot_inner(&b.name, Priority::Interactive, false, true).await {
+                match self.ensure_hot_inner(&b.name, Priority::Interactive, false, true, None).await {
                     Ok(_) => {
                         self.metrics.restart(&b.name);
                         return;

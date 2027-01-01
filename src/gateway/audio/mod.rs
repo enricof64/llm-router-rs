@@ -166,7 +166,14 @@ fn protected(name: &str) -> bool {
     name.starts_with("content-")
         || matches!(
             name,
-            "transfer-encoding" | "connection" | "keep-alive" | "x-resolved-model" | "x-swap-duration-ms" | "x-alias" | "x-request-id"
+            "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "x-resolved-model"
+                | "x-router-model"
+                | "x-swap-duration-ms"
+                | "x-alias"
+                | "x-request-id"
         )
 }
 
@@ -185,6 +192,7 @@ pub(super) fn finish_up(w: Won, alias: &str, act: ActivityGuard, mut tr: Trace, 
     }
     rb = rb
         .header("x-resolved-model", HeaderValue::from_str(&att.backend).unwrap_or(HeaderValue::from_static("")))
+        .header("x-router-model", HeaderValue::from_str(&att.backend).unwrap_or(HeaderValue::from_static("")))
         .header("x-swap-duration-ms", att.swap_ms.to_string())
         .header("x-alias", HeaderValue::from_str(alias).unwrap_or(HeaderValue::from_static("")));
     for (k, v) in &headers {
@@ -217,7 +225,7 @@ pub(crate) async fn speech(State(st): State<AppState>, headers: HeaderMap, body:
     if let Some(r) = authorize(&cfg, &headers, &model) {
         return fail(tr, r);
     }
-    let resolved = match Resolver::new(cfg.clone()).resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
+    let resolved = match Resolver::new(cfg.clone()).resolve(&model, &RouteCtx::default(), &*st.sched) {
         Ok(r) => r,
         Err(e) => return fail(tr, resolve_err(e)),
     };

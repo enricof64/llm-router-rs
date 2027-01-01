@@ -10,8 +10,22 @@ pub trait PoolView {
     fn hot_exclusive(&self) -> Vec<String>;
 }
 
+#[derive(Default)]
 pub struct RouteCtx {
     pub est_tokens: u64,
+    /// The request carries image input (chat `image_url` part, Responses `input_image`). See [`has_image`].
+    pub has_image: bool,
+}
+
+/// True when a request body carries image input: any `{"type": "image_url" | "input_image" | "image"}` part.
+pub fn has_image(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => a.iter().any(has_image),
+        Value::Object(o) => {
+            matches!(o.get("type").and_then(Value::as_str), Some("image_url" | "input_image" | "image")) || o.values().any(has_image)
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +47,9 @@ pub struct Resolved {
     /// `spillover` alias that stayed on its primary: an interactive request waiting longer than this for the primary (a swap or
     /// start in progress) gives up on it and moves on to the next candidate, the overflow target. `None` = wait as long as needed.
     pub primary_wait_ms: Option<u64>,
+    /// An image request that cannot ride the hot model and was sent to the alias' `vision_target` (or fallback) as a normal,
+    /// swapping request. `Some(ms)` = alias `swap_wait_ms`: bound on how long the swap may wait for in-flight work to drain.
+    pub swap_wait_ms: Option<u64>,
 }
 
 impl Resolved {
@@ -86,6 +103,7 @@ impl Resolver {
                     appends: Default::default(),
                     response_headers: Default::default(),
                     primary_wait_ms: None,
+                    swap_wait_ms: None,
                 });
             }
             return Err(ResolveError::Unknown(name.into()));
@@ -99,18 +117,28 @@ impl Resolver {
                 merge_low(&mut r.defaults, defaults);
                 r
             }
-            Alias::Active { fallback, mode, defaults_profile, defaults, .. } => {
+            Alias::Active { fallback, mode, defaults_profile, vision_target, swap_wait_ms, defaults, .. } => {
                 let hot = view.hot_exclusive();
+                let mut vision_redirect = false;
                 let chosen = match mode {
                     ActiveMode::Hot => hot.first().cloned().unwrap_or_else(|| fallback.clone()),
                     ActiveMode::Ride => {
-                        let ok: Vec<&String> = hot.iter().filter(|m| self.cfg.models.get(*m).is_some_and(|x| x.rideable)).collect();
+                        let mut ok: Vec<&String> = hot.iter().filter(|m| self.cfg.models.get(*m).is_some_and(|x| x.rideable)).collect();
                         if hot.is_empty() {
                             fallback.clone()
                         } else if ok.is_empty() {
                             return Err(ResolveError::NoRideable);
                         } else {
-                            ok.iter().find(|m| view.free_slot(m)).unwrap_or(&ok[0]).to_string()
+                            // An image request only rides a model that can see; otherwise it leaves the ride lane.
+                            if ctx.has_image {
+                                ok.retain(|m| self.cfg.models.get(*m).is_some_and(|x| x.capabilities.iter().any(|c| c == "vision")));
+                            }
+                            if ok.is_empty() {
+                                vision_redirect = true;
+                                vision_target.clone().unwrap_or_else(|| fallback.clone())
+                            } else {
+                                ok.iter().find(|m| view.free_slot(m)).unwrap_or(&ok[0]).to_string()
+                            }
                         }
                     }
                 };
@@ -127,7 +155,7 @@ impl Resolver {
                 }
                 merge_low(&mut d, defaults);
                 // ride = "never swap": only when it rides an already-hot model; booting the fallback is a normal start
-                let ride = *mode == ActiveMode::Ride && !hot.is_empty();
+                let ride = *mode == ActiveMode::Ride && !hot.is_empty() && !vision_redirect;
                 Resolved {
                     alias: name.into(),
                     backend: chosen,
@@ -138,6 +166,7 @@ impl Resolver {
                     appends: Default::default(),
                     response_headers: Default::default(),
                     primary_wait_ms: None,
+                    swap_wait_ms: if vision_redirect { *swap_wait_ms } else { None },
                 }
             }
             Alias::Affinity { candidates, preferred, defaults, .. } => {
@@ -219,6 +248,137 @@ pub fn apply_defaults(body: &mut Value, defaults: &Map<String, Value>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    struct View {
+        hot: Vec<&'static str>,
+        full: Vec<&'static str>,
+    }
+    impl PoolView for View {
+        fn state(&self, m: &str) -> BackendState {
+            if self.hot.contains(&m) { BackendState::Hot } else { BackendState::Stopped }
+        }
+        fn free_slot(&self, m: &str) -> bool {
+            !self.full.contains(&m)
+        }
+        fn hot_exclusive(&self) -> Vec<String> {
+            self.hot.iter().map(|s| s.to_string()).collect()
+        }
+    }
+
+    const CFG: &str = r#"
+[server]
+listen="x"
+admin_listen="y"
+[hardware]
+backend="mock"
+[models.drv]
+tier="gpu_exclusive"
+driver="process"
+command="x"
+port=1
+upstream_model="d"
+capabilities=["vision"]
+rideable=true
+profiles={ p = { a = 1 } }
+[models.seer]
+tier="gpu_exclusive"
+driver="process"
+command="x"
+port=2
+upstream_model="s"
+capabilities=["vision"]
+rideable=true
+profiles={ p = { a = 2 } }
+[models.blind]
+tier="gpu_exclusive"
+driver="process"
+command="x"
+port=3
+upstream_model="b"
+rideable=true
+profiles={ p = { a = 3 } }
+[models.cold]
+tier="gpu_exclusive"
+driver="process"
+command="x"
+port=4
+upstream_model="c"
+capabilities=["vision"]
+profiles={ p = { a = 4 } }
+[aliases.auto]
+strategy="active"
+mode="ride"
+fallback="drv"
+defaults_profile="p"
+swap_wait_ms=900
+[aliases.auto2]
+strategy="active"
+mode="ride"
+fallback="drv"
+vision_target="cold"
+defaults_profile="p"
+[aliases.hot]
+strategy="active"
+fallback="drv"
+defaults_profile="p"
+"#;
+
+    /// (alias, hot, full, has_image) -> (backend, ride, swap_wait_ms, profile `a`)
+    #[test]
+    fn vision_aware_ride_table() {
+        type Row = (&'static str, &'static [&'static str], &'static [&'static str], bool, &'static str, bool, Option<u64>, i64);
+        #[rustfmt::skip]
+        let rows: &[Row] = &[
+            // text rides whatever is hot, with that model's profile
+            ("auto",  &["blind"],          &[],        false, "blind", true,  None,      3),
+            ("auto",  &["seer"],           &[],        false, "seer",  true,  None,      2),
+            // nothing hot: the fallback boots as a normal request
+            ("auto",  &[],                 &[],        false, "drv",   false, None,      1),
+            ("auto",  &[],                 &[],        true,  "drv",   false, None,      1),
+            // image + a guest that cannot see: leaves the ride lane for the fallback, swap bounded
+            ("auto",  &["blind"],          &[],        true,  "drv",   false, Some(900), 1),
+            // ... or for `vision_target`
+            ("auto2", &["blind"],          &[],        true,  "cold",  false, None,      4),
+            // image + a guest that can see: rides (even when full: it waits for a slot, never swaps)
+            ("auto",  &["seer"],           &[],        true,  "seer",  true,  None,      2),
+            ("auto",  &["seer"],           &["seer"],  true,  "seer",  true,  None,      2),
+            // two hot models: the one that can see is preferred for an image
+            ("auto",  &["blind", "seer"],  &[],        true,  "seer",  true,  None,      2),
+            ("auto",  &["blind", "seer"],  &[],        false, "blind", true,  None,      3),
+            // `hot` mode alias ignores images and the ride bound
+            ("hot",   &["blind"],          &[],        true,  "blind", false, None,      3),
+        ];
+        let cfg = Arc::new(Config::parse(CFG).unwrap());
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+        let rs = Resolver::new(cfg);
+        for (alias, hot, full, img, backend, ride, wait, a) in rows {
+            let view = View { hot: hot.to_vec(), full: full.to_vec() };
+            let r = rs.resolve(alias, &RouteCtx { est_tokens: 0, has_image: *img }, &view).unwrap();
+            let got = (r.backend.as_str(), r.ride, r.swap_wait_ms, r.defaults.get("a").and_then(Value::as_i64).unwrap());
+            assert_eq!(got, (*backend, *ride, *wait, *a), "alias {alias} hot {hot:?} full {full:?} image {img}");
+        }
+    }
+
+    #[test]
+    fn image_parts_are_detected_in_chat_and_responses_bodies() {
+        let chat = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}, {"type": "image_url", "image_url": {"url": "u"}}]}]});
+        let resp = json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "u"}]}]});
+        let text = json!({"messages": [{"role": "user", "content": "an image_url is mentioned here"}]});
+        assert!(has_image(&chat) && has_image(&resp) && !has_image(&text));
+    }
+
+    #[test]
+    fn vision_target_is_validated() {
+        let bad = CFG.replace("vision_target=\"cold\"", "vision_target=\"blind\"");
+        let e = Config::parse(&bad).unwrap().validate();
+        assert!(e.iter().any(|m| m.contains("lacks the `vision` capability")), "{e:?}");
+        let bad = CFG.replace("vision_target=\"cold\"", "vision_target=\"auto\"");
+        let e = Config::parse(&bad).unwrap().validate();
+        assert!(e.iter().any(|m| m.contains("must be a model")), "{e:?}");
+        let bad = CFG.replace("[aliases.hot]\nstrategy=\"active\"", "[aliases.hot]\nstrategy=\"active\"\nswap_wait_ms=1");
+        let e = Config::parse(&bad).unwrap().validate();
+        assert!(e.iter().any(|m| m.contains("alias hot") && m.contains("need mode")), "{e:?}");
+    }
 
     #[test]
     fn defaults_do_not_override_client() {

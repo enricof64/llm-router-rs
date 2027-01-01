@@ -82,7 +82,7 @@ async fn ws_route(
     // admission (`Prep::Retry`) means resolving again.
     let mut key_guard = key_guard;
     for _round in 0..3 {
-        let resolved = match resolver.resolve(&model, &RouteCtx { est_tokens: 0 }, &*st.sched) {
+        let resolved = match resolver.resolve(&model, &RouteCtx::default(), &*st.sched) {
             Ok(r) => r,
             Err(e) => return rec(tr, resolve_err(e)),
         };
@@ -119,6 +119,7 @@ async fn ws_route(
                     let mut resp = ws.on_upgrade(move |sock| relay(sock, up, (guard, act, kg), idle, max_session, tr));
                     let h = resp.headers_mut();
                     if let Ok(v) = HeaderValue::from_str(&backend) {
+                        h.insert("x-router-model", v.clone());
                         h.insert("x-resolved-model", v);
                     }
                     h.insert("x-swap-duration-ms", HeaderValue::from(swap_ms));
