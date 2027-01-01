@@ -84,9 +84,9 @@ impl Row {
             "tokens_in": self.tokens_in,
             "tokens_out": self.tokens_out,
             "tokens_cached": self.tokens_cached,
-            "mean_ttft_ms": (self.ttft_n > 0).then(|| self.ttft_ms_sum as f64 / self.ttft_n as f64),
+            "mean_ttft_ms": (self.ttft_n > 0).then_some(self.ttft_ms_sum as f64 / self.ttft_n as f64),
             "swaps": self.swaps,
-            "mean_swap_s": (self.swaps > 0).then(|| self.swap_ms_sum as f64 / 1000.0 / self.swaps as f64),
+            "mean_swap_s": (self.swaps > 0).then_some(self.swap_ms_sum as f64 / 1000.0 / self.swaps as f64),
             "swap_failures": self.swap_failures,
         });
         if let Some(n) = name {
